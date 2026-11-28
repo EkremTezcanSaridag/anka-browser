@@ -70,6 +70,43 @@ pub struct LayoutBox {
     pub has_shadow: bool,
     pub is_bold: bool,
     pub is_italic: bool,
+    pub z_index: i32,
+}
+
+/// CSS `line-height` ölçüsü (`px` veya yazı boyutuna göre çarpan x100):
+#[derive(Clone, Copy)]
+enum LineHeightSpec {
+    Px(u32),
+    FactorX100(u32),
+}
+
+impl LineHeightSpec {
+    fn parse(val: &str) -> Option<Self> {
+        let temiz = val
+            .split_whitespace()
+            .next()?
+            .trim()
+            .strip_suffix("!important")
+            .unwrap_or(val.split_whitespace().next()?.trim())
+            .trim()
+            .to_lowercase();
+        if let Some(px) = temiz.strip_suffix("px") {
+            return px.trim().parse::<u32>().ok().map(|v| Self::Px(v.clamp(10, 96)));
+        }
+        if let Ok(factor) = temiz.parse::<f32>()
+            && factor > 0.0
+        {
+            return Some(Self::FactorX100(((factor * 100.0).round() as u32).clamp(80, 400)));
+        }
+        None
+    }
+
+    fn resolve(self, font_size: u32) -> u32 {
+        match self {
+            Self::Px(px) => px.max(font_size + 2),
+            Self::FactorX100(fx) => ((font_size * fx) / 100).max(font_size + 2),
+        }
+    }
 }
 
 /// CSS genişlik / maksimum genişlik ölçüsü (`px` veya `%`):
@@ -110,6 +147,7 @@ struct ResolvedStyle {
     font_bold: Option<bool>,
     font_italic: Option<bool>,
     font_size: u32,
+    line_height: Option<LineHeightSpec>,
     padding: u32,
     margin: u32,
     gap: u32,
@@ -117,6 +155,12 @@ struct ResolvedStyle {
     max_width: Option<SizeSpec>,
     display: String,
     text_align: String,
+    position: String,
+    top: Option<i32>,
+    left: Option<i32>,
+    right: Option<i32>,
+    bottom: Option<i32>,
+    z_index: i32,
 }
 
 impl Default for ResolvedStyle {
@@ -130,6 +174,7 @@ impl Default for ResolvedStyle {
             font_bold: None,
             font_italic: None,
             font_size: 16,
+            line_height: None,
             padding: 0,
             margin: 0,
             gap: 12,
@@ -137,6 +182,12 @@ impl Default for ResolvedStyle {
             max_width: None,
             display: "block".to_string(),
             text_align: "left".to_string(),
+            position: "static".to_string(),
+            top: None,
+            left: None,
+            right: None,
+            bottom: None,
+            z_index: 0,
         }
     }
 }
@@ -161,6 +212,10 @@ struct NodeContext {
     inherited_color: Option<String>,
     inherited_bold: Option<bool>,
     inherited_italic: Option<bool>,
+    inherited_line_height: Option<LineHeightSpec>,
+    inherited_z_index: i32,
+    /// En yakın `position: relative` / `absolute` kapsayıcının `(x, y, width, height)` alanı
+    containing_block: Option<(u32, u32, u32, u32)>,
     current_style: ResolvedStyle,
     ancestors: Vec<AncestorInfo>,
     /// Üst kapsayıcı (örn: `.kart` veya `#duyuru`) zaten arka plan/çerçeve çizdiyse çocuk metinler tekrar çerçeve çizmez!
@@ -292,6 +347,83 @@ fn parse_px(val: &str) -> Option<u32> {
     first.trim_end_matches("px").trim().parse::<u32>().ok()
 }
 
+/// İşaretli CSS piksel değerini (`"-8px"`, `"12px"`) çözer (`top`, `left`, `right`, `bottom`).
+fn parse_signed_px(val: &str) -> Option<i32> {
+    let first = val
+        .split_whitespace()
+        .next()?
+        .trim()
+        .strip_suffix("!important")
+        .unwrap_or(val.split_whitespace().next()?.trim())
+        .trim();
+    first.trim_end_matches("px").trim().parse::<i32>().ok()
+}
+
+/// Üretilmiş kutular dilimini `(dx, dy)` piksel kaydırır (`position: relative` / `absolute`).
+fn shift_boxes_slice(boxes: &mut [LayoutBox], dx: i32, dy: i32) {
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    for b in boxes {
+        b.x = (b.x as i32 + dx).max(0) as u32;
+        b.y = (b.y as i32 + dy).max(0) as u32;
+    }
+}
+
+/// `position: absolute` öğe kutularını kapsayıcı alan `(ax, ay, aw, ah)` içine yerleştirir
+/// ve gerekirse açık genişlik (`width`) yoksa etiket içeriğine göre daraltır.
+fn finalize_absolute_slice(boxes: &mut [LayoutBox], anchor: (u32, u32, u32, u32), style: &ResolvedStyle) {
+    if boxes.is_empty() {
+        return;
+    }
+    if style.width.is_none() && style.max_width.is_none() {
+        let base_left = boxes[0].x;
+        let pad_margin = style.padding.max(8);
+        let content_w = boxes
+            .iter()
+            .filter(|b| !b.text.is_empty())
+            .map(|b| {
+                let cw = ((b.font_size * 64) / 100).max(8);
+                let inset = b.x.saturating_sub(base_left);
+                inset + (b.text.chars().count() as u32 * cw) + pad_margin + 10
+            })
+            .max();
+        if let Some(cw) = content_w {
+            let max_allowed = anchor.2.max(60);
+            let tight_w = cw.clamp(48, max_allowed);
+            for b in boxes.iter_mut() {
+                let inset = b.x.saturating_sub(base_left);
+                b.width = b.width.min(tight_w.saturating_sub(inset).max(24));
+            }
+        }
+    }
+
+    let min_x = boxes.iter().map(|b| b.x).min().unwrap_or(anchor.0);
+    let min_y = boxes.iter().map(|b| b.y).min().unwrap_or(anchor.1);
+    let max_r = boxes.iter().map(|b| b.x + b.width).max().unwrap_or(min_x);
+    let max_b = boxes.iter().map(|b| b.y + b.height).max().unwrap_or(min_y);
+    let elem_w = max_r.saturating_sub(min_x).max(1) as i32;
+    let elem_h = max_b.saturating_sub(min_y).max(1) as i32;
+
+    let (ax, ay, aw, ah) = (anchor.0 as i32, anchor.1 as i32, anchor.2 as i32, anchor.3 as i32);
+    let target_x = if let Some(l) = style.left {
+        (ax + l).max(0) as u32
+    } else if let Some(r) = style.right {
+        (ax + aw - r - elem_w).max(0) as u32
+    } else {
+        min_x
+    };
+    let target_y = if let Some(t) = style.top {
+        (ay + t).max(0) as u32
+    } else if let Some(b) = style.bottom {
+        (ay + ah - b - elem_h).max(0) as u32
+    } else {
+        min_y
+    };
+
+    shift_boxes_slice(boxes, target_x as i32 - min_x as i32, target_y as i32 - min_y as i32);
+}
+
 /// Tek bir CSS bildirimini (`Declaration`) `ResolvedStyle` yapısına uygular.
 fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
     match decl.property.as_str() {
@@ -322,6 +454,37 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
         "font-size" => {
             if let Some(px) = parse_px(&decl.value) {
                 style.font_size = px.clamp(10, 64);
+            }
+        }
+        "line-height" => {
+            if let Some(lh) = LineHeightSpec::parse(&decl.value) {
+                style.line_height = Some(lh);
+            }
+        }
+        "position" => {
+            let v = decl.value.trim().to_lowercase();
+            let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
+            if matches!(clean, "static" | "relative" | "absolute" | "fixed") {
+                style.position = if clean == "fixed" {
+                    "absolute".to_string()
+                } else {
+                    clean.to_string()
+                };
+            }
+        }
+        "top" => style.top = parse_signed_px(&decl.value),
+        "left" => style.left = parse_signed_px(&decl.value),
+        "right" => style.right = parse_signed_px(&decl.value),
+        "bottom" => style.bottom = parse_signed_px(&decl.value),
+        "z-index" => {
+            let clean = decl
+                .value
+                .trim()
+                .strip_suffix("!important")
+                .unwrap_or(decl.value.trim())
+                .trim();
+            if let Ok(z) = clean.parse::<i32>() {
+                style.z_index = z;
             }
         }
         "padding" | "padding-top" | "padding-left" => {
@@ -638,6 +801,7 @@ fn layout_node(
                     has_shadow: false,
                     is_bold: false,
                     is_italic: false,
+                    z_index: ctx.inherited_z_index,
                 });
 
                 *inline_x += box_w + 10;
@@ -690,6 +854,7 @@ fn layout_node(
                     has_shadow: false,
                     is_bold: false,
                     is_italic: false,
+                    z_index: ctx.inherited_z_index,
                 });
                 *current_y += 18;
                 return;
@@ -770,6 +935,7 @@ fn layout_node(
                     has_shadow: false,
                     is_bold: false,
                     is_italic: false,
+                    z_index: ctx.inherited_z_index,
                 });
 
                 *current_y += img_h + 14;
@@ -867,6 +1033,7 @@ fn layout_node(
                     has_shadow: is_submit,
                     is_bold: is_submit,
                     is_italic: false,
+                    z_index: ctx.inherited_z_index,
                 });
 
                 *inline_x += box_w + 10;
@@ -938,24 +1105,14 @@ fn layout_node(
                     has_shadow: false,
                     is_bold: false,
                     is_italic: false,
+                    z_index: ctx.inherited_z_index,
                 });
 
                 *current_y += box_h + 12;
                 return;
             }
 
-            // Blok etiketine girerken açıkta kalan yan yana (inline) satırı kapat:
-            let is_inline_tag = matches!(
-                tag_name.as_str(),
-                "a" | "span" | "button" | "b" | "strong" | "i" | "em" | "code" | "small"
-            );
-            if !is_inline_tag && *inline_x > base_x {
-                *current_y += *last_inline_height + 12;
-                *inline_x = base_x;
-                *last_inline_height = 0;
-            }
-
-            // Elementin kendi doğrudan CSS özelliklerini (`display: flex`, `width`, `max-width`, `padding`, `margin`) çöz:
+            // Elementin kendi doğrudan CSS özelliklerini (`display`, `position`, `line-height`, `z-index`, `margin`) çöz:
             let (own_id, own_classes, own_inline) = extract_own_attrs(node);
             let mut own_style = resolve_element_style(
                 tag_name,
@@ -967,6 +1124,19 @@ fn layout_node(
             );
             if own_style.display == "none" {
                 return;
+            }
+
+            let is_abs = own_style.position == "absolute";
+            let is_rel = own_style.position == "relative";
+            let is_inline_tag = matches!(
+                tag_name.as_str(),
+                "a" | "span" | "button" | "b" | "strong" | "i" | "em" | "code" | "small"
+            );
+            // Akış dışı (`position: absolute`) değilse ve blok etikete geçiyorsak açık inline satırı kapat:
+            if !is_inline_tag && !is_abs && *inline_x > base_x {
+                *current_y += *last_inline_height + 12;
+                *inline_x = base_x;
+                *last_inline_height = 0;
             }
 
             if own_style.color == "black" {
@@ -981,8 +1151,6 @@ fn layout_node(
             {
                 own_style.text_align = parent_align.clone();
             }
-
-            let box_avail_w = effective_box_width(avail_width, &own_style);
 
             // Ebeveyn bağlamını miras alarak çocuklara aktarılacak `next_ctx` oluştur:
             let mut next_ctx = ctx.clone();
@@ -1020,6 +1188,9 @@ fn layout_node(
             if own_style.font_italic.is_none() {
                 own_style.font_italic = ctx.inherited_italic;
             }
+            if own_style.line_height.is_none() {
+                own_style.line_height = ctx.inherited_line_height;
+            }
             if own_style.font_bold.is_some()
                 || matches!(tag_name.as_str(), "b" | "strong" | "h1" | "h2" | "h3")
             {
@@ -1036,85 +1207,105 @@ fn layout_node(
                         .unwrap_or(matches!(tag_name.as_str(), "em" | "i")),
                 );
             }
+            next_ctx.inherited_line_height = own_style.line_height;
+
+            let eff_z = if own_style.z_index != 0 {
+                own_style.z_index
+            } else {
+                ctx.inherited_z_index
+            };
+            own_style.z_index = eff_z;
+            next_ctx.inherited_z_index = eff_z;
+
+            let elem_box_start = boxes.len();
+            let anchor = ctx.containing_block.unwrap_or((16, 16, avail_width, 400));
+            let flow_base_x = if is_abs { anchor.0 } else { base_x };
+            let box_avail_w = effective_box_width(
+                if is_abs { anchor.2.max(60) } else { avail_width },
+                &own_style,
+            );
+
+            let mut local_y = anchor.1;
+            let mut local_inline_x = anchor.0;
+            let mut local_inline_h = 0u32;
+
+            let (flow_y, flow_inline_x, flow_inline_h) = if is_abs {
+                (&mut local_y, &mut local_inline_x, &mut local_inline_h)
+            } else {
+                (current_y, inline_x, last_inline_height)
+            };
+
+            if is_rel || is_abs {
+                next_ctx.containing_block = Some((flow_base_x, *flow_y, box_avail_w, 200));
+            }
 
             // Dış boşluk (margin-top) uygula:
-            if !is_inline_tag && own_style.margin > 0 {
-                *current_y += own_style.margin;
+            if !is_inline_tag && !is_abs && own_style.margin > 0 {
+                *flow_y += own_style.margin;
             }
 
-            // =================================================================
-            // 1. CSS FLEXBOX (`display: flex`) ve HTML TABLO SATIRI (`<tr>`) YERLEŞİMİ!
-            // =================================================================
             let is_table_row = tag_name == "tr";
-            if own_style.display == "flex" || is_table_row {
-                let flex_items: Vec<&DomNode> = node
-                    .children
+            let flex_items: Vec<&DomNode> = if own_style.display == "flex" || is_table_row {
+                node.children
                     .iter()
                     .filter(|ch| matches!(ch.node_type, NodeType::Element(_)))
-                    .collect();
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
-                if !flex_items.is_empty() {
-                    let count = flex_items.len() as u32;
-                    let gap = if is_table_row { 8 } else { own_style.gap };
-                    let total_gaps = gap.saturating_mul(count.saturating_sub(1));
-                    let col_width = box_avail_w.saturating_sub(total_gaps) / count;
-                    let start_y = *current_y;
-                    let mut max_bottom_y = start_y;
-                    next_ctx.current_style = own_style.clone();
-
-                    for (idx, item) in flex_items.iter().enumerate() {
-                        let col_x = base_x + (idx as u32) * (col_width + gap);
-                        let mut col_y = start_y;
-                        let mut col_inline_x = col_x;
-                        let mut col_inline_h = 0;
-
-                        layout_node(
-                            item,
-                            &next_ctx,
-                            rules,
-                            image_sizes,
-                            col_x,
-                            col_width.max(50),
-                            &mut col_y,
-                            &mut col_inline_x,
-                            &mut col_inline_h,
-                            boxes,
-                        );
-                        if col_inline_x > col_x {
-                            col_y += col_inline_h + 6;
-                        }
-                        if col_y > max_bottom_y {
-                            max_bottom_y = col_y;
-                        }
-                    }
-
-                    *current_y = max_bottom_y + own_style.margin;
-                    return;
-                }
-            }
-
-            // =================================================================
-            // 2. KAPSAYICI KART / KUTU (Container Box):
-            // Eğer `<div>`, `<section>`, `<article>` gibi bir kapsayıcı arka plan (`bg_color`)
-            // veya çerçeve (`border_color`) aldıysa, içindeki tüm çok-satırlı metinleri
-            // TEK BİR BÜTÜN KART ÇERÇEVESİ içinde çiz!
-            // =================================================================
             let is_box_container = matches!(
                 tag_name.as_str(),
                 "div" | "section" | "article" | "header" | "footer" | "main"
             ) && (own_style.bg_color.is_some()
                 || own_style.border_color.is_some());
 
-            if is_box_container {
+            if !flex_items.is_empty() {
+                // 1. CSS FLEXBOX (`display: flex`) ve HTML TABLO SATIRI (`<tr>`) YERLEŞİMİ!
+                let count = flex_items.len() as u32;
+                let gap = if is_table_row { 8 } else { own_style.gap };
+                let total_gaps = gap.saturating_mul(count.saturating_sub(1));
+                let col_width = box_avail_w.saturating_sub(total_gaps) / count;
+                let start_y = *flow_y;
+                let mut max_bottom_y = start_y;
+                next_ctx.current_style = own_style.clone();
+
+                for (idx, item) in flex_items.iter().enumerate() {
+                    let col_x = flow_base_x + (idx as u32) * (col_width + gap);
+                    let mut col_y = start_y;
+                    let mut col_inline_x = col_x;
+                    let mut col_inline_h = 0;
+
+                    layout_node(
+                        item,
+                        &next_ctx,
+                        rules,
+                        image_sizes,
+                        col_x,
+                        col_width.max(50),
+                        &mut col_y,
+                        &mut col_inline_x,
+                        &mut col_inline_h,
+                        boxes,
+                    );
+                    if col_inline_x > col_x {
+                        col_y += col_inline_h + 6;
+                    }
+                    if col_y > max_bottom_y {
+                        max_bottom_y = col_y;
+                    }
+                }
+
+                *flow_y = max_bottom_y + own_style.margin;
+            } else if is_box_container {
+                // 2. KAPSAYICI KART / KUTU (Container Box)
                 let pad = own_style.padding.max(8);
-                let box_start_y = *current_y;
-                // Önce kapsayıcı arka plan kutusunu `boxes` listesine yer tutucu olarak ekle
-                // (böylece çocuklar çizildikten sonra yüksekliği kesinleşir ve metinlerin ARKASINDA kalır!)
+                let box_start_y = *flow_y;
                 let container_idx = boxes.len();
                 boxes.push(LayoutBox {
                     tag: tag_name.clone(),
                     text: String::new(),
-                    x: base_x,
+                    x: flow_base_x,
                     y: box_start_y,
                     width: box_avail_w,
                     height: 0,
@@ -1137,12 +1328,13 @@ fn layout_node(
                     has_shadow: own_style.has_shadow,
                     is_bold: own_style.font_bold.unwrap_or(false),
                     is_italic: own_style.font_italic.unwrap_or(false),
+                    z_index: eff_z,
                 });
 
                 next_ctx.container_painted_bg = true;
                 next_ctx.current_style = own_style.clone();
-                *current_y += pad;
-                let inner_x = base_x + pad;
+                *flow_y += pad;
+                let inner_x = flow_base_x + pad;
                 let inner_w = box_avail_w.saturating_sub(pad * 2).max(80);
                 let mut inner_inline_x = inner_x;
                 let mut inner_inline_h = 0;
@@ -1155,7 +1347,7 @@ fn layout_node(
                         image_sizes,
                         inner_x,
                         inner_w,
-                        current_y,
+                        flow_y,
                         &mut inner_inline_x,
                         &mut inner_inline_h,
                         boxes,
@@ -1163,45 +1355,56 @@ fn layout_node(
                 }
 
                 if inner_inline_x > inner_x {
-                    *current_y += inner_inline_h + 8;
+                    *flow_y += inner_inline_h + 8;
                 }
 
-                // Kapsayıcının toplam yüksekliğini içindeki çocuklara göre tam ayarla:
-                let content_end_y = (*current_y).saturating_sub(4);
+                let content_end_y = (*flow_y).saturating_sub(4);
                 let total_h = content_end_y
                     .saturating_sub(box_start_y)
                     .saturating_add(pad)
                     .max(pad * 2 + 16);
                 boxes[container_idx].height = total_h;
-                *current_y = box_start_y + total_h + own_style.margin.max(12);
-                return;
+                *flow_y = box_start_y + total_h + own_style.margin.max(12);
+            } else {
+                // 3. Normal blok / inline element çocukları
+                next_ctx.current_style = own_style.clone();
+                for child in &node.children {
+                    layout_node(
+                        child,
+                        &next_ctx,
+                        rules,
+                        image_sizes,
+                        flow_base_x,
+                        box_avail_w,
+                        flow_y,
+                        flow_inline_x,
+                        flow_inline_h,
+                        boxes,
+                    );
+                }
+
+                if !is_inline_tag && *flow_inline_x > flow_base_x {
+                    *flow_y += *flow_inline_h + 12;
+                    *flow_inline_x = flow_base_x;
+                    *flow_inline_h = 0;
+                }
+                if !is_inline_tag && !is_abs && own_style.margin > 0 {
+                    *flow_y += own_style.margin;
+                }
             }
 
-            next_ctx.current_style = own_style.clone();
-
-            // Normal blok / inline element çocuklarını gez:
-            for child in &node.children {
-                layout_node(
-                    child,
-                    &next_ctx,
-                    rules,
-                    image_sizes,
-                    base_x,
-                    box_avail_w,
-                    current_y,
-                    inline_x,
-                    last_inline_height,
-                    boxes,
-                );
-            }
-
-            if !is_inline_tag && *inline_x > base_x {
-                *current_y += *last_inline_height + 12;
-                *inline_x = base_x;
-                *last_inline_height = 0;
-            }
-            if !is_inline_tag && own_style.margin > 0 {
-                *current_y += own_style.margin;
+            if is_rel {
+                let dx = own_style
+                    .left
+                    .or_else(|| own_style.right.map(|r| -r))
+                    .unwrap_or(0);
+                let dy = own_style
+                    .top
+                    .or_else(|| own_style.bottom.map(|b| -b))
+                    .unwrap_or(0);
+                shift_boxes_slice(&mut boxes[elem_box_start..], dx, dy);
+            } else if is_abs {
+                finalize_absolute_slice(&mut boxes[elem_box_start..], anchor, &own_style);
             }
         }
 
@@ -1228,7 +1431,10 @@ fn layout_node(
                 .unwrap_or(matches!(current_tag, "em" | "i"));
 
             let pad = style.padding;
-            let line_height = style.font_size + 10 + pad * 2;
+            let base_line_h = style
+                .line_height
+                .map_or(style.font_size + 10, |lh| lh.resolve(style.font_size));
+            let line_height = base_line_h + pad * 2;
             // Cairo ve Win32 orantılı font genişliği için güvenli karakter genişliği tahmini:
             let char_w = ((style.font_size * 64) / 100).max(8);
 
@@ -1283,6 +1489,7 @@ fn layout_node(
                     has_shadow: style.has_shadow,
                     is_bold: text_is_bold,
                     is_italic: text_is_italic,
+                    z_index: style.z_index,
                 });
 
                 *inline_x += item_w + 12;
@@ -1319,9 +1526,8 @@ fn layout_node(
             let has_own_frame =
                 line_count > 1 && (style.bg_color.is_some() || style.border_color.is_some());
             if has_own_frame {
-                let single_h = style.font_size + 10;
                 let total_frame_h =
-                    (line_count as u32) * (single_h + 4) + pad * 2;
+                    (line_count as u32) * (base_line_h + 4) + pad * 2;
                 boxes.push(LayoutBox {
                     tag: current_tag.to_string(),
                     text: String::new(),
@@ -1348,17 +1554,14 @@ fn layout_node(
                     has_shadow: style.has_shadow,
                     is_bold: text_is_bold,
                     is_italic: text_is_italic,
+                    z_index: style.z_index,
                 });
                 *current_y += pad;
             }
 
             for (idx, line) in lines.into_iter().enumerate() {
                 let y = *current_y;
-                let h = if has_own_frame {
-                    style.font_size + 10
-                } else {
-                    line_height
-                };
+                let h = if has_own_frame { base_line_h } else { line_height };
                 boxes.push(LayoutBox {
                     tag: current_tag.to_string(),
                     text: line,
@@ -1397,6 +1600,7 @@ fn layout_node(
                     has_shadow: if has_own_frame { false } else { style.has_shadow },
                     is_bold: text_is_bold,
                     is_italic: text_is_italic,
+                    z_index: style.z_index,
                 });
 
                 if idx + 1 < line_count {
@@ -1695,5 +1899,45 @@ mod tests {
         assert!(p_miras.is_italic);
         assert!(!p_duz.is_bold);
         assert!(!p_duz.is_italic);
+    }
+
+    #[test]
+    fn test_position_relative_absolute_z_index_ve_line_height() {
+        let html = concat!(
+            "<body>",
+            "<div class=\"kapsayici\"><div class=\"rozet\"><p>YENI</p></div><p class=\"govde\">Ana metin</p></div>",
+            "<p class=\"kayik\">Kaydirildi</p>",
+            "</body>"
+        );
+        let css = concat!(
+            ".kapsayici { position: relative; background-color: #ecfdf5; padding: 10px; }",
+            ".rozet { position: absolute; top: 6px; right: 8px; z-index: 25; background-color: #ef4444; color: white; }",
+            ".govde { line-height: 36px; }",
+            ".kayik { position: relative; top: 10px; left: 20px; }"
+        );
+        let dom = parse_html(html);
+        let kurallar = parse_css(css);
+        let kutular = compute_layout(&dom, &kurallar, 800);
+
+        let kapsayici = kutular
+            .iter()
+            .find(|b| b.tag == "div" && b.bg_color.as_deref() == Some("#ecfdf5"))
+            .expect("kapsayici kart");
+        let rozet = kutular
+            .iter()
+            .find(|b| b.tag == "div" && b.bg_color.as_deref() == Some("#ef4444"))
+            .expect("absolute rozet");
+        let rozet_metin = kutular.iter().find(|b| b.text == "YENI").expect("rozet metni");
+        let govde = kutular.iter().find(|b| b.text == "Ana metin").expect("govde metni");
+        let kayik = kutular.iter().find(|b| b.text == "Kaydirildi").expect("relative metin");
+
+        assert_eq!(govde.height, 36);
+        assert_eq!(rozet.z_index, 25);
+        assert_eq!(rozet_metin.z_index, 25);
+        // Rozet `position: absolute` olduğu için kapsayıcının sağ üst köşesine yerleşmeli:
+        assert!(rozet.x > kapsayici.x + 300);
+        assert_eq!(rozet.y, kapsayici.y + 6);
+        // `position: relative; left: 20px` baz X=16'dan +20 = 36 olmalı:
+        assert_eq!(kayik.x, 36);
     }
 }

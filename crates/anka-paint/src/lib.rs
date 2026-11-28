@@ -620,9 +620,14 @@ pub struct PaintCommand {
 /// `anka-layout` modülünden gelen koordinatlı kutuları (`LayoutBox`),
 /// ekranın doğrudan boyayabileceği RGB renkli çizim emirlerine (`PaintCommand`) dönüştürür.
 pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
-    let mut commands = Vec::new();
+    let mut ordered: Vec<&LayoutBox> = boxes.iter().collect();
+    // `sort_by_key` kararlı (stable) olduğu için aynı katmandaki DOM sırası bozulmaz,
+    // yüksek `z-index` değerine sahip öğeler en üstte çizilir.
+    ordered.sort_by_key(|b| b.z_index);
 
-    for b in boxes {
+    let mut commands = Vec::with_capacity(ordered.len());
+
+    for b in ordered {
         commands.push(PaintCommand {
             tag: b.tag.clone(),
             text: b.text.clone(),
@@ -662,38 +667,71 @@ mod tests {
 
     #[test]
     fn test_renk_donusumu_ve_cizim_listesi() {
-        let kutular = vec![LayoutBox {
-            tag: "h1".to_string(),
-            text: "Anka Browser".to_string(),
-            x: 16,
-            y: 16,
-            width: 768,
-            height: 48,
-            color: "red".to_string(),
-            bg_color: Some("#f1f5f9".to_string()),
-            border_color: Some("#cbd5e1".to_string()),
-            font_size: 40,
-            padding: 0,
-            text_align: "left".to_string(),
-            href: None,
-            image_src: None,
-            onclick: None,
-            input_name: None,
-            form_action: None,
-            is_submit: false,
-            is_password: false,
-            is_post_form: false,
-            is_multiline: false,
-            border_radius: 8,
-            has_shadow: true,
-            is_bold: true,
-            is_italic: false,
-        }];
+        let kutular = vec![
+            LayoutBox {
+                tag: "div".to_string(),
+                text: "Ust Katman".to_string(),
+                x: 20,
+                y: 20,
+                width: 100,
+                height: 30,
+                color: "white".to_string(),
+                bg_color: Some("#ef4444".to_string()),
+                border_color: None,
+                font_size: 14,
+                padding: 4,
+                text_align: "left".to_string(),
+                href: None,
+                image_src: None,
+                onclick: None,
+                input_name: None,
+                form_action: None,
+                is_submit: false,
+                is_password: false,
+                is_post_form: false,
+                is_multiline: false,
+                border_radius: 4,
+                has_shadow: false,
+                is_bold: true,
+                is_italic: false,
+                z_index: 10,
+            },
+            LayoutBox {
+                tag: "h1".to_string(),
+                text: "Anka Browser".to_string(),
+                x: 16,
+                y: 16,
+                width: 768,
+                height: 48,
+                color: "red".to_string(),
+                bg_color: Some("#f1f5f9".to_string()),
+                border_color: Some("#cbd5e1".to_string()),
+                font_size: 40,
+                padding: 0,
+                text_align: "left".to_string(),
+                href: None,
+                image_src: None,
+                onclick: None,
+                input_name: None,
+                form_action: None,
+                is_submit: false,
+                is_password: false,
+                is_post_form: false,
+                is_multiline: false,
+                border_radius: 8,
+                has_shadow: true,
+                is_bold: true,
+                is_italic: false,
+                z_index: 0,
+            },
+        ];
 
         let cizim_listesi = build_display_list(&kutular);
 
-        assert_eq!(cizim_listesi.len(), 1);
+        assert_eq!(cizim_listesi.len(), 2);
+        // z_index=0 altta (ilk), z_index=10 ustte (son) cizilmeli:
         assert_eq!(cizim_listesi[0].text, "Anka Browser");
+        assert_eq!(cizim_listesi[1].text, "Ust Katman");
         assert_eq!(
             cizim_listesi[0].color,
             RgbColor {

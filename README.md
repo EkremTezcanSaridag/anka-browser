@@ -98,6 +98,7 @@ Anka'nın çekirdek motoru bir web sayfasını aşağıdaki boru hattı (pipelin
   - [x] Kalıcı çerezler (`cookies.tsv` & `Expires` HTTP tarih ayrıştırıcı), CSS `border-radius` yuvarlatılmış köşeler (Cairo & Win32 GDI), `Tab`/`Shift+Tab`/`Ctrl+T/W/L/R/U/F5` kısayolları, `view-source:` kaynak görüntüleyici ve `http://anka.local/gelistirici` DevTools müfettişi (`v0.3.2`)
   - [x] Kalıcı gezinme geçmişi (`history.tsv`, `http://anka.local/gecmis` arama/temizleme & `Ctrl+H`), çok satırlı `<textarea>` form düzenleme (`http://anka.local/not`) ve `anka-js` `document.querySelector` + `addEventListener("click", ...)` (`v0.3.3`)
   - [x] CSS `box-shadow`, `font-weight` & `font-style` kalıtımı, sekme bazlı Yakınlaştırma (`Ctrl+` / `Ctrl-` / `Ctrl+0`, `%50..%200`, ölçekli tıklama) ve `Ctrl+F` Sayfa İçi Arama (canlı eşleşme sayacı, turuncu/sarı kutu vurgusu ve otomatik kaydırma — Linux GTK3/Cairo & Win32 GDI) (`v0.3.4`)
+  - [x] Araç çubuğu yakınlaştırma düğmeleri (`- / %100 / +`), `Ctrl + Fare Tekerleği`, `Ctrl+Shift+T` kapatılan sekmeyi geri açma, `anka-js` dinamik DOM (`createElement`, `appendChild`, `remove`, `.value`, `setTimeout`) ve CSS `position: relative/absolute` + `z-index` katmanları + `line-height` (`v0.3.5`)
 
 ---
 

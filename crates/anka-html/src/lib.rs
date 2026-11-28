@@ -112,29 +112,51 @@ impl DomNode {
         None
     }
 
+    /// DOM ağacında belirtilen özellik değerine (`data-anka-ref="..."` vb.) sahip düğümü bulur.
+    pub fn find_by_attr_mut(&mut self, attr_name: &str, attr_val: &str) -> Option<&mut DomNode> {
+        if let NodeType::Element(_) = &self.node_type
+            && self
+                .get_attribute(attr_name)
+                .is_some_and(|v| v.trim() == attr_val)
+        {
+            return Some(self);
+        }
+        for child in &mut self.children {
+            if let Some(found) = child.find_by_attr_mut(attr_name, attr_val) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Tek bir DOM öğesinin basit seçici (`#id`, `.class`, `tag`, `tag.class`) ile eşleşip eşleşmediğini kontrol eder.
+    fn matches_simple_selector(&self, sel: &str) -> bool {
+        let NodeType::Element(tag_name) = &self.node_type else {
+            return false;
+        };
+        if let Some(target_id) = sel.strip_prefix('#') {
+            self.get_attribute("id").is_some_and(|v| v.trim() == target_id)
+        } else if let Some(target_cls) = sel.strip_prefix('.') {
+            self.get_attribute("class")
+                .is_some_and(|c| c.split_whitespace().any(|w| w == target_cls))
+        } else if let Some((t, cls)) = sel.split_once('.') {
+            tag_name.eq_ignore_ascii_case(t)
+                && self
+                    .get_attribute("class")
+                    .is_some_and(|c| c.split_whitespace().any(|w| w == cls))
+        } else {
+            tag_name.eq_ignore_ascii_case(sel)
+        }
+    }
+
     /// Basit CSS seçiciyle (`#id`, `.class`, `tag`, `tag.class`) eşleşen ilk düğümü bulur (`document.querySelector`).
     pub fn find_by_selector_mut(&mut self, selector: &str) -> Option<&mut DomNode> {
         let sel = selector.trim();
         if sel.is_empty() {
             return None;
         }
-        if let NodeType::Element(tag_name) = &self.node_type {
-            let matched = if let Some(target_id) = sel.strip_prefix('#') {
-                self.get_attribute("id").is_some_and(|v| v.trim() == target_id)
-            } else if let Some(target_cls) = sel.strip_prefix('.') {
-                self.get_attribute("class")
-                    .is_some_and(|c| c.split_whitespace().any(|w| w == target_cls))
-            } else if let Some((t, cls)) = sel.split_once('.') {
-                tag_name.eq_ignore_ascii_case(t)
-                    && self
-                        .get_attribute("class")
-                        .is_some_and(|c| c.split_whitespace().any(|w| w == cls))
-            } else {
-                tag_name.eq_ignore_ascii_case(sel)
-            };
-            if matched {
-                return Some(self);
-            }
+        if self.matches_simple_selector(sel) {
+            return Some(self);
         }
 
         for child in &mut self.children {
@@ -143,6 +165,46 @@ impl DomNode {
             }
         }
         None
+    }
+
+    /// Belirli özelliğe sahip ilk eşleşen alt düğümü DOM ağacından siler (`element.remove()`).
+    pub fn remove_by_attr(&mut self, attr_name: &str, attr_val: &str) -> bool {
+        if let Some(idx) = self.children.iter().position(|c| {
+            matches!(c.node_type, NodeType::Element(_))
+                && c.get_attribute(attr_name)
+                    .is_some_and(|v| v.trim() == attr_val)
+        }) {
+            self.children.remove(idx);
+            return true;
+        }
+        for child in &mut self.children {
+            if child.remove_by_attr(attr_name, attr_val) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Basit CSS seçiciyle eşleşen ilk alt düğümü DOM ağacından siler (`element.remove()`).
+    pub fn remove_by_selector(&mut self, selector: &str) -> bool {
+        let sel = selector.trim();
+        if sel.is_empty() {
+            return false;
+        }
+        if let Some(idx) = self
+            .children
+            .iter()
+            .position(|c| c.matches_simple_selector(sel))
+        {
+            self.children.remove(idx);
+            return true;
+        }
+        for child in &mut self.children {
+            if child.remove_by_selector(sel) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -635,5 +697,19 @@ mod tests {
         assert!(div.get_attribute("hidden").is_some());
         assert_eq!(div.get_attribute("class"), Some("gizli"));
         assert_eq!(div.children[0].get_text(), "It’s — \"OK\" !");
+    }
+
+    #[test]
+    fn test_dom_dinamik_silme_ve_ozellik_arama() {
+        let mut kok = parse_html(
+            "<body><ul id=\"liste\"><li data-anka-ref=\"r1\">Bir</li><li class=\"sil\">Iki</li></ul></body>",
+        );
+        let r1 = kok.find_by_attr_mut("data-anka-ref", "r1").expect("r1 bulunmali");
+        assert_eq!(r1.get_text(), "Bir");
+
+        assert!(kok.remove_by_selector(".sil"));
+        assert!(kok.find_by_selector_mut(".sil").is_none());
+        assert!(kok.remove_by_attr("data-anka-ref", "r1"));
+        assert!(kok.find_by_attr_mut("data-anka-ref", "r1").is_none());
     }
 }

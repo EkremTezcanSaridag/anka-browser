@@ -76,6 +76,17 @@ pub struct HistoryEntry {
 }
 
 const MAX_HISTORY_ENTRIES: usize = 200;
+const MAX_CLOSED_TABS: usize = 20;
+
+/// Kapatılan bir sekmenin (`Ctrl+Shift+T` ile geri açılabilmesi için) saklanan durumu:
+#[derive(Debug, Clone)]
+struct ClosedTabRecord {
+    url: String,
+    history: Vec<String>,
+    forward_history: Vec<String>,
+    scroll_y: i32,
+    zoom_percent: u32,
+}
 
 /// Tüm açık sekmeleri (`tabs`), aktif sekme indeksini (`active_tab`) ve
 /// diskte kalıcı olarak saklanan yer imleri, çerezler ve gezinme geçmişini yöneten ana tarayıcı durumu:
@@ -89,6 +100,8 @@ pub struct BrowserState {
     pub shield_enabled: bool,
     /// Tüm sekmeler arasında paylaşılan oturum ve HTTP çerez kavanozu
     pub cookies: CookieJar,
+    /// Kapatılan sekmeler yığını (`Ctrl+Shift+T` ile son kapatılanı geri açmak için)
+    closed_tabs: Vec<ClosedTabRecord>,
     /// Yer imlerinin kaydedileceği dosya yolu (`None` ise disk kaydı yapılmaz — test izolasyonu için)
     bookmarks_file: Option<PathBuf>,
     /// Kalıcı çerezlerin kaydedileceği dosya yolu (`None` ise disk kaydı yapılmaz)
@@ -349,6 +362,7 @@ impl BrowserState {
             viewport_width,
             shield_enabled: true,
             cookies,
+            closed_tabs: Vec::new(),
             bookmarks_file,
             cookies_file,
             history_file,
@@ -523,8 +537,8 @@ impl BrowserState {
     pub fn window_title(&self) -> String {
         let tab_info = format!("[Sekme {}/{}]", self.active_tab + 1, self.tabs.len());
         match &self.active().page.page_title {
-            Some(t) => format!("{t} {tab_info} — Anka Browser v0.3.4"),
-            None => format!("Anka Browser v0.3.4 {tab_info} — Telek Engine"),
+            Some(t) => format!("{t} {tab_info} — Anka Browser v0.3.5"),
+            None => format!("Anka Browser v0.3.5 {tab_info} — Telek Engine"),
         }
     }
 
@@ -615,6 +629,29 @@ impl BrowserState {
     }
 
     pub fn close_active_tab(&mut self) {
+        let kapatilan = {
+            let tab = self.active();
+            if !tab.current_url.is_empty()
+                && (self.tabs.len() > 1 || tab.current_url != "http://anka.local/hosgeldiniz")
+            {
+                Some(ClosedTabRecord {
+                    url: tab.current_url.clone(),
+                    history: tab.history.clone(),
+                    forward_history: tab.forward_history.clone(),
+                    scroll_y: tab.scroll_y,
+                    zoom_percent: tab.zoom_percent,
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(rec) = kapatilan {
+            if self.closed_tabs.len() >= MAX_CLOSED_TABS {
+                self.closed_tabs.remove(0);
+            }
+            self.closed_tabs.push(rec);
+        }
+
         if self.tabs.len() <= 1 {
             self.navigate("http://anka.local/hosgeldiniz", false);
             return;
@@ -623,6 +660,23 @@ impl BrowserState {
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
+    }
+
+    /// Kapatılan son sekmeyi geçmişi, kaydırma konumu ve yakınlaştırma oranıyla geri açar (`Ctrl+Shift+T`).
+    pub fn reopen_closed_tab(&mut self) -> bool {
+        if self.tabs.len() >= 5 {
+            return false;
+        }
+        let Some(rec) = self.closed_tabs.pop() else {
+            return false;
+        };
+        self.new_tab(&rec.url);
+        let tab = self.active_mut();
+        tab.history = rec.history;
+        tab.forward_history = rec.forward_history;
+        tab.scroll_y = rec.scroll_y;
+        tab.zoom_percent = rec.zoom_percent;
+        true
     }
 
     pub fn is_current_bookmarked(&self) -> bool {
@@ -1340,7 +1394,7 @@ impl BrowserState {
     pub fn is_interactive_at(&self, canvas_x: i32, canvas_y: i32) -> bool {
         let (lx, ly) = self.canvas_to_layout(canvas_x, canvas_y);
         let tab = self.active();
-        tab.page.display_list.iter().any(|komut| {
+        tab.page.display_list.iter().rev().any(|komut| {
             if komut.href.is_some()
                 || komut.onclick.is_some()
                 || komut.input_name.is_some()
@@ -1370,7 +1424,7 @@ impl BrowserState {
         let mut found_onclick: Option<String> = None;
         let mut found_href: Option<String> = None;
 
-        for komut in &tab.page.display_list {
+        for komut in tab.page.display_list.iter().rev() {
             let draw_x = komut.x as i32 + 4;
             let draw_right = draw_x + komut.width as i32;
             let draw_y = komut.y as i32 - tab.scroll_y;
@@ -1791,7 +1845,7 @@ mod tests {
             state
                 .display_list()
                 .iter()
-                .any(|b| b.text.contains("Anka JS v0.3.4 baslatildi"))
+                .any(|b| b.text.contains("Anka JS v0.3.5 baslatildi"))
         );
 
         // view-source: sayfanin ham HTML kaynağını satır numaralarıyla göstermeli:
@@ -2007,5 +2061,58 @@ mod tests {
         state.close_find();
         assert!(!state.is_find_open());
         assert_eq!(state.find_match_kind(first), None);
+    }
+
+    #[test]
+    fn test_kapatilan_sekmeyi_ctrl_shift_t_ile_geri_acma() {
+        let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 860);
+        assert!(!state.reopen_closed_tab());
+
+        state.new_tab("http://anka.local/oturum");
+        state.zoom_in();
+        state.zoom_in();
+        state.scroll_by(95);
+        assert_eq!(state.tabs.len(), 2);
+
+        state.close_active_tab();
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.current_url(), "http://anka.local/hosgeldiniz");
+
+        // Ctrl+Shift+T kapatılan sekmeyi URL + Zoom + Kaydırma konumuyla geri getirmeli:
+        assert!(state.reopen_closed_tab());
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.current_url(), "http://anka.local/oturum");
+        assert_eq!(state.zoom_percent(), 125);
+        assert_eq!(state.scroll_y(), 95);
+        assert!(!state.reopen_closed_tab());
+    }
+
+    #[test]
+    fn test_z_index_ust_katman_tiklama_onceligi() {
+        let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 860);
+        let html = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+            "<html><head><title>Z-Index Test</title><style>",
+            ".alt { position: relative; z-index: 1; }",
+            ".ust { position: absolute; top: 16px; left: 16px; z-index: 30; background-color: #ef4444; color: #ffffff; padding: 6px; }",
+            "</style></head><body>",
+            "<div class=\"alt\"><a href=\"http://anka.local/gecmis\">Alttaki Link</a></div>",
+            "<div class=\"ust\"><a href=\"http://anka.local/oturum\">Ust Katman</a></div>",
+            "</body></html>"
+        );
+        let loaded = state.active_mut().worker.load_html("http://anka.local/ztest", html, 860, true);
+        state.active_mut().current_url = "http://anka.local/ztest".to_string();
+        state.active_mut().page = loaded;
+
+        let ust = state
+            .display_list()
+            .iter()
+            .find(|b| b.text == "Ust Katman")
+            .expect("Ust Katman linki")
+            .clone();
+        assert_eq!(
+            state.click_at(ust.x as i32 + 8, ust.y as i32 + 6),
+            ClickAction::Navigate("http://anka.local/oturum".to_string())
+        );
     }
 }

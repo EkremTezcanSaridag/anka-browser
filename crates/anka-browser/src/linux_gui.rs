@@ -308,6 +308,7 @@ struct LinuxGuiApp {
     tab_buttons: [usize; MAX_TAB_SLOTS],
     btn_bookmark_toggle: usize,
     btn_shield: usize,
+    btn_zoom_reset: usize,
     url_entry: usize,
     find_bar: usize,
     find_entry: usize,
@@ -365,6 +366,7 @@ fn arayuzu_guncelle(api: &GtkCairoApi, app: &LinuxGuiApp) {
     };
     let bm_c = to_cstr(bm_label);
     let shield_c = to_cstr(&app.state.shield_button_label());
+    let zoom_c = to_cstr(&format!("%{}", app.state.zoom_percent()));
     let find_info_c = to_cstr(&app.state.find_status_text());
 
     unsafe {
@@ -373,6 +375,7 @@ fn arayuzu_guncelle(api: &GtkCairoApi, app: &LinuxGuiApp) {
         (api.gtk_label_set_text)(app.status_label as *mut GtkLabel, status_c.as_ptr());
         (api.gtk_button_set_label)(app.btn_bookmark_toggle as *mut GtkButton, bm_c.as_ptr());
         (api.gtk_button_set_label)(app.btn_shield as *mut GtkButton, shield_c.as_ptr());
+        (api.gtk_button_set_label)(app.btn_zoom_reset as *mut GtkButton, zoom_c.as_ptr());
         (api.gtk_label_set_text)(
             app.find_info_label as *mut GtkLabel,
             find_info_c.as_ptr(),
@@ -779,7 +782,37 @@ unsafe extern "C" fn on_find_close_clicked(_widget: *mut GtkWidget, _data: *mut 
     }
 }
 
-/// Pencere geneli tarayıcı kısayolları (`Ctrl+T`, `Ctrl+W`, `Ctrl+L`, `Ctrl+R`, `F5`, `Ctrl+U`, `Ctrl+F`, `Ctrl+`/`-`/`0`):
+unsafe extern "C" fn on_zoom_out_clicked(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        app.state.zoom_out();
+        arayuzu_guncelle(api, app);
+    }
+}
+
+unsafe extern "C" fn on_zoom_reset_clicked(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        app.state.zoom_reset();
+        arayuzu_guncelle(api, app);
+    }
+}
+
+unsafe extern "C" fn on_zoom_in_clicked(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        app.state.zoom_in();
+        arayuzu_guncelle(api, app);
+    }
+}
+
+/// Pencere geneli tarayıcı kısayolları (`Ctrl+T`, `Ctrl+Shift+T`, `Ctrl+W`, `Ctrl+L`, `Ctrl+R`, `F5`, `Ctrl+U`, `Ctrl+F`, `Ctrl+`/`-`/`0`):
 unsafe extern "C" fn on_window_key_press(
     _widget: *mut GtkWidget,
     event: *const GdkEvent,
@@ -855,6 +888,16 @@ unsafe extern "C" fn on_window_key_press(
             && let Some(app) = guard.as_mut()
         {
             app.state.reload();
+            arayuzu_guncelle(api, app);
+        }
+        return 1;
+    }
+
+    if ctrl && (mod_state & GDK_SHIFT_MASK) != 0 && matches!(keyval, 0x0074 | 0x0054) {
+        if let Ok(mut guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_mut()
+            && app.state.reopen_closed_tab()
+        {
             arayuzu_guncelle(api, app);
         }
         return 1;
@@ -951,8 +994,10 @@ unsafe extern "C" fn on_canvas_scroll(
     let mut dir: c_int = -1;
     let mut delta_x: c_double = 0.0;
     let mut delta_y: c_double = 0.0;
+    let mut mod_state: u32 = 0;
 
     let scroll_step = unsafe {
+        let _ = (api.gdk_event_get_state)(event, &mut mod_state);
         if (api.gdk_event_get_scroll_direction)(event, &mut dir) != 0 {
             match dir {
                 GDK_SCROLL_UP => -40,
@@ -965,6 +1010,20 @@ unsafe extern "C" fn on_canvas_scroll(
             0
         }
     };
+
+    if (mod_state & GDK_CONTROL_MASK) != 0 && scroll_step != 0 {
+        if let Ok(mut guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_mut()
+        {
+            if scroll_step < 0 {
+                app.state.zoom_in();
+            } else {
+                app.state.zoom_out();
+            }
+            arayuzu_guncelle(api, app);
+        }
+        return 1;
+    }
 
     if scroll_step != 0
         && let Ok(mut guard) = LINUX_APP.lock()
@@ -1475,6 +1534,10 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         let btn_bookmark_toggle = (api.gtk_button_new_with_label)(to_cstr("☆ Yer Imi").as_ptr());
         let btn_shield =
             (api.gtk_button_new_with_label)(to_cstr(&state.shield_button_label()).as_ptr());
+        let btn_zoom_out = (api.gtk_button_new_with_label)(to_cstr("-").as_ptr());
+        let btn_zoom_reset =
+            (api.gtk_button_new_with_label)(to_cstr(&format!("%{}", state.zoom_percent())).as_ptr());
+        let btn_zoom_in = (api.gtk_button_new_with_label)(to_cstr("+").as_ptr());
 
         (api.gtk_entry_set_text)(
             url_entry as *mut GtkEntry,
@@ -1491,6 +1554,9 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_go, 0, 0, 0);
         (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_bookmark_toggle, 0, 0, 0);
         (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_shield, 0, 0, 0);
+        (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_zoom_out, 0, 0, 0);
+        (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_zoom_reset, 0, 0, 0);
+        (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_zoom_in, 0, 0, 0);
 
         connect_signal(api, btn_back, "clicked", on_back_clicked as GCallback);
         connect_signal(api, btn_forward, "clicked", on_forward_clicked as GCallback);
@@ -1517,6 +1583,19 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             "clicked",
             on_shield_toggle_clicked as GCallback,
         );
+        connect_signal(
+            api,
+            btn_zoom_out,
+            "clicked",
+            on_zoom_out_clicked as GCallback,
+        );
+        connect_signal(
+            api,
+            btn_zoom_reset,
+            "clicked",
+            on_zoom_reset_clicked as GCallback,
+        );
+        connect_signal(api, btn_zoom_in, "clicked", on_zoom_in_clicked as GCallback);
 
         // SAYFA İÇİ ARAMA ÇUBUĞU (`Ctrl+F`, varsayılan olarak gizli)
         let find_bar = (api.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 6);
@@ -1606,6 +1685,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             tab_buttons,
             btn_bookmark_toggle: btn_bookmark_toggle as usize,
             btn_shield: btn_shield as usize,
+            btn_zoom_reset: btn_zoom_reset as usize,
             url_entry: url_entry as usize,
             find_bar: find_bar as usize,
             find_entry: find_entry as usize,
