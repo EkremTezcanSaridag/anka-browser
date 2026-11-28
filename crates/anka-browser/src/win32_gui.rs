@@ -43,7 +43,14 @@ const WM_KEYDOWN: u32 = 0x0100;
 const WM_CHAR: u32 = 0x0102;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_TIMER: u32 = 0x0113;
+
+const MF_STRING: u32 = 0x0000;
+const TPM_RIGHTBUTTON: u32 = 0x0002;
+const TPM_RETURNCMD: u32 = 0x0100;
+const ID_TIMER_ASYNC: usize = 1;
 
 const VK_BACK: usize = 0x08;
 const VK_TAB: usize = 0x09;
@@ -94,6 +101,14 @@ const ID_BTN_ZOOM_RESET: usize = 119;
 const ID_BTN_ZOOM_IN: usize = 120;
 const ID_BTN_TAB_BASE: usize = 200;
 const MAX_TAB_SLOTS: usize = 5;
+
+const ID_CTX_OPEN_TAB: usize = 301;
+const ID_CTX_DL_HREF: usize = 302;
+const ID_CTX_DL_IMG: usize = 303;
+const ID_CTX_SAVE_PAGE: usize = 304;
+const ID_CTX_DOWNLOADS: usize = 305;
+const ID_CTX_VIEW_SOURCE: usize = 306;
+const ID_CTX_DEVTOOLS: usize = 307;
 
 const TOOLBAR_HEIGHT: i32 = 84;
 const FIND_BAR_HEIGHT: i32 = 34;
@@ -214,6 +229,26 @@ unsafe extern "system" {
     fn SendMessageW(hWnd: HWND, msg: u32, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     fn SetFocus(hWnd: HWND) -> HWND;
     fn GetKeyState(nVirtKey: i32) -> i16;
+    fn SetTimer(hWnd: HWND, nIDEvent: usize, uElapse: u32, lpTimerFunc: *const c_void) -> usize;
+    fn KillTimer(hWnd: HWND, uIDEvent: usize) -> i32;
+    fn ClientToScreen(hWnd: HWND, lpPoint: *mut POINT) -> i32;
+    fn CreatePopupMenu() -> HMENU;
+    fn AppendMenuW(
+        hMenu: HMENU,
+        uFlags: u32,
+        uIDNewItem: usize,
+        lpNewItem: *const u16,
+    ) -> i32;
+    fn TrackPopupMenu(
+        hMenu: HMENU,
+        uFlags: u32,
+        x: i32,
+        y: i32,
+        nReserved: i32,
+        hWnd: HWND,
+        prcRect: *const RECT,
+    ) -> i32;
+    fn DestroyMenu(hMenu: HMENU) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -849,6 +884,7 @@ unsafe extern "system" fn wnd_proc(
                     st.btn_find_close = btn_find_close as usize;
                     pencereyi_yenile(hwnd, st);
                 }
+                SetTimer(hwnd, ID_TIMER_ASYNC, 200, null());
             }
             0
         }
@@ -1175,6 +1211,129 @@ unsafe extern "system" fn wnd_proc(
             };
 
             win32_sayfa_eylemi_uygula(hwnd, action);
+            0
+        }
+
+        WM_RBUTTONUP => {
+            let click_x = (lparam & 0xFFFF) as i16 as i32;
+            let click_y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let target = {
+                DURUM.lock().ok().and_then(|g| {
+                    g.as_ref().and_then(|st| {
+                        let top_y = top_canvas_offset(&st.state);
+                        if click_y >= top_y {
+                            Some(st.state.inspect_at(click_x, click_y - top_y))
+                        } else {
+                            None
+                        }
+                    })
+                })
+            };
+            if let Some((href_opt, img_opt)) = target {
+                let mut pt = POINT {
+                    x: click_x,
+                    y: click_y,
+                };
+                let cmd = unsafe {
+                    ClientToScreen(hwnd, &mut pt);
+                    let menu = CreatePopupMenu();
+                    if href_opt.is_some() {
+                        let lbl_tab = to_wide("Baglantiyi Yeni Sekmede Ac");
+                        let lbl_dl = to_wide("Baglantiyi Indir");
+                        AppendMenuW(menu, MF_STRING, ID_CTX_OPEN_TAB, lbl_tab.as_ptr());
+                        AppendMenuW(menu, MF_STRING, ID_CTX_DL_HREF, lbl_dl.as_ptr());
+                    }
+                    if img_opt.is_some() {
+                        let lbl_img = to_wide("Resmi Indir");
+                        AppendMenuW(menu, MF_STRING, ID_CTX_DL_IMG, lbl_img.as_ptr());
+                    }
+                    let lbl_save = to_wide("Sayfayi HTML Olarak Kaydet (Ctrl+S)");
+                    let lbl_dl_mgr = to_wide("Indirilenler (Ctrl+J)");
+                    let lbl_src = to_wide("Sayfa Kaynagini Gor (Ctrl+U)");
+                    let lbl_dev = to_wide("Gelistirici Araclari (DevTools)");
+                    AppendMenuW(menu, MF_STRING, ID_CTX_SAVE_PAGE, lbl_save.as_ptr());
+                    AppendMenuW(menu, MF_STRING, ID_CTX_DOWNLOADS, lbl_dl_mgr.as_ptr());
+                    AppendMenuW(menu, MF_STRING, ID_CTX_VIEW_SOURCE, lbl_src.as_ptr());
+                    AppendMenuW(menu, MF_STRING, ID_CTX_DEVTOOLS, lbl_dev.as_ptr());
+                    let chosen = TrackPopupMenu(
+                        menu,
+                        TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                        pt.x,
+                        pt.y,
+                        0,
+                        hwnd,
+                        null(),
+                    );
+                    DestroyMenu(menu);
+                    chosen as usize
+                };
+
+                match cmd {
+                    ID_CTX_OPEN_TAB => {
+                        if let Some(url) = href_opt
+                            && let Ok(mut guard) = DURUM.lock()
+                            && let Some(st) = guard.as_mut()
+                        {
+                            if st.state.tabs.len() < MAX_TAB_SLOTS {
+                                st.state.new_tab(&url);
+                            } else {
+                                st.state.navigate(&url, true);
+                            }
+                            pencereyi_yenile(hwnd, st);
+                        }
+                    }
+                    ID_CTX_DL_HREF | ID_CTX_DL_IMG => {
+                        let dl_url = if cmd == ID_CTX_DL_IMG {
+                            img_opt
+                        } else {
+                            href_opt
+                        };
+                        if let Some(url) = dl_url
+                            && let Ok(mut guard) = DURUM.lock()
+                            && let Some(st) = guard.as_mut()
+                        {
+                            let _ = st.state.download_url(&url);
+                            pencereyi_yenile(hwnd, st);
+                        }
+                    }
+                    ID_CTX_SAVE_PAGE => {
+                        if let Ok(mut guard) = DURUM.lock()
+                            && let Some(st) = guard.as_mut()
+                        {
+                            let _ = st.state.save_current_page();
+                            pencereyi_yenile(hwnd, st);
+                        }
+                    }
+                    ID_CTX_DOWNLOADS => {
+                        sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/indirilenler", true);
+                    }
+                    ID_CTX_VIEW_SOURCE => {
+                        let cur = DURUM
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|s| s.state.current_url().to_string()))
+                            .unwrap_or_default();
+                        if !cur.is_empty() && !cur.starts_with("view-source:") {
+                            sayfayi_yukle_ve_yenile(hwnd, &format!("view-source:{cur}"), true);
+                        }
+                    }
+                    ID_CTX_DEVTOOLS => {
+                        sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/gelistirici", true);
+                    }
+                    _ => {}
+                }
+            }
+            0
+        }
+
+        WM_TIMER => {
+            if wparam == ID_TIMER_ASYNC
+                && let Ok(mut guard) = DURUM.lock()
+                && let Some(st) = guard.as_mut()
+                && st.state.tick_async(200)
+            {
+                pencereyi_yenile(hwnd, st);
+            }
             0
         }
 
@@ -1702,6 +1861,7 @@ unsafe extern "system" fn wnd_proc(
 
         WM_DESTROY => {
             unsafe {
+                KillTimer(hwnd, ID_TIMER_ASYNC);
                 PostQuitMessage(0);
             }
             0
@@ -1894,6 +2054,17 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                     continue;
                 } else if ctrl && msg.wParam == b'H' as usize {
                     sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/gecmis", true);
+                    continue;
+                } else if ctrl && msg.wParam == b'J' as usize {
+                    sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/indirilenler", true);
+                    continue;
+                } else if ctrl && msg.wParam == b'S' as usize {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        let _ = st.state.save_current_page();
+                        pencereyi_yenile(hwnd, st);
+                    }
                     continue;
                 } else if ctrl && msg.wParam == b'U' as usize {
                     let cur = DURUM

@@ -312,6 +312,13 @@ pub struct JsTimer {
     pub code: String,
 }
 
+/// `fetch(url).then(callback)` ile kuyruğa alınan asenkron ağ görevi:
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsFetchTask {
+    pub url: String,
+    pub callback: String,
+}
+
 /// Her bir tarayıcı sekmesine ait canlı JavaScript çalışma ortamı (Runtime):
 /// Değişkenleri (`let sayac = 0`), fonksiyonları (`function artir() { ... }`),
 /// `document.title` güncellemesini ve `console.log(...)` kayıtlarını saklar!
@@ -326,12 +333,66 @@ pub struct JsRuntime {
     next_created_id: usize,
     /// `setTimeout(...)` ile bekleyen zamanlayıcı görevleri
     pub pending_timers: Vec<JsTimer>,
+    /// `fetch(...)` ile bekleyen ağ istekleri
+    pub pending_fetches: Vec<JsFetchTask>,
 }
 
 impl JsRuntime {
     /// Yeni ve boş bir JavaScript çalışma zamanı oluşturur.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Bekleyen `setTimeout` veya `fetch` görevi varsa `true` döner (GUI timer döngüsü için).
+    pub fn has_pending_async(&self) -> bool {
+        !self.pending_timers.is_empty() || !self.pending_fetches.is_empty()
+    }
+
+    /// Tanımlı fonksiyonu (`name`) verilen argümanlarla çalıştırır (parametreleri geçici bağlayarak).
+    fn call_function_by_name(
+        &mut self,
+        name: &str,
+        args: Vec<JsValue>,
+        dom: &mut DomNode,
+        steps: &mut usize,
+    ) -> JsValue {
+        let Some(func) = self.functions.get(name).cloned() else {
+            return JsValue::Undefined;
+        };
+        let mut saved = Vec::new();
+        for (idx, param) in func.params.iter().enumerate() {
+            saved.push((param.clone(), self.variables.get(param).cloned()));
+            let arg_val = args.get(idx).cloned().unwrap_or(JsValue::Undefined);
+            self.variables.insert(param.clone(), arg_val);
+        }
+        let ret = self.exec_block(&func.body, dom, steps);
+        for (param, old_val) in saved {
+            match old_val {
+                Some(v) => {
+                    self.variables.insert(param, v);
+                }
+                None => {
+                    self.variables.remove(&param);
+                }
+            }
+        }
+        ret
+    }
+
+    /// `fetch(...).then(...)` veya zamanlayıcı dönüşünde geri çağrıyı argümanıyla yürütür.
+    pub fn invoke_callback(
+        &mut self,
+        callback: &str,
+        args: Vec<JsValue>,
+        dom: &mut DomNode,
+    ) -> JsValue {
+        let trimmed = callback.trim();
+        let bare = trimmed.strip_suffix("()").unwrap_or(trimmed);
+        if self.functions.contains_key(bare) {
+            let mut steps = 0usize;
+            return self.call_function_by_name(bare, args, dom, &mut steps);
+        }
+        self.eval(trimmed, dom)
     }
 
     /// Belirtilen süre (`elapsed_ms`) dolan bekleyen `setTimeout` görevlerini yürütür.
@@ -349,7 +410,7 @@ impl JsRuntime {
         self.pending_timers = remaining;
         let count = due.len();
         for code in due {
-            self.eval(&code, dom);
+            self.invoke_callback(&code, Vec::new(), dom);
         }
         count
     }
@@ -942,11 +1003,15 @@ impl JsRuntime {
                 v
             }
             Token::Function => {
-                // Anonim callback fonksiyonu: `function() { ... }`
+                // Anonim callback fonksiyonu: `function(veri) { ... }`
                 *pos += 1;
+                let mut params = Vec::new();
                 if matches!(tokens.get(*pos), Some(Token::LParen)) {
                     *pos += 1;
                     while *pos < tokens.len() && !matches!(tokens[*pos], Token::RParen) {
+                        if let Token::Ident(p) = &tokens[*pos] {
+                            params.push(p.clone());
+                        }
                         *pos += 1;
                     }
                     if matches!(tokens.get(*pos), Some(Token::RParen)) {
@@ -957,10 +1022,7 @@ impl JsRuntime {
                 let anon_name = format!("__anka_cb_{}", self.functions.len());
                 self.functions.insert(
                     anon_name.clone(),
-                    JsFunction {
-                        params: Vec::new(),
-                        body,
-                    },
+                    JsFunction { params, body },
                 );
                 JsValue::Str(format!("{anon_name}()"))
             }
@@ -1057,32 +1119,38 @@ impl JsRuntime {
                     return JsValue::Number(self.pending_timers.len() as f64);
                 }
 
+                // 2.6. `fetch(url).then(cb)` veya `fetch(url, cb)`
+                if name == "fetch" && matches!(tokens.get(*pos), Some(Token::LParen)) {
+                    *pos += 1;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let url = args.first().map_or_else(String::new, JsValue::to_js_string);
+                    let mut callback = args
+                        .get(1)
+                        .map_or_else(String::new, JsValue::to_js_string);
+                    if matches!(tokens.get(*pos), Some(Token::Dot))
+                        && matches!(tokens.get(*pos + 1), Some(Token::Ident(m)) if m == "then")
+                        && matches!(tokens.get(*pos + 2), Some(Token::LParen))
+                    {
+                        *pos += 3;
+                        let then_args = self.parse_call_args(tokens, pos, dom, steps);
+                        if let Some(cb_val) = then_args.first() {
+                            callback = cb_val.to_js_string();
+                        }
+                    }
+                    if !url.trim().is_empty() && !callback.trim().is_empty() {
+                        self.pending_fetches.push(JsFetchTask {
+                            url: url.trim().to_string(),
+                            callback: callback.trim().to_string(),
+                        });
+                    }
+                    return JsValue::Undefined;
+                }
+
                 // 3. Kullanıcı tanımlı fonksiyon çağrısı: `artir()` veya `topla(3, 5)`
                 if matches!(tokens.get(*pos), Some(Token::LParen)) {
                     *pos += 1;
                     let args = self.parse_call_args(tokens, pos, dom, steps);
-                    if let Some(func) = self.functions.get(&name).cloned() {
-                        // Parametreleri geçici olarak bağla ve fonksiyon gövdesini çalıştır
-                        let mut saved = Vec::new();
-                        for (idx, param) in func.params.iter().enumerate() {
-                            saved.push((param.clone(), self.variables.get(param).cloned()));
-                            let arg_val = args.get(idx).cloned().unwrap_or(JsValue::Undefined);
-                            self.variables.insert(param.clone(), arg_val);
-                        }
-                        let ret = self.exec_block(&func.body, dom, steps);
-                        for (param, old_val) in saved {
-                            match old_val {
-                                Some(v) => {
-                                    self.variables.insert(param, v);
-                                }
-                                None => {
-                                    self.variables.remove(&param);
-                                }
-                            }
-                        }
-                        return ret;
-                    }
-                    return JsValue::Undefined;
+                    return self.call_function_by_name(&name, args, dom, steps);
                 }
 
                 // 4. Değişken veya fonksiyon referansı okuması (+ `.innerText` / `.value` okuması)
@@ -1334,6 +1402,37 @@ mod tests {
         assert_eq!(
             dom.find_by_id_mut("ad").unwrap().get_attribute("value"),
             Some("Zamanlayici Calisti")
+        );
+    }
+
+    #[test]
+    fn test_fetch_then_ve_parametre_aktarimi() {
+        let mut dom = parse_html("<body><p id=\"sonuc\">Bekleniyor</p></body>");
+        let mut js = JsRuntime::new();
+
+        js.eval(
+            r##"
+            fetch("http://anka.local/saat").then(function(yanit) {
+                document.getElementById("sonuc").innerText = "API: " + yanit;
+            });
+            "##,
+            &mut dom,
+        );
+
+        assert!(js.has_pending_async());
+        assert_eq!(js.pending_fetches.len(), 1);
+        let task = js.pending_fetches.remove(0);
+        assert_eq!(task.url, "http://anka.local/saat");
+
+        js.invoke_callback(
+            &task.callback,
+            vec![JsValue::Str("Anka 01:00 UTC".to_string())],
+            &mut dom,
+        );
+        assert!(!js.has_pending_async());
+        assert_eq!(
+            dom.find_by_id_mut("sonuc").unwrap().get_text(),
+            "API: Anka 01:00 UTC"
         );
     }
 }

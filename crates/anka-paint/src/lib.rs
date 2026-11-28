@@ -617,6 +617,20 @@ pub struct PaintCommand {
     pub is_italic: bool,
 }
 
+/// Opaklık yüzdesine (`0..=100`) göre rengi beyaz tabana yaklaştırır (`opacity: 0.6`).
+fn blend_with_white(c: RgbColor, opacity_pct: u8) -> RgbColor {
+    if opacity_pct >= 100 {
+        return c;
+    }
+    let a = opacity_pct as u16;
+    let inv = 100 - a;
+    RgbColor {
+        r: ((c.r as u16 * a + 255 * inv) / 100) as u8,
+        g: ((c.g as u16 * a + 255 * inv) / 100) as u8,
+        b: ((c.b as u16 * a + 255 * inv) / 100) as u8,
+    }
+}
+
 /// `anka-layout` modülünden gelen koordinatlı kutuları (`LayoutBox`),
 /// ekranın doğrudan boyayabileceği RGB renkli çizim emirlerine (`PaintCommand`) dönüştürür.
 pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
@@ -628,6 +642,19 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
     let mut commands = Vec::with_capacity(ordered.len());
 
     for b in ordered {
+        let opacity = b.opacity_pct.min(100);
+        let color = blend_with_white(RgbColor::from_css_name(&b.color), opacity);
+        let bg_color = b
+            .bg_color
+            .as_deref()
+            .and_then(RgbColor::try_from_css)
+            .map(|c| blend_with_white(c, opacity));
+        let border_color = b
+            .border_color
+            .as_deref()
+            .and_then(RgbColor::try_from_css)
+            .map(|c| blend_with_white(c, opacity));
+
         commands.push(PaintCommand {
             tag: b.tag.clone(),
             text: b.text.clone(),
@@ -638,9 +665,9 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             font_size: b.font_size,
             padding: b.padding,
             text_align: b.text_align.clone(),
-            color: RgbColor::from_css_name(&b.color),
-            bg_color: b.bg_color.as_deref().and_then(RgbColor::try_from_css),
-            border_color: b.border_color.as_deref().and_then(RgbColor::try_from_css),
+            color,
+            bg_color,
+            border_color,
             href: b.href.clone(),
             image_src: b.image_src.clone(),
             image: None,
@@ -695,6 +722,7 @@ mod tests {
                 is_bold: true,
                 is_italic: false,
                 z_index: 10,
+                opacity_pct: 100,
             },
             LayoutBox {
                 tag: "h1".to_string(),
@@ -723,6 +751,7 @@ mod tests {
                 is_bold: true,
                 is_italic: false,
                 z_index: 0,
+                opacity_pct: 100,
             },
         ];
 
@@ -748,6 +777,13 @@ mod tests {
                 b: 249
             })
         );
+
+        let mut yarim = kutular[0].clone();
+        yarim.opacity_pct = 50;
+        let bl = build_display_list(&[yarim]);
+        assert_eq!(bl[0].color, RgbColor { r: 255, g: 255, b: 255 });
+        let soft_bg = bl[0].bg_color.expect("yarim saydam bg");
+        assert!(soft_bg.r > 239 && soft_bg.g > 150);
     }
 
     #[test]

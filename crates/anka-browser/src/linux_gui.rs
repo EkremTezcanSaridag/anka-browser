@@ -120,14 +120,21 @@ struct GtkCairoApi {
     gtk_widget_show_all: unsafe extern "C" fn(*mut GtkWidget),
     gtk_widget_set_can_focus: unsafe extern "C" fn(*mut GtkWidget, c_int),
     gtk_widget_grab_focus: unsafe extern "C" fn(*mut GtkWidget),
+    gtk_menu_new: unsafe extern "C" fn() -> *mut GtkWidget,
+    gtk_menu_item_new_with_label: unsafe extern "C" fn(*const c_char) -> *mut GtkWidget,
+    gtk_menu_shell_append: unsafe extern "C" fn(*mut c_void, *mut GtkWidget),
+    gtk_menu_popup_at_pointer: unsafe extern "C" fn(*mut c_void, *const GdkEvent),
 
     gdk_event_get_coords: unsafe extern "C" fn(*const GdkEvent, *mut c_double, *mut c_double) -> c_int,
+    gdk_event_get_button: unsafe extern "C" fn(*const GdkEvent, *mut u32) -> c_int,
     gdk_event_get_scroll_direction: unsafe extern "C" fn(*const GdkEvent, *mut c_int) -> c_int,
     gdk_event_get_scroll_deltas:
         unsafe extern "C" fn(*const GdkEvent, *mut c_double, *mut c_double) -> c_int,
     gdk_event_get_keyval: unsafe extern "C" fn(*const GdkEvent, *mut u32) -> c_int,
     gdk_event_get_state: unsafe extern "C" fn(*const GdkEvent, *mut u32) -> c_int,
     gdk_keyval_to_unicode: unsafe extern "C" fn(u32) -> u32,
+    gdk_threads_add_timeout:
+        unsafe extern "C" fn(u32, unsafe extern "C" fn(*mut c_void) -> c_int, *mut c_void) -> u32,
 
     g_signal_connect_data: unsafe extern "C" fn(
         *mut c_void,
@@ -262,13 +269,19 @@ fn gtk_api() -> Option<&'static GtkCairoApi> {
                 gtk_widget_show_all: load_sym(gtk, c"gtk_widget_show_all")?,
                 gtk_widget_set_can_focus: load_sym(gtk, c"gtk_widget_set_can_focus")?,
                 gtk_widget_grab_focus: load_sym(gtk, c"gtk_widget_grab_focus")?,
+                gtk_menu_new: load_sym(gtk, c"gtk_menu_new")?,
+                gtk_menu_item_new_with_label: load_sym(gtk, c"gtk_menu_item_new_with_label")?,
+                gtk_menu_shell_append: load_sym(gtk, c"gtk_menu_shell_append")?,
+                gtk_menu_popup_at_pointer: load_sym(gtk, c"gtk_menu_popup_at_pointer")?,
 
                 gdk_event_get_coords: load_sym(gdk, c"gdk_event_get_coords")?,
+                gdk_event_get_button: load_sym(gdk, c"gdk_event_get_button")?,
                 gdk_event_get_scroll_direction: load_sym(gdk, c"gdk_event_get_scroll_direction")?,
                 gdk_event_get_scroll_deltas: load_sym(gdk, c"gdk_event_get_scroll_deltas")?,
                 gdk_event_get_keyval: load_sym(gdk, c"gdk_event_get_keyval")?,
                 gdk_event_get_state: load_sym(gdk, c"gdk_event_get_state")?,
                 gdk_keyval_to_unicode: load_sym(gdk, c"gdk_keyval_to_unicode")?,
+                gdk_threads_add_timeout: load_sym(gdk, c"gdk_threads_add_timeout")?,
 
                 g_signal_connect_data: load_sym(gobj, c"g_signal_connect_data")?,
 
@@ -319,6 +332,7 @@ struct LinuxGuiApp {
 }
 
 static LINUX_APP: Mutex<Option<LinuxGuiApp>> = Mutex::new(None);
+static CONTEXT_MENU_TARGET: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
 
 fn to_cstr(s: &str) -> CString {
     CString::new(s).unwrap_or_else(|_| CString::new("").unwrap())
@@ -576,6 +590,164 @@ unsafe extern "C" fn on_example_clicked(_widget: *mut GtkWidget, _data: *mut c_v
     adres_yukle("https://example.com", true);
 }
 
+unsafe extern "C" fn on_ctx_open_new_tab(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    let target = CONTEXT_MENU_TARGET.lock().ok().and_then(|g| g.0.clone());
+    if let Some(url) = target
+        && let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        if app.state.tabs.len() < MAX_TAB_SLOTS {
+            app.state.new_tab(&url);
+        } else {
+            app.state.navigate(&url, true);
+        }
+        arayuzu_guncelle(api, app);
+    }
+}
+
+unsafe extern "C" fn on_ctx_download_target(_widget: *mut GtkWidget, data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    let use_img = (data as usize) == 1;
+    let target = CONTEXT_MENU_TARGET
+        .lock()
+        .ok()
+        .and_then(|g| if use_img { g.1.clone() } else { g.0.clone() });
+    if let Some(url) = target
+        && let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        let _ = app.state.download_url(&url);
+        arayuzu_guncelle(api, app);
+    }
+}
+
+unsafe extern "C" fn on_ctx_save_page(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        let _ = app.state.save_current_page();
+        arayuzu_guncelle(api, app);
+    }
+}
+
+unsafe extern "C" fn on_ctx_open_route(_widget: *mut GtkWidget, data: *mut c_void) {
+    let route = match data as usize {
+        1 => "http://anka.local/gelistirici",
+        _ => "http://anka.local/indirilenler",
+    };
+    adres_yukle(route, true);
+}
+
+unsafe extern "C" fn on_ctx_view_source(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let cur = LINUX_APP
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|a| a.state.current_url().to_string()))
+        .unwrap_or_default();
+    if !cur.is_empty() && !cur.starts_with("view-source:") {
+        adres_yukle(&format!("view-source:{cur}"), true);
+    }
+}
+
+unsafe fn append_context_item(
+    api: &GtkCairoApi,
+    menu: *mut GtkWidget,
+    label: &str,
+    cb: GCallback,
+    user_data: usize,
+) {
+    let c_label = to_cstr(label);
+    unsafe {
+        let item = (api.gtk_menu_item_new_with_label)(c_label.as_ptr());
+        connect_signal_with_data(api, item, "activate", cb, user_data);
+        (api.gtk_menu_shell_append)(menu, item);
+    }
+}
+
+unsafe fn show_canvas_context_menu(
+    api: &GtkCairoApi,
+    event: *const GdkEvent,
+    href: Option<String>,
+    img: Option<String>,
+) {
+    let has_href = href.is_some();
+    let has_img = img.is_some();
+    if let Ok(mut slot) = CONTEXT_MENU_TARGET.lock() {
+        *slot = (href, img);
+    }
+    unsafe {
+        let menu = (api.gtk_menu_new)();
+        if has_href {
+            append_context_item(
+                api,
+                menu,
+                "Baglantiyi Yeni Sekmede Ac",
+                on_ctx_open_new_tab as GCallback,
+                0,
+            );
+            append_context_item(
+                api,
+                menu,
+                "Baglantiyi Indir",
+                on_ctx_download_target as GCallback,
+                0,
+            );
+        }
+        if has_img {
+            append_context_item(
+                api,
+                menu,
+                "Resmi Indir",
+                on_ctx_download_target as GCallback,
+                1,
+            );
+        }
+        append_context_item(
+            api,
+            menu,
+            "Sayfayi HTML Olarak Kaydet (Ctrl+S)",
+            on_ctx_save_page as GCallback,
+            0,
+        );
+        append_context_item(
+            api,
+            menu,
+            "Indirilenler (Ctrl+J)",
+            on_ctx_open_route as GCallback,
+            0,
+        );
+        append_context_item(
+            api,
+            menu,
+            "Sayfa Kaynagini Gor (Ctrl+U)",
+            on_ctx_view_source as GCallback,
+            0,
+        );
+        append_context_item(
+            api,
+            menu,
+            "Gelistirici Araclari (DevTools)",
+            on_ctx_open_route as GCallback,
+            1,
+        );
+        (api.gtk_widget_show_all)(menu);
+        (api.gtk_menu_popup_at_pointer)(menu, event);
+    }
+}
+
+unsafe extern "C" fn on_async_timer_tick(_data: *mut c_void) -> c_int {
+    let Some(api) = gtk_api() else { return 0 };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+        && app.state.tick_async(200)
+    {
+        arayuzu_guncelle(api, app);
+    }
+    1
+}
+
 unsafe extern "C" fn on_canvas_button_press(
     widget: *mut GtkWidget,
     event: *const GdkEvent,
@@ -586,6 +758,22 @@ unsafe extern "C" fn on_canvas_button_press(
     let mut y: c_double = 0.0;
     let ok = unsafe { (api.gdk_event_get_coords)(event, &mut x, &mut y) };
     if ok == 0 {
+        return 0;
+    }
+
+    let mut button: u32 = 1;
+    let _ = unsafe { (api.gdk_event_get_button)(event, &mut button) };
+    if button == 3 {
+        let target = LINUX_APP
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|app| app.state.inspect_at(x as i32, y as i32)));
+        if let Some((href, img)) = target {
+            unsafe {
+                show_canvas_context_menu(api, event, href, img);
+            }
+            return 1;
+        }
         return 0;
     }
 
@@ -939,6 +1127,21 @@ unsafe extern "C" fn on_window_key_press(
 
     if ctrl && matches!(keyval, 0x0068 | 0x0048) {
         adres_yukle("http://anka.local/gecmis", true);
+        return 1;
+    }
+
+    if ctrl && matches!(keyval, 0x006a | 0x004a) {
+        adres_yukle("http://anka.local/indirilenler", true);
+        return 1;
+    }
+
+    if ctrl && matches!(keyval, 0x0073 | 0x0053) {
+        if let Ok(mut guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_mut()
+        {
+            let _ = app.state.save_current_page();
+            arayuzu_guncelle(api, app);
+        }
         return 1;
     }
 
@@ -1702,6 +1905,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             *guard = Some(app);
         }
 
+        (api.gdk_threads_add_timeout)(200, on_async_timer_tick, null_mut());
         (api.gtk_main)();
         true
     }
