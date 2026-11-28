@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use anka_html::DomNode;
+use anka_html::{DomNode, NodeType};
 
 /// JavaScript dilindeki temel veri tipleri:
 #[derive(Debug, Clone, PartialEq)]
@@ -305,6 +305,13 @@ fn tokenize(src: &str) -> Vec<Token> {
     tokens
 }
 
+/// `setTimeout(callback, delayMs)` ile kuyruğa alınan zamanlayıcı görevi:
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsTimer {
+    pub delay_ms: u64,
+    pub code: String,
+}
+
 /// Her bir tarayıcı sekmesine ait canlı JavaScript çalışma ortamı (Runtime):
 /// Değişkenleri (`let sayac = 0`), fonksiyonları (`function artir() { ... }`),
 /// `document.title` güncellemesini ve `console.log(...)` kayıtlarını saklar!
@@ -314,12 +321,81 @@ pub struct JsRuntime {
     functions: HashMap<String, JsFunction>,
     pub document_title: Option<String>,
     pub logs: Vec<String>,
+    /// `document.createElement(...)` ile üretilip henüz `appendChild` bekleyen DOM düğümleri
+    pub created_nodes: HashMap<String, DomNode>,
+    next_created_id: usize,
+    /// `setTimeout(...)` ile bekleyen zamanlayıcı görevleri
+    pub pending_timers: Vec<JsTimer>,
 }
 
 impl JsRuntime {
     /// Yeni ve boş bir JavaScript çalışma zamanı oluşturur.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Belirtilen süre (`elapsed_ms`) dolan bekleyen `setTimeout` görevlerini yürütür.
+    pub fn tick_timers(&mut self, dom: &mut DomNode, elapsed_ms: u64) -> usize {
+        let mut due = Vec::new();
+        let mut remaining = Vec::new();
+        for mut timer in self.pending_timers.drain(..) {
+            if timer.delay_ms <= elapsed_ms {
+                due.push(timer.code);
+            } else {
+                timer.delay_ms -= elapsed_ms;
+                remaining.push(timer);
+            }
+        }
+        self.pending_timers = remaining;
+        let count = due.len();
+        for code in due {
+            self.eval(&code, dom);
+        }
+        count
+    }
+
+    /// `created:...`, `qs:...` veya `#id` referansına karşılık gelen canlı `DomNode`'a erişir.
+    fn with_target_node_mut<R>(
+        &mut self,
+        dom: &mut DomNode,
+        target_id: &str,
+        f: impl FnOnce(&mut DomNode) -> R,
+    ) -> Option<R> {
+        if let Some(uid) = target_id.strip_prefix("created:") {
+            if let Some(node) = self.created_nodes.get_mut(uid) {
+                return Some(f(node));
+            }
+            return dom.find_by_attr_mut("data-anka-ref", uid).map(f);
+        }
+        resolve_dom_node(dom, target_id).map(f)
+    }
+
+    /// Bir DOM öğesinden `.innerText`, `.textContent` veya `.value` özelliğini okur.
+    fn read_element_prop(
+        &mut self,
+        dom: &mut DomNode,
+        target_id: &str,
+        prop: &str,
+    ) -> Option<JsValue> {
+        match prop {
+            "innerText" | "textContent" | "innerHTML" => {
+                let txt = self
+                    .with_target_node_mut(dom, target_id, |n| n.get_text())
+                    .unwrap_or_default();
+                Some(JsValue::Str(txt))
+            }
+            "value" => {
+                let val = self
+                    .with_target_node_mut(dom, target_id, |n| {
+                        n.get_attribute("value")
+                            .map(str::to_string)
+                            .unwrap_or_else(|| n.get_text())
+                    })
+                    .unwrap_or_default();
+                Some(JsValue::Str(val))
+            }
+            _ => None,
+        }
     }
 
     /// Verilen JavaScript kodunu bu sekmenin canlı DOM ağacı (`dom: &mut DomNode`)
@@ -510,7 +586,7 @@ impl JsRuntime {
         // veya değişken üzerinden `kutu.innerText = ...` / `kutu.style.color = ...`
         let saved_pos = *pos;
         if let Some(target_id) = self.try_parse_element_target(tokens, pos, dom, steps) {
-            // `.innerText = ...` veya `.textContent = ...`
+            // `.innerText = ...` / `.textContent = ...` / `.innerHTML = ...`
             if let (Some(Token::Dot), Some(Token::Ident(prop)), Some(Token::Eq)) = (
                 tokens.get(*pos),
                 tokens.get(*pos + 1),
@@ -520,10 +596,75 @@ impl JsRuntime {
                 *pos += 3;
                 let val = self.eval_expr(tokens, pos, dom, steps);
                 let text = val.to_js_string();
-                if let Some(node) = resolve_dom_node(dom, &target_id) {
+                self.with_target_node_mut(dom, &target_id, |node| {
                     node.set_text(&text);
-                }
+                });
                 return val;
+            }
+
+            // `.value = ...` (`<input>` veya `<textarea>` değerini canlı güncelle)
+            if let (Some(Token::Dot), Some(Token::Ident(prop)), Some(Token::Eq)) = (
+                tokens.get(*pos),
+                tokens.get(*pos + 1),
+                tokens.get(*pos + 2),
+            ) && prop == "value"
+            {
+                *pos += 3;
+                let val = self.eval_expr(tokens, pos, dom, steps);
+                let val_text = val.to_js_string();
+                self.with_target_node_mut(dom, &target_id, |node| {
+                    node.set_attribute("value", &val_text);
+                    if matches!(&node.node_type, NodeType::Element(t) if t.eq_ignore_ascii_case("textarea"))
+                    {
+                        node.set_text(&val_text);
+                    }
+                });
+                return val;
+            }
+
+            // `.appendChild(childNode)`
+            if let (
+                Some(Token::Dot),
+                Some(Token::Ident(method_name)),
+                Some(Token::LParen),
+            ) = (tokens.get(*pos), tokens.get(*pos + 1), tokens.get(*pos + 2))
+                && method_name == "appendChild"
+            {
+                *pos += 3;
+                let args = self.parse_call_args(tokens, pos, dom, steps);
+                if let Some(JsValue::ElementRef(child_ref)) = args.first().cloned() {
+                    if let Some(uid) = child_ref.strip_prefix("created:")
+                        && let Some(child_node) = self.created_nodes.remove(uid)
+                    {
+                        self.with_target_node_mut(dom, &target_id, |parent| {
+                            parent.children.push(child_node);
+                        });
+                    }
+                    return JsValue::ElementRef(child_ref);
+                }
+                return JsValue::Undefined;
+            }
+
+            // `.remove()`
+            if let (
+                Some(Token::Dot),
+                Some(Token::Ident(method_name)),
+                Some(Token::LParen),
+            ) = (tokens.get(*pos), tokens.get(*pos + 1), tokens.get(*pos + 2))
+                && method_name == "remove"
+            {
+                *pos += 3;
+                let _ = self.parse_call_args(tokens, pos, dom, steps);
+                if let Some(uid) = target_id.strip_prefix("created:") {
+                    if self.created_nodes.remove(uid).is_none() {
+                        dom.remove_by_attr("data-anka-ref", uid);
+                    }
+                } else if let Some(sel) = target_id.strip_prefix("qs:") {
+                    dom.remove_by_selector(sel);
+                } else {
+                    dom.remove_by_selector(&format!("#{target_id}"));
+                }
+                return JsValue::Undefined;
             }
 
             // `.addEventListener("click", handler)`
@@ -545,9 +686,9 @@ impl JsRuntime {
                     } else {
                         format!("{h}()")
                     };
-                    if let Some(node) = resolve_dom_node(dom, &target_id) {
+                    self.with_target_node_mut(dom, &target_id, |node| {
                         node.set_attribute("onclick", &call_code);
-                    }
+                    });
                 }
                 return JsValue::Undefined;
             }
@@ -565,9 +706,9 @@ impl JsRuntime {
                 if args.len() >= 2 {
                     let attr = args[0].to_js_string();
                     let val_s = args[1].to_js_string();
-                    if let Some(node) = resolve_dom_node(dom, &target_id) {
+                    self.with_target_node_mut(dom, &target_id, |node| {
                         node.set_attribute(&attr, &val_s);
-                    }
+                    });
                 }
                 return JsValue::Undefined;
             }
@@ -591,12 +732,14 @@ impl JsRuntime {
                     "backgroundColor" => "background-color".to_string(),
                     "fontSize" => "font-size".to_string(),
                     "borderColor" => "border-color".to_string(),
+                    "lineHeight" => "line-height".to_string(),
+                    "zIndex" => "z-index".to_string(),
                     other => other.to_lowercase(),
                 };
                 *pos += 5;
                 let val = self.eval_expr(tokens, pos, dom, steps);
                 let css_val = val.to_js_string();
-                if let Some(node) = resolve_dom_node(dom, &target_id) {
+                self.with_target_node_mut(dom, &target_id, |node| {
                     let mevcut = node.get_attribute("style").unwrap_or("").to_string();
                     let yeni_stil = if mevcut.trim().is_empty() {
                         format!("{css_key}: {css_val};")
@@ -604,7 +747,7 @@ impl JsRuntime {
                         format!("{mevcut}; {css_key}: {css_val};")
                     };
                     node.set_attribute("style", &yeni_stil);
-                }
+                });
                 return val;
             }
         }
@@ -838,7 +981,7 @@ impl JsRuntime {
                     return JsValue::Undefined;
                 }
 
-                // 2. `document.getElementById("...")` (+ isteğe bağlı `.innerText` okuması)
+                // 2. `document.getElementById(...)`, `document.querySelector(...)`, `document.createElement(...)`, `document.title`
                 if name == "document" && matches!(tokens.get(*pos), Some(Token::Dot)) {
                     *pos += 1;
                     if let Some(Token::Ident(prop)) = tokens.get(*pos).cloned() {
@@ -855,17 +998,35 @@ impl JsRuntime {
                             } else {
                                 raw_arg
                             };
-                            // Ardından `.innerText` veya `.textContent` geliyorsa doğrudan metni oku:
+                            // Ardından `.innerText`, `.textContent`, `.innerHTML` veya `.value` geliyorsa oku:
                             if matches!(tokens.get(*pos), Some(Token::Dot))
                                 && let Some(Token::Ident(sub)) = tokens.get(*pos + 1).cloned()
-                                && (sub == "innerText" || sub == "textContent")
+                                && let Some(prop_val) = self.read_element_prop(dom, &target_ref, &sub)
                             {
                                 *pos += 2;
-                                let txt = resolve_dom_node(dom, &target_ref)
-                                    .map_or_else(String::new, |n| n.get_text());
-                                return JsValue::Str(txt);
+                                return prop_val;
                             }
                             return JsValue::ElementRef(target_ref);
+                        }
+                        if prop == "createElement"
+                            && matches!(tokens.get(*pos), Some(Token::LParen))
+                        {
+                            *pos += 1;
+                            let args = self.parse_call_args(tokens, pos, dom, steps);
+                            let tag = args
+                                .first()
+                                .map_or_else(|| "div".to_string(), JsValue::to_js_string);
+                            let clean_tag = if tag.trim().is_empty() {
+                                "div".to_string()
+                            } else {
+                                tag.trim().to_lowercase()
+                            };
+                            self.next_created_id += 1;
+                            let uid = format!("__anka_c_{}", self.next_created_id);
+                            let mut node = DomNode::element(&clean_tag);
+                            node.set_attribute("data-anka-ref", &uid);
+                            self.created_nodes.insert(uid.clone(), node);
+                            return JsValue::ElementRef(format!("created:{uid}"));
                         }
                         if prop == "title" {
                             return JsValue::Str(
@@ -874,6 +1035,26 @@ impl JsRuntime {
                         }
                     }
                     return JsValue::Undefined;
+                }
+
+                // 2.5. `setTimeout(fnOrCode, delayMs)`
+                if name == "setTimeout" && matches!(tokens.get(*pos), Some(Token::LParen)) {
+                    *pos += 1;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    if let Some(cb) = args.first() {
+                        let raw_cb = cb.to_js_string();
+                        let h = raw_cb.trim();
+                        if !h.is_empty() {
+                            let code = if h.contains('(') || h.contains(';') {
+                                h.to_string()
+                            } else {
+                                format!("{h}()")
+                            };
+                            let delay_ms = args.get(1).map_or(0, |v| v.to_number().max(0.0) as u64);
+                            self.pending_timers.push(JsTimer { delay_ms, code });
+                        }
+                    }
+                    return JsValue::Number(self.pending_timers.len() as f64);
                 }
 
                 // 3. Kullanıcı tanımlı fonksiyon çağrısı: `artir()` veya `topla(3, 5)`
@@ -904,17 +1085,15 @@ impl JsRuntime {
                     return JsValue::Undefined;
                 }
 
-                // 4. Değişken veya fonksiyon referansı okuması (+ `.innerText` okuması)
+                // 4. Değişken veya fonksiyon referansı okuması (+ `.innerText` / `.value` okuması)
                 if let Some(val) = self.variables.get(&name).cloned() {
                     if let JsValue::ElementRef(ref id) = val
                         && matches!(tokens.get(*pos), Some(Token::Dot))
                         && let Some(Token::Ident(sub)) = tokens.get(*pos + 1).cloned()
-                        && (sub == "innerText" || sub == "textContent")
+                        && let Some(prop_val) = self.read_element_prop(dom, id, &sub)
                     {
                         *pos += 2;
-                        let txt = resolve_dom_node(dom, id)
-                            .map_or_else(String::new, |n| n.get_text());
-                        return JsValue::Str(txt);
+                        return prop_val;
                     }
                     return val;
                 }
@@ -1111,6 +1290,50 @@ mod tests {
         assert_eq!(
             dom.find_by_id_mut("durum").unwrap().get_text(),
             "Anonim Tetiklendi"
+        );
+    }
+
+    #[test]
+    fn test_create_element_append_child_remove_value_ve_set_timeout() {
+        let mut dom = parse_html(
+            "<body><input id=\"ad\" value=\"Eski\"><ul id=\"liste\"><li id=\"eski\">Ilk</li></ul></body>",
+        );
+        let mut js = JsRuntime::new();
+
+        js.eval(
+            r##"
+            let mevcud = document.getElementById("ad").value;
+            document.getElementById("ad").value = mevcud + " -> Yeni";
+
+            let yeni = document.createElement("li");
+            yeni.innerText = "Eklenen Satir";
+            yeni.style.color = "#065f46";
+            document.getElementById("liste").appendChild(yeni);
+
+            document.getElementById("eski").remove();
+
+            setTimeout(function() {
+                document.getElementById("ad").value = "Zamanlayici Calisti";
+            }, 150);
+            "##,
+            &mut dom,
+        );
+
+        assert_eq!(
+            dom.find_by_id_mut("ad").unwrap().get_attribute("value"),
+            Some("Eski -> Yeni")
+        );
+        assert!(dom.find_by_id_mut("eski").is_none());
+        let liste = dom.find_by_id_mut("liste").unwrap();
+        assert_eq!(liste.children.len(), 1);
+        assert_eq!(liste.children[0].get_text(), "Eklenen Satir");
+
+        // 50 ms geçince henüz 150 ms zamanlayıcı tetiklenmemeli, 100 ms daha geçince çalışmalı:
+        assert_eq!(js.tick_timers(&mut dom, 50), 0);
+        assert_eq!(js.tick_timers(&mut dom, 100), 1);
+        assert_eq!(
+            dom.find_by_id_mut("ad").unwrap().get_attribute("value"),
+            Some("Zamanlayici Calisti")
         );
     }
 }

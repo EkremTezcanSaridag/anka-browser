@@ -89,6 +89,9 @@ const ID_FIND_EDIT: usize = 114;
 const ID_BTN_FIND_PREV: usize = 115;
 const ID_BTN_FIND_NEXT: usize = 116;
 const ID_BTN_FIND_CLOSE: usize = 117;
+const ID_BTN_ZOOM_OUT: usize = 118;
+const ID_BTN_ZOOM_RESET: usize = 119;
+const ID_BTN_ZOOM_IN: usize = 120;
 const ID_BTN_TAB_BASE: usize = 200;
 const MAX_TAB_SLOTS: usize = 5;
 
@@ -269,6 +272,9 @@ struct PencereDurumu {
     tab_buttons: [usize; MAX_TAB_SLOTS],
     btn_bookmark_toggle: usize,
     btn_shield: usize,
+    btn_zoom_out: usize,
+    btn_zoom_reset: usize,
+    btn_zoom_in: usize,
     url_edit: usize,
     btn_go: usize,
     find_label: usize,
@@ -319,6 +325,7 @@ fn pencereyi_yenile(hwnd: HWND, st: &PencereDurumu) {
     };
     let wide_bm = to_wide(bm_label);
     let wide_shield = to_wide(&st.state.shield_button_label());
+    let wide_zoom = to_wide(&format!("%{}", st.state.zoom_percent()));
     let wide_find_info = to_wide(&st.state.find_status_text());
     let find_show = if st.state.is_find_open() { 5 } else { 0 };
 
@@ -330,6 +337,9 @@ fn pencereyi_yenile(hwnd: HWND, st: &PencereDurumu) {
         }
         if st.btn_shield != 0 {
             SetWindowTextW(st.btn_shield as HWND, wide_shield.as_ptr());
+        }
+        if st.btn_zoom_reset != 0 {
+            SetWindowTextW(st.btn_zoom_reset as HWND, wide_zoom.as_ptr());
         }
         if st.find_info_label != 0 {
             SetWindowTextW(st.find_info_label as HWND, wide_find_info.as_ptr());
@@ -772,12 +782,63 @@ unsafe extern "system" fn wnd_proc(
                 );
                 SendMessageW(btn_find_close, WM_SETFONT, ui_font as WPARAM, 1);
 
+                let btn_zoom_out = CreateWindowExW(
+                    0,
+                    to_wide("BUTTON").as_ptr(),
+                    to_wide("-").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                    800,
+                    42,
+                    28,
+                    28,
+                    hwnd,
+                    ID_BTN_ZOOM_OUT as HMENU,
+                    hinst,
+                    null_mut(),
+                );
+                SendMessageW(btn_zoom_out, WM_SETFONT, ui_font as WPARAM, 1);
+
+                let btn_zoom_reset = CreateWindowExW(
+                    0,
+                    to_wide("BUTTON").as_ptr(),
+                    to_wide("%100").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                    830,
+                    42,
+                    48,
+                    28,
+                    hwnd,
+                    ID_BTN_ZOOM_RESET as HMENU,
+                    hinst,
+                    null_mut(),
+                );
+                SendMessageW(btn_zoom_reset, WM_SETFONT, ui_font as WPARAM, 1);
+
+                let btn_zoom_in = CreateWindowExW(
+                    0,
+                    to_wide("BUTTON").as_ptr(),
+                    to_wide("+").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                    880,
+                    42,
+                    28,
+                    28,
+                    hwnd,
+                    ID_BTN_ZOOM_IN as HMENU,
+                    hinst,
+                    null_mut(),
+                );
+                SendMessageW(btn_zoom_in, WM_SETFONT, ui_font as WPARAM, 1);
+
                 if let Ok(mut guard) = DURUM.lock()
                     && let Some(st) = guard.as_mut()
                 {
                     st.tab_buttons = tab_buttons;
                     st.btn_bookmark_toggle = btn_bookmark_toggle as usize;
                     st.btn_shield = btn_shield as usize;
+                    st.btn_zoom_out = btn_zoom_out as usize;
+                    st.btn_zoom_reset = btn_zoom_reset as usize;
+                    st.btn_zoom_in = btn_zoom_in as usize;
                     st.url_edit = url_edit as usize;
                     st.btn_go = btn_go as usize;
                     st.find_label = find_label as usize;
@@ -806,12 +867,12 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(guard) = DURUM.lock()
                     && let Some(st) = guard.as_ref()
                 {
-                    let edit_w = (width - 388 - 286).max(120);
+                    let edit_w = (width - 388 - 384).max(110);
                     MoveWindow(st.url_edit as HWND, 388, 42, edit_w, 28, 1);
                     MoveWindow(st.btn_go as HWND, 388 + edit_w + 6, 42, 64, 28, 1);
                     MoveWindow(
                         st.btn_bookmark_toggle as HWND,
-                        388 + edit_w + 76,
+                        388 + edit_w + 74,
                         42,
                         84,
                         28,
@@ -819,9 +880,33 @@ unsafe extern "system" fn wnd_proc(
                     );
                     MoveWindow(
                         st.btn_shield as HWND,
-                        388 + edit_w + 166,
+                        388 + edit_w + 162,
                         42,
-                        110,
+                        96,
+                        28,
+                        1,
+                    );
+                    MoveWindow(
+                        st.btn_zoom_out as HWND,
+                        388 + edit_w + 264,
+                        42,
+                        28,
+                        28,
+                        1,
+                    );
+                    MoveWindow(
+                        st.btn_zoom_reset as HWND,
+                        388 + edit_w + 294,
+                        42,
+                        48,
+                        28,
+                        1,
+                    );
+                    MoveWindow(
+                        st.btn_zoom_in as HWND,
+                        388 + edit_w + 344,
+                        42,
+                        28,
                         28,
                         1,
                     );
@@ -1014,6 +1099,30 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 }
+                ID_BTN_ZOOM_OUT => {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        st.state.zoom_out();
+                        pencereyi_yenile(hwnd, st);
+                    }
+                }
+                ID_BTN_ZOOM_RESET => {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        st.state.zoom_reset();
+                        pencereyi_yenile(hwnd, st);
+                    }
+                }
+                ID_BTN_ZOOM_IN => {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        st.state.zoom_in();
+                        pencereyi_yenile(hwnd, st);
+                    }
+                }
                 _ => {}
             }
             0
@@ -1099,6 +1208,20 @@ unsafe extern "system" fn wnd_proc(
 
         WM_MOUSEWHEEL => {
             let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
+            let ctrl = unsafe { (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0 };
+            if ctrl {
+                if let Ok(mut guard) = DURUM.lock()
+                    && let Some(st) = guard.as_mut()
+                {
+                    if delta > 0 {
+                        st.state.zoom_in();
+                    } else if delta < 0 {
+                        st.state.zoom_out();
+                    }
+                    pencereyi_yenile(hwnd, st);
+                }
+                return 0;
+            }
             if let Ok(mut guard) = DURUM.lock()
                 && let Some(st) = guard.as_mut()
             {
@@ -1597,6 +1720,9 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
             tab_buttons: [0usize; MAX_TAB_SLOTS],
             btn_bookmark_toggle: 0,
             btn_shield: 0,
+            btn_zoom_out: 0,
+            btn_zoom_reset: 0,
+            btn_zoom_in: 0,
             url_edit: 0,
             btn_go: 0,
             find_label: 0,
@@ -1740,6 +1866,14 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                     continue;
                 } else if msg.wParam == VK_F5 || (ctrl && msg.wParam == b'R' as usize) {
                     SendMessageW(hwnd, WM_COMMAND, ID_BTN_RELOAD, 0);
+                    continue;
+                } else if ctrl && shift && msg.wParam == b'T' as usize {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                        && st.state.reopen_closed_tab()
+                    {
+                        pencereyi_yenile(hwnd, st);
+                    }
                     continue;
                 } else if ctrl && msg.wParam == b'T' as usize {
                     SendMessageW(hwnd, WM_COMMAND, ID_BTN_NEW_TAB, 0);
