@@ -72,6 +72,9 @@ pub struct LayoutBox {
     pub is_italic: bool,
     pub z_index: i32,
     pub opacity_pct: u8,
+    pub font_family: Option<String>,
+    pub hover_color: Option<String>,
+    pub hover_bg_color: Option<String>,
 }
 
 /// CSS `line-height` ölçüsü (`px` veya yazı boyutuna göre çarpan x100):
@@ -147,7 +150,10 @@ struct ResolvedStyle {
     has_shadow: bool,
     font_bold: Option<bool>,
     font_italic: Option<bool>,
+    font_family: Option<String>,
     font_size: u32,
+    hover_color: Option<String>,
+    hover_bg_color: Option<String>,
     line_height: Option<LineHeightSpec>,
     padding: u32,
     margin: u32,
@@ -179,7 +185,10 @@ impl Default for ResolvedStyle {
             has_shadow: false,
             font_bold: None,
             font_italic: None,
+            font_family: None,
             font_size: 16,
+            hover_color: None,
+            hover_bg_color: None,
             line_height: None,
             padding: 0,
             margin: 0,
@@ -209,6 +218,7 @@ struct AncestorInfo {
     tag: String,
     id: Option<String>,
     classes: Vec<String>,
+    attrs: Vec<(String, String)>,
 }
 
 /// Ağaçta yukarıdan aşağıya inerken ebeveyn etiketlerden miras alınan bağlam bilgisi:
@@ -223,6 +233,7 @@ struct NodeContext {
     inherited_color: Option<String>,
     inherited_bold: Option<bool>,
     inherited_italic: Option<bool>,
+    inherited_font_family: Option<String>,
     inherited_line_height: Option<LineHeightSpec>,
     inherited_opacity_pct: Option<u8>,
     inherited_z_index: i32,
@@ -235,48 +246,109 @@ struct NodeContext {
     container_painted_bg: bool,
 }
 
-fn single_selector_matches(token: &str, tag: &str, id: Option<&str>, classes: &[String]) -> bool {
-    let s = if let Some((base, pseudo)) = token.split_once(':') {
-        if matches!(pseudo, "link" | "visited") {
-            base
-        } else {
+fn single_selector_matches_opts(
+    token: &str,
+    tag: &str,
+    id: Option<&str>,
+    classes: &[String],
+    attrs: &[(String, String)],
+    allow_hover: bool,
+) -> bool {
+    // 1. Öznitelik seçicilerini (`[attr]`, `[attr="val"]`, `^=`, `$=`, `*=`) ayır:
+    let mut base_buf = String::with_capacity(token.len());
+    let mut attr_clauses: Vec<&str> = Vec::new();
+    let mut rest = token;
+    while let Some(open) = rest.find('[') {
+        base_buf.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(']') else {
             return false;
+        };
+        attr_clauses.push(&after_open[..close]);
+        rest = &after_open[close + 1..];
+    }
+    base_buf.push_str(rest);
+
+    // 2. Sözde sınıf (`:link`, `:visited`, `:hover`) kontrolü:
+    let base = if let Some((b, pseudo)) = base_buf.split_once(':') {
+        match pseudo {
+            "link" | "visited" => b,
+            "hover" if allow_hover => b,
+            _ => return false,
         }
     } else {
-        token
+        base_buf.as_str()
     };
-    if s.is_empty() || s.contains('[') {
+
+    if base.is_empty() && attr_clauses.is_empty() {
         return false;
     }
-    if s == "*" {
-        return true;
-    }
-    if let Some(cls) = s.strip_prefix('.') {
+
+    // 3. Temel seçici (`*`, `.cls`, `#id`, `tag.cls`, `tag#id`, `tag`) kontrolü:
+    let base_ok = if base.is_empty() || base == "*" {
+        true
+    } else if let Some(cls) = base.strip_prefix('.') {
         classes.iter().any(|c| c == cls)
-    } else if let Some(target_id) = s.strip_prefix('#') {
+    } else if let Some(target_id) = base.strip_prefix('#') {
         id == Some(target_id)
-    } else if let Some((t, cls)) = s.split_once('.') {
+    } else if let Some((t, cls)) = base.split_once('.') {
         t == tag && classes.iter().any(|c| c == cls)
-    } else if let Some((t, target_id)) = s.split_once('#') {
+    } else if let Some((t, target_id)) = base.split_once('#') {
         t == tag && id == Some(target_id)
     } else {
-        s == tag
+        base == tag
+    };
+    if !base_ok {
+        return false;
     }
+
+    // 4. Öznitelik koşullarının tamamını doğrula:
+    attr_clauses
+        .into_iter()
+        .all(|clause| attr_clause_matches(clause, attrs))
 }
 
-fn selector_part_matches(
+fn attr_clause_matches(clause: &str, attrs: &[(String, String)]) -> bool {
+    let trimmed = clause.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    for (op, kind) in [("*=", 3u8), ("^=", 1u8), ("$=", 2u8), ("=", 0u8)] {
+        if let Some((raw_key, raw_val)) = trimmed.split_once(op) {
+            let key = raw_key.trim().to_lowercase();
+            let val = raw_val.trim().trim_matches('"').trim_matches('\'');
+            return attrs.iter().any(|(k, v)| {
+                k == &key
+                    && match kind {
+                        1 => v.starts_with(val),
+                        2 => v.ends_with(val),
+                        3 => v.contains(val),
+                        _ => v == val,
+                    }
+            });
+        }
+    }
+    let key = trimmed.to_lowercase();
+    attrs.iter().any(|(k, _)| k == &key)
+}
+
+fn selector_part_matches_with_attrs(
     part: &str,
     tag: &str,
     id: Option<&str>,
     classes: &[String],
+    attrs: &[(String, String)],
     ancestors: &[AncestorInfo],
+    allow_hover: bool,
 ) -> bool {
     let normalized = part.replace('>', " > ");
     let tokens: Vec<&str> = normalized.split_whitespace().collect();
     let Some(&last) = tokens.last() else {
         return false;
     };
-    if last == ">" || !single_selector_matches(last, tag, id, classes) {
+    if last == ">"
+        || !single_selector_matches_opts(last, tag, id, classes, attrs, allow_hover)
+    {
         return false;
     }
 
@@ -292,11 +364,13 @@ fn selector_part_matches(
             t_idx -= 1;
             a_idx -= 1;
             let parent = &ancestors[a_idx];
-            if !single_selector_matches(
+            if !single_selector_matches_opts(
                 tokens[t_idx],
                 &parent.tag,
                 parent.id.as_deref(),
                 &parent.classes,
+                &parent.attrs,
+                allow_hover,
             ) {
                 return false;
             }
@@ -305,11 +379,13 @@ fn selector_part_matches(
             while a_idx > 0 {
                 a_idx -= 1;
                 let anc = &ancestors[a_idx];
-                if single_selector_matches(
+                if single_selector_matches_opts(
                     tokens[t_idx],
                     &anc.tag,
                     anc.id.as_deref(),
                     &anc.classes,
+                    &anc.attrs,
+                    allow_hover,
                 ) {
                     matched = true;
                     break;
@@ -335,7 +411,7 @@ fn selector_matches_with_ancestors(
         .split(',')
         .map(str::trim)
         .filter(|part| !part.is_empty())
-        .any(|part| selector_part_matches(part, tag, id, classes, ancestors))
+        .any(|part| selector_part_matches_with_attrs(part, tag, id, classes, &[], ancestors, false))
 }
 
 /// Bir CSS seçicisinin (`h1`, `.kart`, `#baslik`, `div.kart`, `h1, h2`)
@@ -658,7 +734,31 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
                 style.font_italic = Some(false);
             }
         }
+        "font-family" => {
+            if let Some(fam) = normalize_font_family(&decl.value) {
+                style.font_family = Some(fam);
+            }
+        }
         _ => {}
+    }
+}
+
+fn normalize_font_family(val: &str) -> Option<String> {
+    let clean = val
+        .trim()
+        .strip_suffix("!important")
+        .unwrap_or(val.trim())
+        .trim();
+    let parts: Vec<String> = clean
+        .split(',')
+        .map(|p| p.trim().trim_matches('"').trim_matches('\'').trim())
+        .filter(|p| !p.is_empty() && !p.contains('\t'))
+        .map(str::to_string)
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
     }
 }
 
@@ -673,11 +773,13 @@ fn effective_box_width(avail_width: u32, style: &ResolvedStyle) -> u32 {
     w
 }
 
-/// Belirli bir elementin (etiket + id + class + atalar + inline style) kendi doğrudan CSS stillerini hesaplar.
+/// Belirli bir elementin (etiket + id + class + öznitelikler + atalar + inline style) kendi doğrudan CSS stillerini hesaplar.
+#[allow(clippy::too_many_arguments)]
 fn resolve_element_style(
     tag: &str,
     id: Option<&str>,
     classes: &[String],
+    attrs: &[(String, String)],
     ancestors: &[AncestorInfo],
     inline_decls: &[Declaration],
     rules: &[CssRule],
@@ -691,15 +793,50 @@ fn resolve_element_style(
             "small" => 13,
             _ => 16,
         },
+        font_family: matches!(tag, "code" | "pre" | "kbd").then(|| "monospace".to_string()),
         ..Default::default()
     };
 
     for rule in rules {
-        if rule.matches_viewport(viewport_width)
-            && selector_matches_with_ancestors(&rule.selector, tag, id, classes, ancestors)
-        {
+        if !rule.matches_viewport(viewport_width) {
+            continue;
+        }
+        let mut matched_normal = false;
+        let mut matched_hover = false;
+        for part in rule.selector.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            if part.contains(":hover") {
+                if !matched_hover
+                    && selector_part_matches_with_attrs(part, tag, id, classes, attrs, ancestors, true)
+                {
+                    matched_hover = true;
+                }
+            } else if !matched_normal
+                && selector_part_matches_with_attrs(part, tag, id, classes, attrs, ancestors, false)
+            {
+                matched_normal = true;
+            }
+        }
+        if matched_normal {
             for decl in &rule.declarations {
                 apply_declaration(decl, &mut style);
+            }
+        }
+        if matched_hover {
+            let mut hover_tmp = style.clone();
+            for decl in &rule.declarations {
+                if decl.property == "color" {
+                    let prev = hover_tmp.color.clone();
+                    apply_declaration(decl, &mut hover_tmp);
+                    if hover_tmp.color != prev || decl.value.trim().eq_ignore_ascii_case("black") {
+                        style.hover_color = Some(hover_tmp.color.clone());
+                    }
+                } else if matches!(decl.property.as_str(), "background-color" | "background") {
+                    hover_tmp.bg_color = None;
+                    apply_declaration(decl, &mut hover_tmp);
+                    if let Some(hbg) = hover_tmp.bg_color.clone() {
+                        style.hover_bg_color = Some(hbg);
+                    }
+                }
             }
         }
     }
@@ -710,8 +847,15 @@ fn resolve_element_style(
     style
 }
 
-/// Bir element düğümünün doğrudan `id`, `class` ve satır içi `style` özelliklerini ayıklar.
-fn extract_own_attrs(node: &DomNode) -> (Option<String>, Vec<String>, Vec<Declaration>) {
+struct OwnNodeAttrs {
+    id: Option<String>,
+    classes: Vec<String>,
+    attrs: Vec<(String, String)>,
+    inline_decls: Vec<Declaration>,
+}
+
+/// Bir element düğümünün doğrudan `id`, `class`, `attrs` ve satır içi `style` özelliklerini ayıklar.
+fn extract_own_attrs(node: &DomNode) -> OwnNodeAttrs {
     let id = node
         .get_attribute("id")
         .map(|v| v.trim().to_lowercase())
@@ -720,6 +864,11 @@ fn extract_own_attrs(node: &DomNode) -> (Option<String>, Vec<String>, Vec<Declar
         .get_attribute("class")
         .map(|v| v.split_whitespace().map(str::to_lowercase).collect())
         .unwrap_or_default();
+    let attrs: Vec<(String, String)> = node
+        .attributes
+        .iter()
+        .map(|(k, v)| (k.to_lowercase(), v.clone()))
+        .collect();
     let mut inline_decls = Vec::new();
     if let Some(style_val) = node.get_attribute("style") {
         let parsed = parse_css(&format!("inline {{ {style_val} }}"));
@@ -727,7 +876,12 @@ fn extract_own_attrs(node: &DomNode) -> (Option<String>, Vec<String>, Vec<Declar
             inline_decls.extend(first_rule.declarations);
         }
     }
-    (id, classes, inline_decls)
+    OwnNodeAttrs {
+        id,
+        classes,
+        attrs,
+        inline_decls,
+    }
 }
 
 /// Uzun bir metni kutu genişliğine (`max_width`) ve yazı boyutuna (`font_size`) göre
@@ -779,15 +933,17 @@ pub fn resolve_body_background_for_viewport(
         tag: "html".to_string(),
         id: None,
         classes: Vec::new(),
+        attrs: Vec::new(),
     }];
     if let Some(body) = find_body_node(root) {
-        let (id, classes, inline) = extract_own_attrs(body);
+        let own = extract_own_attrs(body);
         let style = resolve_element_style(
             "body",
-            id.as_deref(),
-            &classes,
+            own.id.as_deref(),
+            &own.classes,
+            &own.attrs,
             &html_ancestors,
-            &inline,
+            &own.inline_decls,
             rules,
             viewport_width,
         );
@@ -804,6 +960,7 @@ pub fn resolve_body_background_for_viewport(
     let style = resolve_element_style(
         "body",
         None,
+        &[],
         &[],
         &html_ancestors,
         &[],
@@ -956,6 +1113,9 @@ fn layout_node(
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
                     opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
+                    font_family: None,
+                    hover_color: None,
+                    hover_bg_color: None,
                 });
 
                 *inline_x += box_w + 10;
@@ -1010,8 +1170,59 @@ fn layout_node(
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
                     opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
+                    font_family: None,
+                    hover_color: None,
+                    hover_bg_color: None,
                 });
                 *current_y += 18;
+                return;
+            }
+
+            // `<svg>` satır içi vektör grafiği (<rect>, <circle>, <line>):
+            if tag_name == "svg" {
+                let (svg_w, svg_h, svg_spec) = build_svg_spec(node, avail_width);
+                if *inline_x + svg_w > base_x + avail_width && *inline_x > base_x {
+                    *current_y += (*last_inline_height).max(svg_h) + 10;
+                    *inline_x = base_x;
+                    *last_inline_height = 0;
+                }
+                boxes.push(LayoutBox {
+                    tag: "svg".to_string(),
+                    text: node
+                        .get_attribute("aria-label")
+                        .map(|l| format!("[SVG: {l}]"))
+                        .unwrap_or_else(|| "[SVG]".to_string()),
+                    x: *inline_x,
+                    y: *current_y,
+                    width: svg_w,
+                    height: svg_h,
+                    color: "#0f172a".to_string(),
+                    bg_color: None,
+                    border_color: None,
+                    font_size: 12,
+                    padding: 0,
+                    text_align: "left".to_string(),
+                    href: ctx.href.clone(),
+                    image_src: Some(svg_spec),
+                    onclick: ctx.onclick.clone(),
+                    input_name: None,
+                    form_action: None,
+                    is_submit: false,
+                    is_password: false,
+                    is_post_form: false,
+                    is_multiline: false,
+                    border_radius: 0,
+                    has_shadow: false,
+                    is_bold: false,
+                    is_italic: false,
+                    z_index: ctx.inherited_z_index,
+                    opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
+                    font_family: None,
+                    hover_color: None,
+                    hover_bg_color: None,
+                });
+                *inline_x += svg_w + 10;
+                *last_inline_height = (*last_inline_height).max(svg_h);
                 return;
             }
 
@@ -1092,6 +1303,9 @@ fn layout_node(
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
                     opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
+                    font_family: None,
+                    hover_color: None,
+                    hover_bg_color: None,
                 });
 
                 *current_y += img_h + 14;
@@ -1191,6 +1405,9 @@ fn layout_node(
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
                     opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
+                    font_family: None,
+                    hover_color: None,
+                    hover_bg_color: None,
                 });
 
                 *inline_x += box_w + 10;
@@ -1264,6 +1481,9 @@ fn layout_node(
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
                     opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
+                    font_family: None,
+                    hover_color: None,
+                    hover_bg_color: None,
                 });
 
                 *current_y += box_h + 12;
@@ -1271,13 +1491,14 @@ fn layout_node(
             }
 
             // Elementin kendi doğrudan CSS özelliklerini (`display`, `position`, `line-height`, `z-index`, `margin`) çöz:
-            let (own_id, own_classes, own_inline) = extract_own_attrs(node);
+            let own = extract_own_attrs(node);
             let mut own_style = resolve_element_style(
                 tag_name,
-                own_id.as_deref(),
-                &own_classes,
+                own.id.as_deref(),
+                &own.classes,
+                &own.attrs,
                 &ctx.ancestors,
-                &own_inline,
+                &own.inline_decls,
                 rules,
                 ctx.viewport_width,
             );
@@ -1316,8 +1537,9 @@ fn layout_node(
             next_ctx.tag = tag_name.clone();
             next_ctx.ancestors.push(AncestorInfo {
                 tag: tag_name.clone(),
-                id: own_id,
-                classes: own_classes,
+                id: own.id,
+                classes: own.classes,
+                attrs: own.attrs,
             });
             if let Some(href_val) = node.get_attribute("href") {
                 next_ctx.href = Some(href_val.to_string());
@@ -1349,6 +1571,12 @@ fn layout_node(
             }
             if own_style.line_height.is_none() {
                 own_style.line_height = ctx.inherited_line_height;
+            }
+            if own_style.font_family.is_none() {
+                own_style.font_family = ctx.inherited_font_family.clone();
+            }
+            if let Some(ref fam) = own_style.font_family {
+                next_ctx.inherited_font_family = Some(fam.clone());
             }
             if own_style.font_bold.is_some()
                 || matches!(tag_name.as_str(), "b" | "strong" | "h1" | "h2" | "h3")
@@ -1549,6 +1777,9 @@ fn layout_node(
                     is_italic: own_style.font_italic.unwrap_or(false),
                     z_index: eff_z,
                     opacity_pct: eff_opacity_pct,
+                    font_family: own_style.font_family.clone(),
+                    hover_color: own_style.hover_color.clone(),
+                    hover_bg_color: own_style.hover_bg_color.clone(),
                 });
 
                 next_ctx.container_painted_bg = true;
@@ -1650,6 +1881,7 @@ fn layout_node(
             if ctx.container_painted_bg && matches!(current_tag, "p" | "li" | "div" | "span") {
                 style.bg_color = None;
                 style.border_color = None;
+                style.hover_bg_color = None;
                 style.has_shadow = false;
             }
             let text_is_bold = style
@@ -1720,6 +1952,9 @@ fn layout_node(
                     is_italic: text_is_italic,
                     z_index: style.z_index,
                     opacity_pct: style.opacity_pct.unwrap_or(100),
+                    font_family: style.font_family.clone(),
+                    hover_color: style.hover_color.clone(),
+                    hover_bg_color: style.hover_bg_color.clone(),
                 });
 
                 *inline_x += item_w + 12;
@@ -1786,6 +2021,9 @@ fn layout_node(
                     is_italic: text_is_italic,
                     z_index: style.z_index,
                     opacity_pct: style.opacity_pct.unwrap_or(100),
+                    font_family: style.font_family.clone(),
+                    hover_color: None,
+                    hover_bg_color: None,
                 });
                 *current_y += pad;
             }
@@ -1833,6 +2071,17 @@ fn layout_node(
                     is_italic: text_is_italic,
                     z_index: style.z_index,
                     opacity_pct: style.opacity_pct.unwrap_or(100),
+                    font_family: style.font_family.clone(),
+                    hover_color: if has_own_frame {
+                        None
+                    } else {
+                        style.hover_color.clone()
+                    },
+                    hover_bg_color: if has_own_frame {
+                        None
+                    } else {
+                        style.hover_bg_color.clone()
+                    },
                 });
 
                 if idx + 1 < line_count {
@@ -1843,6 +2092,97 @@ fn layout_node(
             }
         }
     }
+}
+
+fn sanitize_svg_token(val: &str) -> String {
+    val.chars()
+        .filter(|c| !matches!(c, '\t' | '\r' | '\n' | '|' | ';' | '^'))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn collect_svg_shapes(node: &DomNode, out: &mut Vec<String>) {
+    if let NodeType::Element(tag) = &node.node_type {
+        match tag.as_str() {
+            "rect" => {
+                let x = node.get_attribute("x").unwrap_or("0").trim();
+                let y = node.get_attribute("y").unwrap_or("0").trim();
+                let w = node.get_attribute("width").unwrap_or("0").trim();
+                let h = node.get_attribute("height").unwrap_or("0").trim();
+                let rx = node.get_attribute("rx").unwrap_or("0").trim();
+                let fill = sanitize_svg_token(node.get_attribute("fill").unwrap_or("#1d4ed8"));
+                let stroke = sanitize_svg_token(node.get_attribute("stroke").unwrap_or("none"));
+                let sw = node.get_attribute("stroke-width").unwrap_or("0").trim();
+                out.push(format!("R:{x}^{y}^{w}^{h}^{rx}^{fill}^{stroke}^{sw}"));
+            }
+            "circle" => {
+                let cx = node.get_attribute("cx").unwrap_or("0").trim();
+                let cy = node.get_attribute("cy").unwrap_or("0").trim();
+                let r = node.get_attribute("r").unwrap_or("10").trim();
+                let fill = sanitize_svg_token(node.get_attribute("fill").unwrap_or("#1d4ed8"));
+                let stroke = sanitize_svg_token(node.get_attribute("stroke").unwrap_or("none"));
+                let sw = node.get_attribute("stroke-width").unwrap_or("0").trim();
+                out.push(format!("C:{cx}^{cy}^{r}^{fill}^{stroke}^{sw}"));
+            }
+            "line" => {
+                let x1 = node.get_attribute("x1").unwrap_or("0").trim();
+                let y1 = node.get_attribute("y1").unwrap_or("0").trim();
+                let x2 = node.get_attribute("x2").unwrap_or("0").trim();
+                let y2 = node.get_attribute("y2").unwrap_or("0").trim();
+                let stroke = sanitize_svg_token(node.get_attribute("stroke").unwrap_or("#0f172a"));
+                let sw = node.get_attribute("stroke-width").unwrap_or("2").trim();
+                out.push(format!("L:{x1}^{y1}^{x2}^{y2}^{stroke}^{sw}"));
+            }
+            _ => {}
+        }
+    }
+    for ch in &node.children {
+        collect_svg_shapes(ch, out);
+    }
+}
+
+/// Satır içi `<svg>` elementini `anka-paint` rasterleştiricisi için taşınabilir `svg://...` tanımına dönüştürür.
+fn build_svg_spec(node: &DomNode, avail_width: u32) -> (u32, u32, String) {
+    let parse_dim = |attr: &str| -> Option<u32> {
+        node.get_attribute(attr)
+            .and_then(|s| s.trim().trim_end_matches("px").trim().parse::<f32>().ok())
+            .map(|v| v.round() as u32)
+    };
+    let vb_nums: Vec<f32> = node
+        .get_attribute("viewbox")
+        .map(|vb| {
+            vb.split([' ', ','])
+                .filter(|p| !p.is_empty())
+                .filter_map(|p| p.parse::<f32>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (vx, vy, vw_opt, vh_opt) = if vb_nums.len() == 4 {
+        (vb_nums[0], vb_nums[1], Some(vb_nums[2]), Some(vb_nums[3]))
+    } else {
+        (0.0, 0.0, None, None)
+    };
+
+    let w = parse_dim("width")
+        .or_else(|| vw_opt.map(|v| v.round() as u32))
+        .unwrap_or(64)
+        .clamp(16, avail_width.max(40));
+    let h = parse_dim("height")
+        .or_else(|| vh_opt.map(|v| v.round() as u32))
+        .unwrap_or(w)
+        .clamp(16, 320);
+
+    let vw = vw_opt.unwrap_or(w as f32).max(1.0);
+    let vh = vh_opt.unwrap_or(h as f32).max(1.0);
+    let mut shapes = Vec::new();
+    collect_svg_shapes(node, &mut shapes);
+    let spec = format!(
+        "svg://w={w}&h={h}&vb={vx},{vy},{vw},{vh}|{}",
+        shapes.join(";")
+    );
+    (w, h, spec)
 }
 
 #[cfg(test)]
@@ -2251,5 +2591,61 @@ mod tests {
         assert_eq!(a_d.x, b_d.x);
         assert!(b_d.y > a_d.y);
         assert!(dar.iter().all(|b| b.text != "Ekstra"));
+    }
+
+    #[test]
+    fn test_oznetelik_hover_gradient_font_family_ve_svg() {
+        let html = concat!(
+            "<body>",
+            "<div class=\"kahraman\"><h1>Anka</h1></div>",
+            "<div data-rol=\"rozet\" class=\"kutu\"><p>Rozet</p></div>",
+            "<a class=\"pill\" href=\"https://example.org/haber\">Haber</a>",
+            "<pre>kod</pre>",
+            "<svg width=\"48\" height=\"48\" viewBox=\"0 0 48 48\">",
+            "<rect x=\"2\" y=\"2\" width=\"44\" height=\"44\" rx=\"8\" fill=\"#0f172a\"/>",
+            "<circle cx=\"24\" cy=\"24\" r=\"12\" fill=\"#38bdf8\"/>",
+            "<line x1=\"10\" y1=\"24\" x2=\"38\" y2=\"24\" stroke=\"#ffffff\" stroke-width=\"2\"/>",
+            "</svg>",
+            "</body>"
+        );
+        let css = concat!(
+            ".kahraman { background: linear-gradient(135deg, #0f172a, #1d4ed8); font-family: 'Georgia', serif; }",
+            "[data-rol=\"rozet\"] { color: #92400e; background-color: #fef3c7; }",
+            "a.pill { color: #1d4ed8; background-color: #eff6ff; }",
+            "a.pill:hover { color: #ffffff; background-color: #1d4ed8; }",
+            "a[href^=\"https\"] { font-weight: bold; }"
+        );
+        let dom = parse_html(html);
+        let rules = parse_css(css);
+        let kutular = compute_layout(&dom, &rules, 800);
+
+        let h1 = kutular.iter().find(|b| b.text == "Anka").unwrap();
+        assert_eq!(h1.font_family.as_deref(), Some("Georgia, serif"));
+
+        let kahraman = kutular
+            .iter()
+            .find(|b| b.tag == "div" && b.bg_color.as_deref().is_some_and(|s| s.starts_with("linear-gradient")))
+            .expect("gradient div");
+        assert!(kahraman.bg_color.as_deref().unwrap().contains("#1d4ed8"));
+
+        let rozet = kutular.iter().find(|b| b.text == "Rozet").unwrap();
+        assert_eq!(rozet.color, "#92400e");
+
+        let link = kutular.iter().find(|b| b.text == "Haber").unwrap();
+        assert!(link.is_bold);
+        assert_eq!(link.hover_color.as_deref(), Some("#ffffff"));
+        assert_eq!(link.hover_bg_color.as_deref(), Some("#1d4ed8"));
+
+        let kod = kutular.iter().find(|b| b.text == "kod").unwrap();
+        assert_eq!(kod.font_family.as_deref(), Some("monospace"));
+
+        let svg = kutular.iter().find(|b| b.tag == "svg").unwrap();
+        assert_eq!(svg.width, 48);
+        assert_eq!(svg.height, 48);
+        let spec = svg.image_src.as_deref().unwrap();
+        assert!(spec.starts_with("svg://w=48&h=48&vb=0,0,48,48|"));
+        assert!(spec.contains("R:2^2^44^44^8^#0f172a"));
+        assert!(spec.contains("C:24^24^12^#38bdf8"));
+        assert!(spec.contains("L:10^24^38^24^#ffffff^2"));
     }
 }

@@ -7,11 +7,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+use anka_net::HttpCache;
 use anka_paint::{DecodedImage, PaintCommand, RgbColor};
 use anka_url::Url;
 
 use crate::{
-    LoadedPage, html_motoru_calistir_kalkanli, html_motoru_calistir_tam, motoru_calistir_tam,
+    LoadedPage, html_motoru_calistir_kalkanli, html_motoru_calistir_tam, motoru_calistir_onbellekli,
     normalize_address, storage_origin_from_url,
 };
 
@@ -195,6 +196,22 @@ fn decode_opt_rgb(s: &str) -> Option<RgbColor> {
     if s == "-" { None } else { decode_rgb(s) }
 }
 
+fn encode_opt_grad(opt: Option<(RgbColor, RgbColor, bool)>) -> String {
+    match opt {
+        Some((c1, c2, vert)) => format!("1:{};{};{}", encode_rgb(c1), encode_rgb(c2), u8::from(vert)),
+        None => "0".to_string(),
+    }
+}
+
+fn decode_opt_grad(s: &str) -> Option<(RgbColor, RgbColor, bool)> {
+    let body = s.strip_prefix("1:")?;
+    let mut parts = body.split(';');
+    let c1 = decode_rgb(parts.next()?)?;
+    let c2 = decode_rgb(parts.next()?)?;
+    let vert = parts.next()? == "1";
+    Some((c1, c2, vert))
+}
+
 /// Bir `RenderSnapshot` paketini pipe (`stdout -> stdin`) üzerinden tek parça halinde gönderilebilir metne çevirir.
 pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
     let mut out = String::new();
@@ -225,7 +242,7 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             ("0".to_string(), String::new())
         };
         out.push_str(&format!(
-            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             cmd.x,
             cmd.y,
             cmd.width,
@@ -252,7 +269,11 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             u8::from(cmd.is_multiline),
             u8::from(cmd.has_shadow),
             u8::from(cmd.is_bold),
-            u8::from(cmd.is_italic)
+            u8::from(cmd.is_italic),
+            encode_opt_str_hex(cmd.font_family.as_deref()),
+            encode_opt_rgb(cmd.hover_color),
+            encode_opt_rgb(cmd.hover_bg_color),
+            encode_opt_grad(cmd.bg_gradient),
         ));
     }
     for cookie in &snap.set_cookies {
@@ -318,7 +339,7 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
             return Err("Alt surec veri aktarimi sirasinda sonlandi".to_string());
         }
         let p: Vec<&str> = line.trim_end_matches(['\r', '\n']).split('\t').collect();
-        if p.len() != 28 || p[0] != "CMD" {
+        if p.len() < 28 || p[0] != "CMD" {
             return Err("Bozuk IPC CMD satiri".to_string());
         }
 
@@ -367,6 +388,10 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
             has_shadow: p[25] == "1",
             is_bold: p[26] == "1",
             is_italic: p[27] == "1",
+            font_family: p.get(28).and_then(|s| decode_opt_str_hex(s)),
+            hover_color: p.get(29).and_then(|s| decode_opt_rgb(s)),
+            hover_bg_color: p.get(30).and_then(|s| decode_opt_rgb(s)),
+            bg_gradient: p.get(31).and_then(|s| decode_opt_grad(s)),
         });
     }
 
@@ -479,6 +504,7 @@ pub struct WorkerState {
     current_page: Option<LoadedPage>,
     local_storage_by_origin: HashMap<String, BTreeMap<String, String>>,
     session_storage_by_origin: HashMap<String, BTreeMap<String, String>>,
+    http_cache: HttpCache,
 }
 
 impl WorkerState {
@@ -487,6 +513,7 @@ impl WorkerState {
             current_page: None,
             local_storage_by_origin: HashMap::new(),
             session_storage_by_origin: HashMap::new(),
+            http_cache: HttpCache::new(),
         }
     }
 
@@ -552,7 +579,17 @@ impl WorkerState {
                 let shield_on = *sh_s != "0";
                 let addr = decode_hex_string(addr_hex).unwrap_or_default();
                 let (loc, ses) = self.initial_storages(&addr);
-                let mut page = motoru_calistir_tam(&addr, "GET", None, None, vw, shield_on, loc, ses);
+                let mut page = motoru_calistir_onbellekli(
+                    &addr,
+                    "GET",
+                    None,
+                    None,
+                    vw,
+                    shield_on,
+                    loc,
+                    ses,
+                    &mut self.http_cache,
+                );
                 let snap = Self::sync_and_snapshot(
                     &mut page,
                     &mut self.local_storage_by_origin,
@@ -568,7 +605,7 @@ impl WorkerState {
                 let addr = decode_hex_string(addr_hex).unwrap_or_default();
                 let cookie_opt = decode_opt_str_hex(cookie_hex);
                 let (loc, ses) = self.initial_storages(&addr);
-                let mut page = motoru_calistir_tam(
+                let mut page = motoru_calistir_onbellekli(
                     &addr,
                     "GET",
                     None,
@@ -577,6 +614,7 @@ impl WorkerState {
                     shield_on,
                     loc,
                     ses,
+                    &mut self.http_cache,
                 );
                 let snap = Self::sync_and_snapshot(
                     &mut page,
@@ -594,7 +632,7 @@ impl WorkerState {
                 let body = decode_hex_string(body_hex).unwrap_or_default();
                 let cookie_opt = decode_opt_str_hex(cookie_hex);
                 let (loc, ses) = self.initial_storages(&addr);
-                let mut page = motoru_calistir_tam(
+                let mut page = motoru_calistir_onbellekli(
                     &addr,
                     "POST",
                     Some(&body),
@@ -603,6 +641,7 @@ impl WorkerState {
                     shield_on,
                     loc,
                     ses,
+                    &mut self.http_cache,
                 );
                 let snap = Self::sync_and_snapshot(
                     &mut page,
@@ -1147,5 +1186,59 @@ mod tests {
         let k2_d = snap2.display_list.iter().find(|c| c.text == "Kolon 2").unwrap();
         assert_eq!(k1_d.x, k2_d.x);
         assert!(k2_d.y > k1_d.y);
+    }
+
+    #[test]
+    fn test_ipc_etag_304_onbellek_ve_font_hover_gradient_svg_tasima() {
+        let mut worker = WorkerState::new();
+        let cache_req = format!("LOAD\t860\t1\t{}\t0\n", encode_hex(b"http://anka.local/onbellek"));
+
+        let snap1 = worker.process_request_line(&cache_req).unwrap();
+        assert_eq!(snap1.status_code, 200);
+        assert!(!snap1.status_message.contains("304 Onbellek"));
+
+        // İkinci yüklemede Worker ETag ("anka-v038-1") gönderip 304 hit almalı:
+        let snap2 = worker.process_request_line(&cache_req).unwrap();
+        assert!(snap2.status_message.contains("304 Onbellek (Hits: 1)"));
+        assert!(
+            snap2
+                .display_list
+                .iter()
+                .any(|c| c.text.contains("HTTP ETag"))
+        );
+
+        // Ana sayfadaki zengin JS + JSON.parse + Gradient + font-family + :hover + SVG IPC'den geçmeli:
+        let home_req = format!(
+            "LOAD\t900\t1\t{}\t0\n",
+            encode_hex(b"http://anka.local/hosgeldiniz")
+        );
+        let home_snap = worker.process_request_line(&home_req).unwrap();
+        let wire = serialize_snapshot(&home_snap);
+        let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
+
+        assert!(dec.display_list.iter().any(|c| {
+            c.text.contains("Telek v0.3.8")
+                && c.text.contains("JS Dizi+Dongu+JSON")
+                && c.text.contains("CSS Hover+Gradient+SVG")
+        }));
+        assert!(dec.display_list.iter().any(|c| c.bg_gradient.is_some()));
+        assert!(
+            dec.display_list
+                .iter()
+                .any(|c| c.tag == "a" && c.hover_bg_color.is_some() && c.hover_color.is_some())
+        );
+        assert!(
+            dec.display_list
+                .iter()
+                .any(|c| c.font_family.as_deref() == Some("monospace"))
+        );
+        let svg_cmd = dec
+            .display_list
+            .iter()
+            .find(|c| c.tag == "svg")
+            .expect("IPC uzerinden SVG komutu gelmeli");
+        let svg_img = svg_cmd.image.as_ref().expect("SVG pikselleri tasinmali");
+        assert_eq!(svg_img.width, 36);
+        assert_eq!(svg_img.height, 36);
     }
 }

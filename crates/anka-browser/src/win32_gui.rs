@@ -1310,19 +1310,31 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEMOVE => {
             let mouse_x = (lparam & 0xFFFF) as i16 as i32;
             let mouse_y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            let link_var_mi = {
-                let guard = DURUM.lock().ok();
-                guard.is_some_and(|g| {
-                    g.as_ref().is_some_and(|st| {
-                        let top_y = top_canvas_offset(&st.state);
-                        mouse_y >= top_y && st.state.is_interactive_at(mouse_x, mouse_y - top_y)
-                    })
-                })
+            let (link_var_mi, hover_changed) = {
+                if let Ok(mut g) = DURUM.lock()
+                    && let Some(st) = g.as_mut()
+                {
+                    let top_y = top_canvas_offset(&st.state);
+                    if mouse_y >= top_y {
+                        let cy = mouse_y - top_y;
+                        (
+                            st.state.is_interactive_at(mouse_x, cy),
+                            st.state.update_hover(mouse_x, cy),
+                        )
+                    } else {
+                        (false, false)
+                    }
+                } else {
+                    (false, false)
+                }
             };
 
             unsafe {
                 let cursor = if link_var_mi { IDC_HAND } else { IDC_ARROW };
                 SetCursor(LoadCursorW(null_mut(), cursor));
+                if hover_changed {
+                    InvalidateRect(hwnd, null(), 0);
+                }
             }
             0
         }
@@ -1622,10 +1634,24 @@ unsafe extern "system" fn wnd_proc(
                 {
                     let face = to_wide("Segoe UI");
                     let mono_face = to_wide("Consolas");
+                    let serif_face = to_wide("Georgia");
                     let scroll_y = st.state.scroll_y();
                     let zoom = st.state.zoom_percent();
 
                     for (cmd_idx, komut) in st.state.display_list().iter().enumerate() {
+                        let is_hovered = st.state.is_cmd_hovered(cmd_idx);
+                        let eff_fg = if is_hovered {
+                            komut.hover_color.unwrap_or(komut.color)
+                        } else {
+                            komut.color
+                        };
+                        let eff_bg = if is_hovered {
+                            komut.hover_bg_color.or(komut.bg_color)
+                        } else {
+                            komut.bg_color
+                        };
+                        let use_gradient = !is_hovered || komut.hover_bg_color.is_none();
+
                         let weight = if komut.is_bold
                             || matches!(
                                 komut.tag.as_str(),
@@ -1646,15 +1672,27 @@ unsafe extern "system" fn wnd_proc(
                             || (komut.href.is_some()
                                 && !matches!(
                                     komut.tag.as_str(),
-                                    "img" | "button" | "input" | "select"
+                                    "img" | "svg" | "button" | "input" | "select"
                                 )) {
                             1
                         } else {
                             0
                         };
 
-                        let active_face = if komut.tag == "code" {
+                        let active_face = if komut.tag == "code"
+                            || komut.tag == "pre"
+                            || komut.font_family.as_deref().is_some_and(|f| {
+                                let l = f.to_lowercase();
+                                l.contains("mono") || l.contains("courier") || l.contains("consolas")
+                            }) {
                             mono_face.as_ptr()
+                        } else if komut.font_family.as_deref().is_some_and(|f| {
+                            let l = f.to_lowercase();
+                            (l.contains("serif") && !l.contains("sans-serif"))
+                                || l.contains("georgia")
+                                || l.contains("times")
+                        }) {
+                            serif_face.as_ptr()
                         } else {
                             face.as_ptr()
                         };
@@ -1678,7 +1716,7 @@ unsafe extern "system" fn wnd_proc(
                         );
                         let old_font = SelectObject(hdc, font as HGDIOBJ);
 
-                        SetTextColor(hdc, rgb(komut.color.r, komut.color.g, komut.color.b));
+                        SetTextColor(hdc, rgb(eff_fg.r, eff_fg.g, eff_fg.b));
 
                         let draw_x = scale_px(komut.x as i32 + 8, zoom);
                         let draw_y = canvas_top + scale_px(komut.y as i32 - scroll_y, zoom);
@@ -1735,8 +1773,39 @@ unsafe extern "system" fn wnd_proc(
                                 DeleteObject(shadow_brush as HGDIOBJ);
                             }
 
-                            // Eğer kutunun CSS arka plan rengi (`background-color`) varsa önce kutuyu boya!
-                            if let Some(bg) = &komut.bg_color {
+                            // Eğer kutunun CSS arka planı (`linear-gradient` veya düz `background-color`) varsa boya!
+                            if use_gradient
+                                && let Some((c1, c2, vertical)) = komut.bg_gradient
+                            {
+                                let steps = 24i32;
+                                let bw = (box_rect.right - box_rect.left).max(1);
+                                let bh = (box_rect.bottom - box_rect.top).max(1);
+                                for step in 0..steps {
+                                    let num = step;
+                                    let den = (steps - 1).max(1);
+                                    let r = (c1.r as i32 + ((c2.r as i32 - c1.r as i32) * num) / den) as u8;
+                                    let g = (c1.g as i32 + ((c2.g as i32 - c1.g as i32) * num) / den) as u8;
+                                    let b = (c1.b as i32 + ((c2.b as i32 - c1.b as i32) * num) / den) as u8;
+                                    let strip_rect = if vertical {
+                                        RECT {
+                                            left: box_rect.left,
+                                            top: box_rect.top + (step * bh) / steps,
+                                            right: box_rect.right,
+                                            bottom: box_rect.top + ((step + 1) * bh) / steps,
+                                        }
+                                    } else {
+                                        RECT {
+                                            left: box_rect.left + (step * bw) / steps,
+                                            top: box_rect.top,
+                                            right: box_rect.left + ((step + 1) * bw) / steps,
+                                            bottom: box_rect.bottom,
+                                        }
+                                    };
+                                    let sb = CreateSolidBrush(rgb(r, g, b));
+                                    FillRect(hdc, &strip_rect, sb);
+                                    DeleteObject(sb as HGDIOBJ);
+                                }
+                            } else if let Some(bg) = &eff_bg {
                                 let bg_brush = CreateSolidBrush(rgb(bg.r, bg.g, bg.b));
                                 if rad_dia > 0 {
                                     let old_b = SelectObject(hdc, bg_brush as HGDIOBJ);
@@ -1758,19 +1827,25 @@ unsafe extern "system" fn wnd_proc(
                                 DeleteObject(bg_brush as HGDIOBJ);
                             }
 
-                            // Eğer kutu çözülmüş bir `<img>` görseli içeriyorsa Win32 `StretchDIBits` ile çiz!
+                            // Eğer kutu çözülmüş bir `<img>` veya `<svg>` görseli içeriyorsa Win32 `StretchDIBits` ile çiz!
                             let mut gorsel_cizildi = false;
                             if let Some(img) = &komut.image
                                 && img.width > 0
                                 && img.height > 0
                             {
+                                let backdrop = eff_bg.unwrap_or(page_bg);
                                 let mut bgra = Vec::with_capacity(img.rgba.len());
                                 let (px_chunks, _) = img.rgba.as_chunks::<4>();
                                 for &[r, g, b, a] in px_chunks {
-                                    bgra.push(b);
-                                    bgra.push(g);
-                                    bgra.push(r);
-                                    bgra.push(a);
+                                    let au = a as u16;
+                                    let inv = 255 - au;
+                                    let cr = ((r as u16 * au + backdrop.r as u16 * inv) / 255) as u8;
+                                    let cg = ((g as u16 * au + backdrop.g as u16 * inv) / 255) as u8;
+                                    let cb = ((b as u16 * au + backdrop.b as u16 * inv) / 255) as u8;
+                                    bgra.push(cb);
+                                    bgra.push(cg);
+                                    bgra.push(cr);
+                                    bgra.push(255);
                                 }
                                 let bmi = BITMAPINFO {
                                     bmiHeader: BITMAPINFOHEADER {
