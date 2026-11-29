@@ -142,7 +142,7 @@ impl LoadedPage {
         };
 
         self.status_message = format!(
-            "{} {} | {} bayt | {} kutu | Telek Engine v0.3.8{}{}{}",
+            "{} {} | {} bayt | {} kutu | Telek Engine v0.4.0{}{}{}",
             protokol_etiketi,
             self.status_code,
             self.body_len,
@@ -744,16 +744,16 @@ fn dahili_anka_local_http_with_headers(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.3.8 (Epoch: {secs})"
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.4.0 (Epoch: {secs})"
         )
     } else if url.path == "/durum-json" {
         concat!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n",
-            "{\"motor\":\"Telek v0.3.8\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"HTTP ETag 304\",\"CSS Hover+Gradient+SVG\"]}"
+            "{\"motor\":\"Telek v0.4.0\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"HTTP ETag 304\",\"CSS Specificity+InlineFlow\",\"SVG+Gradient\"]}"
         )
         .to_string()
     } else if url.path == "/onbellek" {
-        const ETAG: &str = "\"anka-v038-1\"";
+        const ETAG: &str = "\"anka-v040-1\"";
         if if_none_match == Some(ETAG) {
             return format!("HTTP/1.1 304 Not Modified\r\nETag: {ETAG}\r\n\r\n");
         }
@@ -767,7 +767,7 @@ fn dahili_anka_local_http_with_headers(
              a.pill:hover {{ color: #ffffff; background-color: #1d4ed8; }}\
              </style></head><body>\
              <div class=\"hero\"><h1>HTTP ETag &amp; 304 Not Modified Testi</h1>\
-             <p>Bu sayfa ETag: &quot;anka-v038-1&quot; basligiyla gonderildi. F5 veya Yenile ile tekrar yuklediginizde durum cubugunda 304 Onbellek Hit gorunur!</p></div>\
+             <p>Bu sayfa ETag: &quot;anka-v040-1&quot; basligiyla gonderildi. F5 veya Yenile ile tekrar yuklediginizde durum cubugunda 304 Onbellek Hit gorunur!</p></div>\
              <div class=\"kart\"><p id=\"cache_durum\">Ilk ag yaniti (200 OK) alindi. Yenileyerek 304 test edin!</p>\
              <p><a class=\"pill\" href=\"http://anka.local/onbellek\">Tekrar Yukle (304 Test)</a> \
              <a class=\"pill\" href=\"http://anka.local/hosgeldiniz\">Ana Sayfaya Don</a></p></div>\
@@ -818,80 +818,90 @@ fn dahili_anka_local_http_with_headers(
         concat!(
             "HTTP/1.1 200 OK\r\n",
             "Content-Type: text/html\r\n\r\n",
-            "<html><head><title>Ana Sayfa</title><style>",
-            ".hero { background: linear-gradient(to right, #0f172a, #1d4ed8); border-radius: 10px; box-shadow: 0 4px 10px rgba(0,0,0,0.15); padding: 14px; }",
-            "h2 { color: #1d4ed8; font-size: 20px; }",
-            "p  { color: #334155; font-size: 16px; }",
-            ".hero h1 { color: #ffffff; font-size: 26px; text-align: center; }",
-            ".hero p { color: #dbeafe; font-size: 14px; text-align: center; font-family: monospace; }",
-            "li { color: #0f766e; font-size: 16px; }",
-            ".pill { color: #1e40af; background-color: #dbeafe; border: 1px solid #93c5fd; border-radius: 6px; font-weight: bold; font-size: 15px; padding: 3px; }",
-            "a.pill:hover { color: #ffffff; background-color: #1d4ed8; }",
-            ".jsbtn { color: #ffffff; background-color: #16a34a; border: 1px solid #15803d; border-radius: 6px; font-weight: bold; font-size: 15px; }",
+            "<html><head><title>Yeni Sekme</title><style>",
+            "body { background-color: #f1f5f9; font-family: sans-serif; margin: 0; padding: 16px; }",
+            ".shell { box-sizing: border-box; max-width: 860px; margin: 0 auto; }",
+            ".hero { background: linear-gradient(135deg, #0f172a, #1e40af); border-radius: 14px; box-shadow: 0 6px 18px rgba(15,23,42,0.16); padding: 18px 20px; margin-bottom: 14px; }",
+            ".hero h1 { color: #ffffff; font-size: 24px; text-align: center; margin: 0 0 6px 0; }",
+            ".hero p { color: #cbd5e1; font-size: 13px; text-align: center; font-family: monospace; margin: 0; }",
+            ".card { box-sizing: border-box; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; box-shadow: 0 2px 6px rgba(15,23,42,0.05); padding: 14px 16px; margin-bottom: 14px; }",
+            "h2 { color: #0f172a; font-size: 17px; margin: 0 0 10px 0; }",
+            "p  { color: #334155; font-size: 15px; line-height: 22px; }",
+            "li { color: #0f766e; font-size: 15px; }",
+            ".pill { display: inline-block; color: #1e293b; background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; font-weight: bold; font-size: 13px; padding: 6px 10px; margin: 3px 4px 3px 0; }",
+            "a.pill:hover { color: #ffffff; background-color: #2563eb; border: 1px solid #1d4ed8; }",
+            ".jsbtn { color: #ffffff; background-color: #16a34a; border: 1px solid #15803d; border-radius: 8px; font-weight: bold; font-size: 13px; padding: 6px 10px; margin-right: 6px; }",
             ".jsbtn:hover { color: #ffffff; background-color: #15803d; }",
-            ".jsreset { color: #ffffff; background-color: #dc2626; border: 1px solid #b91c1c; border-radius: 6px; font-weight: bold; font-size: 15px; }",
-            ".satir { display: flex; gap: 14px; }",
-            ".grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }",
-            ".kart { position: relative; color: #065f46; background-color: #ecfdf5; border: 1px solid #6ee7b7; border-radius: 8px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); padding: 10px; font-size: 15px; line-height: 24px; }",
-            ".gkart { color: #1e293b; background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px; font-size: 14px; line-height: 20px; }",
-            ".soluk { opacity: 0.72; background-color: #ede9fe; border: 1px solid #c4b5fd; color: #4c1d95; }",
-            ".kirp { overflow: hidden; max-height: 92px; background-color: #fef3c7; border: 1px solid #fcd34d; color: #92400e; }",
-            ".mono { font-family: monospace; color: #0f172a; background-color: #e2e8f0; border-radius: 6px; padding: 6px; font-size: 13px; }",
+            ".jsreset { color: #ffffff; background-color: #dc2626; border: 1px solid #b91c1c; border-radius: 8px; font-weight: bold; font-size: 13px; padding: 6px 10px; }",
+            ".satir { display: flex; gap: 14px; margin-bottom: 14px; }",
+            ".grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 14px; }",
+            ".kart { position: relative; color: #065f46; background-color: #ecfdf5; border: 1px solid #6ee7b7; border-radius: 8px; box-shadow: 0 2px 8px rgba(15,23,42,0.06); padding: 12px; font-size: 14px; line-height: 22px; }",
+            ".gkart { color: #1e293b; background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 12px; font-size: 14px; line-height: 20px; }",
+            ".soluk { opacity: 0.88; background-color: #f5f3ff; border: 1px solid #ddd6fe; color: #4c1d95; }",
+            ".kirp { overflow: hidden; max-height: 92px; background-color: #fffbeb; border: 1px solid #fde68a; color: #92400e; }",
+            ".mono { font-family: monospace; color: #0f172a; background-color: #f1f5f9; border-radius: 6px; padding: 6px; font-size: 12px; margin-top: 6px; }",
             "@media (max-width: 720px) { .grid3 { grid-template-columns: 1fr; } .satir { display: block; } }",
-            "[data-rol=\"rozet\"] { position: absolute; top: 8px; right: 10px; z-index: 20; color: #ffffff; background-color: #dc2626; border-radius: 6px; padding: 4px; font-size: 12px; font-weight: bold; line-height: 16px; }",
-            "[data-rol=\"rozet\"] p { color: #ffffff; font-size: 12px; font-weight: bold; line-height: 16px; }",
-            "#duyuru { color: #9a3412; background-color: #ffedd5; border: 1px solid #fdba74; border-radius: 8px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); font-style: italic; padding: 10px; font-size: 15px; line-height: 24px; }",
+            "[data-rol=\"rozet\"] { position: absolute; top: 8px; right: 10px; z-index: 20; color: #ffffff; background-color: #2563eb; border-radius: 6px; padding: 3px 7px; font-size: 11px; font-weight: bold; line-height: 16px; }",
+            "[data-rol=\"rozet\"] p { color: #ffffff; font-size: 11px; font-weight: bold; line-height: 16px; margin: 0; }",
+            "#duyuru { color: #334155; background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; box-shadow: 0 2px 8px rgba(15,23,42,0.06); font-style: italic; padding: 12px; font-size: 14px; line-height: 22px; }",
             "</style></head><body>",
+            "<div class=\"shell\">",
             "<div class=\"hero\">",
-            "<h1>Anka Browser v0.3.8 — Zengin JS, ETag 304, font-family, :hover, Gradient &amp; SVG!</h1>",
-            "<p id=\"json_ozet\">JSON Motor Durumu Yukleniyor...</p>",
+            "<h1>Anka Browser v0.4.0</h1>",
+            "<p id=\"json_ozet\">Telek Engine durumu yukleniyor...</p>",
             "</div>",
+            "<div class=\"card\">",
+            "<h2>Web'de Ara</h2>",
+            "<form action=\"https://tr.wikipedia.org/w/index.php\">",
+            "<input type=\"text\" name=\"search\" placeholder=\"Vikipedi TR'de arayin veya adres cubuguna URL yazin...\">",
+            "<input type=\"submit\" value=\"Vikipedi Ara\">",
+            "</form>",
+            "</div>",
+            "<div class=\"card\">",
+            "<h2>Hizli Erisim &amp; Tarayici Araclari</h2>",
             "<nav>",
             "<svg width=\"36\" height=\"36\" viewBox=\"0 0 36 36\" aria-label=\"Anka SVG Rozet\">",
             "<rect x=\"2\" y=\"2\" width=\"32\" height=\"32\" rx=\"8\" fill=\"#0f172a\" stroke=\"#38bdf8\" stroke-width=\"2\"/>",
             "<circle cx=\"18\" cy=\"18\" r=\"9\" fill=\"#ef4444\"/>",
             "<line x1=\"9\" y1=\"18\" x2=\"27\" y2=\"18\" stroke=\"#ffffff\" stroke-width=\"2\"/>",
             "</svg>",
-            "<a class=\"pill\" href=\"https://example.com\">HTTPS Example.com</a>",
+            "<a class=\"pill\" href=\"https://example.com\">Example.com</a>",
             "<a class=\"pill\" href=\"http://info.cern.ch\">CERN (1991)</a>",
-            "<a class=\"pill\" href=\"http://anka.local/onbellek\">ETag 304 Onbellek</a>",
-            "<a class=\"pill\" href=\"http://anka.local/oturum\">Oturum Testi (POST/Cookie)</a>",
-            "<a class=\"pill\" href=\"http://anka.local/not\">Not Formu (Textarea)</a>",
-            "<a class=\"pill\" href=\"http://anka.local/yer-imleri\">Kalici Yer Imlerim</a>",
-            "<a class=\"pill\" href=\"http://anka.local/gecmis\">Gecmisim (Ctrl+H)</a>",
+            "<a class=\"pill\" href=\"https://tr.wikipedia.org\">Vikipedi TR</a>",
+            "<a class=\"pill\" href=\"http://anka.local/yer-imleri\">Yer Imleri</a>",
+            "<a class=\"pill\" href=\"http://anka.local/gecmis\">Gecmis (Ctrl+H)</a>",
             "<a class=\"pill\" href=\"http://anka.local/indirilenler\">Indirilenler (Ctrl+J)</a>",
-            "<a class=\"pill\" href=\"http://anka.local/gelistirici\">Gelistirici (DevTools)</a>",
+            "<a class=\"pill\" href=\"http://anka.local/onbellek\">ETag 304 Testi</a>",
+            "<a class=\"pill\" href=\"http://anka.local/oturum\">Oturum (POST/Cookie)</a>",
+            "<a class=\"pill\" href=\"http://anka.local/not\">Not Formu</a>",
+            "<a class=\"pill\" href=\"http://anka.local/gelistirici\">Gelistirici Araclari</a>",
             "<a class=\"pill\" href=\"http://anka.local/kalkan\">Kalkan Testi</a>",
             "<a class=\"pill\" href=\"http://anka.local/cokme-testi\">Cokme Testi</a>",
-            "<a class=\"pill\" href=\"https://tr.wikipedia.org\">Vikipedi TR</a>",
             "</nav>",
-            "<hr>",
-            "<form action=\"https://tr.wikipedia.org/w/index.php\">",
-            "<input type=\"text\" name=\"search\" placeholder=\"Vikipedi TR'de aramak icin tiklayip yazin...\">",
-            "<input type=\"submit\" value=\"Vikipedi Ara\">",
-            "</form>",
-            "<img src=\"http://anka.local/anka-logo.bmp\" alt=\"Anka Telek Engine Piksel Amblemi\" width=\"380\" height=\"110\">",
-            "<h2>Zengin JS (JSON.parse + for), ETag 304, CSS :hover, Gradient, font-family &amp; SVG!</h2>",
+            "</div>",
+            "<h2>Telek Motoru Laboratuvari</h2>",
             "<div class=\"grid3\">",
-            "<div class=\"gkart soluk\"><p id=\"depo_bilgi\">1. Sutun (localStorage)</p><p class=\"mono\">font-family: monospace test kutusu</p></div>",
+            "<div class=\"gkart soluk\"><p id=\"depo_bilgi\">1. Sutun (localStorage)</p><p class=\"mono\">font-family: monospace + margin: 0 auto</p></div>",
             "<div class=\"gkart kirp\"><p>2. Sutun (Overflow Hidden / 92px)</p><p>Yukseklik siniri asan icerik kesilir; tasmalar komsu kutulari bozmaz.</p><p>Bu ucuncu satir maks yukseklik disinda kaldigi icin gizlenir.</p></div>",
             "<div class=\"gkart\"><p id=\"canli_saat\">Asenkron Saat: Yukleniyor...</p><button class=\"jsbtn\" onclick=\"saati_guncelle()\">Saati Yenile (fetch)</button></div>",
             "</div>",
             "<div class=\"satir\">",
             "<div class=\"kart\">",
-            "<div data-rol=\"rozet\"><p>v0.3.8</p></div>",
+            "<div data-rol=\"rozet\"><p>v0.4.0</p></div>",
             "<p id=\"js_sayac\">Yukleniyor...</p>",
             "<button class=\"jsbtn\" onclick=\"artir()\">+1 Artir (JS)</button>",
             "<button class=\"jsbtn\" onclick=\"not_ekle()\">+ DOM Ekle</button>",
             "<button class=\"jsreset\">Sifirla</button>",
             "<ul id=\"dom_liste\"></ul>",
             "</div>",
-            "<div id=\"duyuru\"><p>Fareyi link/buton ustune getirerek canli :hover gecisini, ETag 304 Onbellek sayfasinda F5 tekrar yuklemeyi ve JSON.parse dongu listesini deneyin.</p></div>",
+            "<div id=\"duyuru\"><p>Telek v0.4.0: CSS Ozgulluk Basamagi (Cascade), border-box kutu modeli, margin: 0 auto hizalama ve gercek satir ici akis (inline flow) aktif.</p></div>",
+            "</div>",
+            "<div class=\"card\"><img src=\"http://anka.local/anka-logo.bmp\" alt=\"Anka Telek Engine Piksel Amblemi\" width=\"380\" height=\"110\"></div>",
             "</div>",
             "<script>",
             "let tiklama = 0;",
             "document.getElementById(\"js_sayac\").innerText = \"Anka JS Hazir! Tiklama Sayisi: 0\";",
-            "console.log(\"Anka JS v0.3.8 baslatildi!\");",
+            "console.log(\"Anka JS v0.4.0 baslatildi!\");",
             "let onceki = localStorage.getItem(\"anka_ziyaret\");",
             "let ziyaret = 1;",
             "if (onceki != null) { ziyaret = (onceki - 0) + 1; }",
@@ -1253,7 +1263,7 @@ fn main() {
     // Ekransız (Headless / `--headless` / CI) ortamda terminal önizlemesi çalışır
     let sayfa = motoru_calistir(&baslangic_adresi, 860);
     println!(
-        "Anka Browser v0.3.8 ({}) [{}] | page_bg={:?} -> {}",
+        "Anka Browser v0.4.0 ({}) [{}] | page_bg={:?} -> {}",
         baslangic_adresi,
         sayfa.page_title.as_deref().unwrap_or("Adsız"),
         sayfa.page_bg,

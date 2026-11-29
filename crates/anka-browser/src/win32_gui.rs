@@ -31,13 +31,20 @@ const WS_CHILD: u32 = 0x4000_0000;
 const WS_BORDER: u32 = 0x0080_0000;
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const BS_PUSHBUTTON: u32 = 0x0000;
+const BS_OWNERDRAW: u32 = 0x0000_000B;
 const CW_USEDEFAULT: i32 = -2147483648;
 
 const WM_CREATE: u32 = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
 const WM_PAINT: u32 = 0x000F;
+const WM_DRAWITEM: u32 = 0x002B;
 const WM_COMMAND: u32 = 0x0111;
+const ODS_SELECTED: u32 = 0x0001;
+const DT_CENTER: u32 = 0x0000_0001;
+const DT_VCENTER: u32 = 0x0000_0004;
+const DT_SINGLELINE: u32 = 0x0000_0020;
+const DT_END_ELLIPSIS: u32 = 0x0000_8000;
 const EN_CHANGE: usize = 0x0300;
 const WM_SETFONT: u32 = 0x0030;
 const WM_KEYDOWN: u32 = 0x0100;
@@ -83,8 +90,6 @@ const DEFAULT_PITCH: u32 = 0;
 const ID_URL_EDIT: usize = 101;
 const ID_BTN_GO: usize = 102;
 const ID_BTN_HOME: usize = 103;
-const ID_BTN_CERN: usize = 104;
-const ID_BTN_EXAMPLE: usize = 105;
 const ID_BTN_BACK: usize = 106;
 const ID_BTN_FORWARD: usize = 107;
 const ID_BTN_RELOAD: usize = 108;
@@ -100,6 +105,7 @@ const ID_BTN_FIND_CLOSE: usize = 117;
 const ID_BTN_ZOOM_OUT: usize = 118;
 const ID_BTN_ZOOM_RESET: usize = 119;
 const ID_BTN_ZOOM_IN: usize = 120;
+const ID_BTN_MENU: usize = 121;
 const ID_BTN_TAB_BASE: usize = 200;
 const MAX_TAB_SLOTS: usize = 5;
 
@@ -111,15 +117,30 @@ const ID_CTX_DOWNLOADS: usize = 305;
 const ID_CTX_VIEW_SOURCE: usize = 306;
 const ID_CTX_DEVTOOLS: usize = 307;
 const ID_CTX_OPEN_FILE: usize = 308;
+const ID_CTX_HISTORY: usize = 309;
 
 const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
 const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
 const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
 const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
 
-const TOOLBAR_HEIGHT: i32 = 84;
+const TAB_BAR_HEIGHT: i32 = 38;
+const TOOLBAR_HEIGHT: i32 = 78;
 const FIND_BAR_HEIGHT: i32 = 34;
-const STATUS_HEIGHT: i32 = 28;
+const STATUS_HEIGHT: i32 = 26;
+
+#[repr(C)]
+struct DRAWITEMSTRUCT {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_action: u32,
+    item_state: u32,
+    hwnd_item: HWND,
+    h_dc: HDC,
+    rc_item: RECT,
+    item_data: usize,
+}
 
 #[repr(C)]
 struct WNDCLASSW {
@@ -256,6 +277,13 @@ unsafe extern "system" {
         prcRect: *const RECT,
     ) -> i32;
     fn DestroyMenu(hMenu: HMENU) -> i32;
+    fn DrawTextW(
+        hdc: HDC,
+        lpchText: *const u16,
+        cchText: i32,
+        lprc: *mut RECT,
+        format: u32,
+    ) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -445,11 +473,14 @@ fn win32_open_file_with_dialog(hwnd: HWND) {
 
 struct PencereDurumu {
     tab_buttons: [usize; MAX_TAB_SLOTS],
+    btn_new_tab: usize,
+    btn_close_tab: usize,
     btn_bookmark_toggle: usize,
     btn_shield: usize,
     btn_zoom_out: usize,
     btn_zoom_reset: usize,
     btn_zoom_in: usize,
+    btn_menu: usize,
     url_edit: usize,
     btn_go: usize,
     find_label: usize,
@@ -493,11 +524,8 @@ fn pencereyi_yenile(hwnd: HWND, st: &PencereDurumu) {
     let url_edit = st.url_edit as HWND;
     let wide_url = to_wide(st.state.current_url());
     let wide_title = to_wide(&st.state.window_title());
-    let bm_label = if st.state.is_current_bookmarked() {
-        "* Kayitli"
-    } else {
-        "* Yer Imi"
-    };
+    let bookmarked = st.state.is_current_bookmarked();
+    let bm_label = if bookmarked { "★" } else { "☆" };
     let wide_bm = to_wide(bm_label);
     let wide_shield = to_wide(&st.state.shield_button_label());
     let wide_zoom = to_wide(&format!("%{}", st.state.zoom_percent()));
@@ -507,14 +535,15 @@ fn pencereyi_yenile(hwnd: HWND, st: &PencereDurumu) {
     unsafe {
         SetWindowTextW(url_edit, wide_url.as_ptr());
         SetWindowTextW(hwnd, wide_title.as_ptr());
-        if st.btn_bookmark_toggle != 0 {
-            SetWindowTextW(st.btn_bookmark_toggle as HWND, wide_bm.as_ptr());
-        }
-        if st.btn_shield != 0 {
-            SetWindowTextW(st.btn_shield as HWND, wide_shield.as_ptr());
-        }
-        if st.btn_zoom_reset != 0 {
-            SetWindowTextW(st.btn_zoom_reset as HWND, wide_zoom.as_ptr());
+        for &(btn_ptr, label_w) in &[
+            (st.btn_bookmark_toggle, wide_bm.as_ptr()),
+            (st.btn_shield, wide_shield.as_ptr()),
+            (st.btn_zoom_reset, wide_zoom.as_ptr()),
+        ] {
+            if btn_ptr != 0 {
+                SetWindowTextW(btn_ptr as HWND, label_w);
+                InvalidateRect(btn_ptr as HWND, null(), 0);
+            }
         }
         if st.find_info_label != 0 {
             SetWindowTextW(st.find_info_label as HWND, wide_find_info.as_ptr());
@@ -538,19 +567,207 @@ fn pencereyi_yenile(hwnd: HWND, st: &PencereDurumu) {
                 ShowWindow(ptr as HWND, find_show);
             }
         }
+        let tab_w = 148;
         for (idx, &btn_ptr) in st.tab_buttons.iter().enumerate() {
             if btn_ptr != 0 {
                 let btn_hwnd = btn_ptr as HWND;
                 if idx < st.state.tabs.len() {
                     let lbl = to_wide(&st.state.tab_label(idx));
                     SetWindowTextW(btn_hwnd, lbl.as_ptr());
+                    MoveWindow(btn_hwnd, 8 + (idx as i32 * (tab_w + 4)), 6, tab_w, 32, 1);
                     ShowWindow(btn_hwnd, 5); // SW_SHOW
+                    InvalidateRect(btn_hwnd, null(), 0);
                 } else {
                     ShowWindow(btn_hwnd, 0); // SW_HIDE
                 }
             }
         }
+        let next_tab_x = 8 + (st.state.tabs.len() as i32 * (tab_w + 4));
+        if st.btn_new_tab != 0 {
+            MoveWindow(st.btn_new_tab as HWND, next_tab_x + 2, 8, 28, 26, 1);
+        }
+        if st.btn_close_tab != 0 {
+            MoveWindow(st.btn_close_tab as HWND, next_tab_x + 34, 8, 28, 26, 1);
+        }
         InvalidateRect(hwnd, null(), 1);
+    }
+}
+
+fn win32_execute_menu_cmd(
+    hwnd: HWND,
+    cmd: usize,
+    href_opt: Option<String>,
+    img_opt: Option<String>,
+) {
+    match cmd {
+        ID_CTX_OPEN_TAB => {
+            if let Some(url) = href_opt
+                && let Ok(mut guard) = DURUM.lock()
+                && let Some(st) = guard.as_mut()
+            {
+                if st.state.tabs.len() < MAX_TAB_SLOTS {
+                    st.state.new_tab(&url);
+                } else {
+                    st.state.navigate(&url, true);
+                }
+                pencereyi_yenile(hwnd, st);
+            }
+        }
+        ID_CTX_DL_HREF | ID_CTX_DL_IMG => {
+            let dl_url = if cmd == ID_CTX_DL_IMG { img_opt } else { href_opt };
+            if let Some(url) = dl_url {
+                let suggested = win32_suggested_name(&url, "indirilen-dosya.bin");
+                if let Some(path) = win32_prompt_file_dialog(
+                    hwnd,
+                    true,
+                    "Dosyayi Farkli Kaydet",
+                    Some(&suggested),
+                ) && let Ok(mut guard) = DURUM.lock()
+                    && let Some(st) = guard.as_mut()
+                {
+                    let _ = st.state.download_url_to_path(&url, Some(path));
+                    pencereyi_yenile(hwnd, st);
+                }
+            }
+        }
+        ID_CTX_SAVE_PAGE => win32_save_page_with_dialog(hwnd),
+        ID_CTX_OPEN_FILE => win32_open_file_with_dialog(hwnd),
+        ID_BTN_BOOKMARKS_PAGE => {
+            sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/yer-imleri", true);
+        }
+        ID_CTX_HISTORY => {
+            sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/gecmis", true);
+        }
+        ID_CTX_DOWNLOADS => {
+            sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/indirilenler", true);
+        }
+        ID_CTX_VIEW_SOURCE => {
+            let cur = DURUM
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.state.current_url().to_string()))
+                .unwrap_or_default();
+            if !cur.is_empty() && !cur.starts_with("view-source:") {
+                sayfayi_yukle_ve_yenile(hwnd, &format!("view-source:{cur}"), true);
+            }
+        }
+        ID_CTX_DEVTOOLS => {
+            sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/gelistirici", true);
+        }
+        _ => {}
+    }
+}
+
+unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
+    let ctl_id = dis.ctl_id as usize;
+    let is_pressed = (dis.item_state & ODS_SELECTED) != 0;
+    let (active_tab_idx, bookmarked, shield_on) = DURUM
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref().map(|st| {
+                (
+                    st.state.active_tab,
+                    st.state.is_current_bookmarked(),
+                    st.state.shield_enabled,
+                )
+            })
+        })
+        .unwrap_or((0, false, true));
+
+    let mut rc = dis.rc_item;
+    let hdc = dis.h_dc;
+    let text_str = read_window_text(dis.hwnd_item);
+    let text_w = to_wide(&text_str);
+
+    let is_tab = (ID_BTN_TAB_BASE..ID_BTN_TAB_BASE + MAX_TAB_SLOTS).contains(&ctl_id);
+    let is_active_tab = is_tab && (ctl_id - ID_BTN_TAB_BASE) == active_tab_idx;
+    let is_tab_action = ctl_id == ID_BTN_NEW_TAB || ctl_id == ID_BTN_CLOSE_TAB;
+
+    let backdrop_c = if is_tab || is_tab_action {
+        rgb(226, 232, 240)
+    } else {
+        rgb(255, 255, 255)
+    };
+    let (fill_c, border_c, fg_c, rad) = if is_active_tab {
+        (rgb(255, 255, 255), Some(rgb(203, 213, 225)), rgb(15, 23, 42), 10)
+    } else if is_tab {
+        (
+            if is_pressed { rgb(203, 213, 225) } else { rgb(226, 232, 240) },
+            None,
+            rgb(71, 85, 105),
+            10,
+        )
+    } else if is_tab_action {
+        (
+            if is_pressed { rgb(203, 213, 225) } else { rgb(226, 232, 240) },
+            None,
+            rgb(51, 65, 85),
+            14,
+        )
+    } else if ctl_id == ID_BTN_SHIELD {
+        if shield_on {
+            (rgb(236, 253, 245), Some(rgb(167, 243, 208)), rgb(6, 95, 70), 14)
+        } else {
+            (rgb(254, 242, 242), Some(rgb(254, 202, 202)), rgb(153, 27, 27), 14)
+        }
+    } else if ctl_id == ID_BTN_BOOKMARK_TOGGLE {
+        (
+            if is_pressed { rgb(241, 245, 249) } else { rgb(248, 250, 252) },
+            Some(rgb(226, 232, 240)),
+            if bookmarked { rgb(217, 119, 6) } else { rgb(71, 85, 105) },
+            10,
+        )
+    } else {
+        (
+            if is_pressed { rgb(226, 232, 240) } else { rgb(248, 250, 252) },
+            Some(rgb(226, 232, 240)),
+            rgb(30, 41, 59),
+            10,
+        )
+    };
+
+    unsafe {
+        let back_br = CreateSolidBrush(backdrop_c);
+        FillRect(hdc, &rc, back_br);
+        DeleteObject(back_br as HGDIOBJ);
+
+        let fill_br = CreateSolidBrush(fill_c);
+        let pen = match border_c {
+            Some(bc) => CreatePen(PS_SOLID, 1, bc),
+            None => GetStockObject(NULL_PEN),
+        };
+        let old_b = SelectObject(hdc, fill_br as HGDIOBJ);
+        let old_p = SelectObject(hdc, pen);
+        RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad, rad);
+        SelectObject(hdc, old_p);
+        SelectObject(hdc, old_b);
+        if border_c.is_some() {
+            DeleteObject(pen);
+        }
+        DeleteObject(fill_br as HGDIOBJ);
+
+        if is_active_tab {
+            let accent = RECT {
+                left: rc.left + 6,
+                top: rc.top + 1,
+                right: rc.right - 6,
+                bottom: rc.top + 3,
+            };
+            let ac_br = CreateSolidBrush(rgb(37, 99, 235));
+            FillRect(hdc, &accent, ac_br);
+            DeleteObject(ac_br as HGDIOBJ);
+        }
+
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, fg_c);
+        DrawTextW(
+            hdc,
+            text_w.as_ptr(),
+            (text_w.len() - 1) as i32,
+            &mut rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
     }
 }
 
@@ -627,18 +844,18 @@ unsafe extern "system" fn wnd_proc(
                     to_wide("Segoe UI").as_ptr(),
                 );
 
-                // 1. SATIR: Çoklu Sekme ve Yer İmleri Çubuğu (Y = 8)
+                // 1. SATIR: Modern Sekme Şeridi (Y = 6..38)
                 let mut tab_buttons = [0usize; MAX_TAB_SLOTS];
                 for (idx, slot) in tab_buttons.iter_mut().enumerate() {
                     let tab_btn = CreateWindowExW(
                         0,
                         to_wide("BUTTON").as_ptr(),
                         to_wide(&format!("Sekme {}", idx + 1)).as_ptr(),
-                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                        8 + (idx as i32 * 136),
-                        8,
-                        132,
-                        26,
+                        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                        8 + (idx as i32 * 152),
+                        6,
+                        148,
+                        32,
                         hwnd,
                         (ID_BTN_TAB_BASE + idx) as HMENU,
                         hinst,
@@ -651,11 +868,11 @@ unsafe extern "system" fn wnd_proc(
                 let btn_new_tab = CreateWindowExW(
                     0,
                     to_wide("BUTTON").as_ptr(),
-                    to_wide("+ Sekme").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                    692,
+                    to_wide("+").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                    162,
                     8,
-                    72,
+                    28,
                     26,
                     hwnd,
                     ID_BTN_NEW_TAB as HMENU,
@@ -667,11 +884,11 @@ unsafe extern "system" fn wnd_proc(
                 let btn_close_tab = CreateWindowExW(
                     0,
                     to_wide("BUTTON").as_ptr(),
-                    to_wide("x Kapat").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                    768,
+                    to_wide("✕").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                    194,
                     8,
-                    68,
+                    28,
                     26,
                     hwnd,
                     ID_BTN_CLOSE_TAB as HMENU,
@@ -680,28 +897,12 @@ unsafe extern "system" fn wnd_proc(
                 );
                 SendMessageW(btn_close_tab, WM_SETFONT, ui_font as WPARAM, 1);
 
-                let btn_bookmarks_page = CreateWindowExW(
-                    0,
-                    to_wide("BUTTON").as_ptr(),
-                    to_wide("Yer Imlerim").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                    840,
-                    8,
-                    92,
-                    26,
-                    hwnd,
-                    ID_BTN_BOOKMARKS_PAGE as HMENU,
-                    hinst,
-                    null_mut(),
-                );
-                SendMessageW(btn_bookmarks_page, WM_SETFONT, ui_font as WPARAM, 1);
-
-                // 2. SATIR: Gezinme Butonları (Y = 42): <- Geri, -> İleri, Yenile, Ana Sayfa, CERN, HTTPS Example
+                // 2. SATIR: Modern Omnibox ve Gezinme Çubuğu (Y = 42..72)
                 let btn_back = CreateWindowExW(
                     0,
                     to_wide("BUTTON").as_ptr(),
-                    to_wide("<-").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                    to_wide("◀").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                     8,
                     42,
                     32,
@@ -716,8 +917,8 @@ unsafe extern "system" fn wnd_proc(
                 let btn_forward = CreateWindowExW(
                     0,
                     to_wide("BUTTON").as_ptr(),
-                    to_wide("->").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                    to_wide("▶").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                     44,
                     42,
                     32,
@@ -732,11 +933,11 @@ unsafe extern "system" fn wnd_proc(
                 let btn_reload = CreateWindowExW(
                     0,
                     to_wide("BUTTON").as_ptr(),
-                    to_wide("Yenile").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                    to_wide("↻").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                     80,
                     42,
-                    54,
+                    32,
                     28,
                     hwnd,
                     ID_BTN_RELOAD as HMENU,
@@ -748,11 +949,11 @@ unsafe extern "system" fn wnd_proc(
                 let btn_home = CreateWindowExW(
                     0,
                     to_wide("BUTTON").as_ptr(),
-                    to_wide("Ana Sayfa").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                    138,
+                    to_wide("⌂").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                    116,
                     42,
-                    76,
+                    32,
                     28,
                     hwnd,
                     ID_BTN_HOME as HMENU,
@@ -761,47 +962,15 @@ unsafe extern "system" fn wnd_proc(
                 );
                 SendMessageW(btn_home, WM_SETFONT, ui_font as WPARAM, 1);
 
-                let btn_cern = CreateWindowExW(
-                    0,
-                    to_wide("BUTTON").as_ptr(),
-                    to_wide("CERN").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                    218,
-                    42,
-                    54,
-                    28,
-                    hwnd,
-                    ID_BTN_CERN as HMENU,
-                    hinst,
-                    null_mut(),
-                );
-                SendMessageW(btn_cern, WM_SETFONT, ui_font as WPARAM, 1);
-
-                let btn_example = CreateWindowExW(
-                    0,
-                    to_wide("BUTTON").as_ptr(),
-                    to_wide("HTTPS Example").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                    276,
-                    42,
-                    106,
-                    28,
-                    hwnd,
-                    ID_BTN_EXAMPLE as HMENU,
-                    hinst,
-                    null_mut(),
-                );
-                SendMessageW(btn_example, WM_SETFONT, ui_font as WPARAM, 1);
-
-                // Adres Çubuğu Metin Kutusu
+                // Adres Çubuğu (Omnibox)
                 let url_edit = CreateWindowExW(
                     0,
                     to_wide("EDIT").as_ptr(),
                     to_wide("http://anka.local/hosgeldiniz").as_ptr(),
                     WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
-                    388,
+                    156,
                     42,
-                    380,
+                    520,
                     28,
                     hwnd,
                     ID_URL_EDIT as HMENU,
@@ -810,15 +979,14 @@ unsafe extern "system" fn wnd_proc(
                 );
                 SendMessageW(url_edit, WM_SETFONT, ui_font as WPARAM, 1);
 
-                // Git Butonu
                 let btn_go = CreateWindowExW(
                     0,
                     to_wide("BUTTON").as_ptr(),
-                    to_wide("Git ->").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                    774,
+                    to_wide("→").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                    682,
                     42,
-                    68,
+                    32,
                     28,
                     hwnd,
                     ID_BTN_GO as HMENU,
@@ -827,15 +995,14 @@ unsafe extern "system" fn wnd_proc(
                 );
                 SendMessageW(btn_go, WM_SETFONT, ui_font as WPARAM, 1);
 
-                // Yer İmi Ekle/Çıkar Butonu
                 let btn_bookmark_toggle = CreateWindowExW(
                     0,
                     to_wide("BUTTON").as_ptr(),
-                    to_wide("* Yer Imi").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                    846,
+                    to_wide("☆").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                    718,
                     42,
-                    86,
+                    32,
                     28,
                     hwnd,
                     ID_BTN_BOOKMARK_TOGGLE as HMENU,
@@ -847,11 +1014,11 @@ unsafe extern "system" fn wnd_proc(
                 let btn_shield = CreateWindowExW(
                     0,
                     to_wide("BUTTON").as_ptr(),
-                    to_wide("Kalkan: Acik").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                    936,
+                    to_wide("🛡 Kalkan").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                    754,
                     42,
-                    110,
+                    94,
                     28,
                     hwnd,
                     ID_BTN_SHIELD as HMENU,
@@ -961,10 +1128,10 @@ unsafe extern "system" fn wnd_proc(
                     0,
                     to_wide("BUTTON").as_ptr(),
                     to_wide("-").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                    800,
+                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                    852,
                     42,
-                    28,
+                    26,
                     28,
                     hwnd,
                     ID_BTN_ZOOM_OUT as HMENU,
@@ -977,10 +1144,10 @@ unsafe extern "system" fn wnd_proc(
                     0,
                     to_wide("BUTTON").as_ptr(),
                     to_wide("%100").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                    830,
+                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                    880,
                     42,
-                    48,
+                    46,
                     28,
                     hwnd,
                     ID_BTN_ZOOM_RESET as HMENU,
@@ -993,10 +1160,10 @@ unsafe extern "system" fn wnd_proc(
                     0,
                     to_wide("BUTTON").as_ptr(),
                     to_wide("+").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                    880,
+                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                    928,
                     42,
-                    28,
+                    26,
                     28,
                     hwnd,
                     ID_BTN_ZOOM_IN as HMENU,
@@ -1005,15 +1172,34 @@ unsafe extern "system" fn wnd_proc(
                 );
                 SendMessageW(btn_zoom_in, WM_SETFONT, ui_font as WPARAM, 1);
 
+                let btn_menu = CreateWindowExW(
+                    0,
+                    to_wide("BUTTON").as_ptr(),
+                    to_wide("☰").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                    958,
+                    42,
+                    32,
+                    28,
+                    hwnd,
+                    ID_BTN_MENU as HMENU,
+                    hinst,
+                    null_mut(),
+                );
+                SendMessageW(btn_menu, WM_SETFONT, ui_font as WPARAM, 1);
+
                 if let Ok(mut guard) = DURUM.lock()
                     && let Some(st) = guard.as_mut()
                 {
                     st.tab_buttons = tab_buttons;
+                    st.btn_new_tab = btn_new_tab as usize;
+                    st.btn_close_tab = btn_close_tab as usize;
                     st.btn_bookmark_toggle = btn_bookmark_toggle as usize;
                     st.btn_shield = btn_shield as usize;
                     st.btn_zoom_out = btn_zoom_out as usize;
                     st.btn_zoom_reset = btn_zoom_reset as usize;
                     st.btn_zoom_in = btn_zoom_in as usize;
+                    st.btn_menu = btn_menu as usize;
                     st.url_edit = url_edit as usize;
                     st.btn_go = btn_go as usize;
                     st.find_label = find_label as usize;
@@ -1025,6 +1211,17 @@ unsafe extern "system" fn wnd_proc(
                     pencereyi_yenile(hwnd, st);
                 }
                 SetTimer(hwnd, ID_TIMER_ASYNC, 200, null());
+            }
+            0
+        }
+
+        WM_DRAWITEM => {
+            if lparam != 0 {
+                unsafe {
+                    let dis = &*(lparam as *const DRAWITEMSTRUCT);
+                    draw_owner_chrome_button(dis);
+                }
+                return 1;
             }
             0
         }
@@ -1046,49 +1243,18 @@ unsafe extern "system" fn wnd_proc(
                     if width > 240 {
                         let _ = st.state.set_viewport_width(width as u32);
                     }
-                    let edit_w = (width - 388 - 384).max(110);
-                    MoveWindow(st.url_edit as HWND, 388, 42, edit_w, 28, 1);
-                    MoveWindow(st.btn_go as HWND, 388 + edit_w + 6, 42, 64, 28, 1);
-                    MoveWindow(
-                        st.btn_bookmark_toggle as HWND,
-                        388 + edit_w + 74,
-                        42,
-                        84,
-                        28,
-                        1,
-                    );
-                    MoveWindow(
-                        st.btn_shield as HWND,
-                        388 + edit_w + 162,
-                        42,
-                        96,
-                        28,
-                        1,
-                    );
-                    MoveWindow(
-                        st.btn_zoom_out as HWND,
-                        388 + edit_w + 264,
-                        42,
-                        28,
-                        28,
-                        1,
-                    );
-                    MoveWindow(
-                        st.btn_zoom_reset as HWND,
-                        388 + edit_w + 294,
-                        42,
-                        48,
-                        28,
-                        1,
-                    );
-                    MoveWindow(
-                        st.btn_zoom_in as HWND,
-                        388 + edit_w + 344,
-                        42,
-                        28,
-                        28,
-                        1,
-                    );
+                    let edit_w = (width - 156 - 308).max(120);
+                    MoveWindow(st.url_edit as HWND, 156, 42, edit_w, 28, 1);
+                    let rx = 156 + edit_w + 6;
+                    MoveWindow(st.btn_go as HWND, rx, 42, 32, 28, 1);
+                    MoveWindow(st.btn_bookmark_toggle as HWND, rx + 36, 42, 32, 28, 1);
+                    MoveWindow(st.btn_shield as HWND, rx + 72, 42, 94, 28, 1);
+                    MoveWindow(st.btn_zoom_out as HWND, rx + 170, 42, 26, 28, 1);
+                    MoveWindow(st.btn_zoom_reset as HWND, rx + 198, 42, 46, 28, 1);
+                    MoveWindow(st.btn_zoom_in as HWND, rx + 246, 42, 26, 28, 1);
+                    if st.btn_menu != 0 {
+                        MoveWindow(st.btn_menu as HWND, rx + 276, 42, 32, 28, 1);
+                    }
 
                     let find_edit_w = (width - 102 - 324).max(120);
                     MoveWindow(st.find_label as HWND, 8, TOOLBAR_HEIGHT + 6, 90, 22, 1);
@@ -1186,8 +1352,26 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 ID_BTN_HOME => sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/hosgeldiniz", true),
-                ID_BTN_CERN => sayfayi_yukle_ve_yenile(hwnd, "http://info.cern.ch", true),
-                ID_BTN_EXAMPLE => sayfayi_yukle_ve_yenile(hwnd, "https://example.com", true),
+                ID_BTN_MENU => {
+                    let chosen = unsafe {
+                        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                        GetClientRect(hwnd, &mut rc);
+                        let mut pt = POINT { x: (rc.right - 12).max(40), y: TOOLBAR_HEIGHT - 4 };
+                        ClientToScreen(hwnd, &mut pt);
+                        let menu = CreatePopupMenu();
+                        AppendMenuW(menu, MF_STRING, ID_BTN_BOOKMARKS_PAGE, to_wide("Yer Imlerim").as_ptr());
+                        AppendMenuW(menu, MF_STRING, ID_CTX_HISTORY, to_wide("Gecmis (Ctrl+H)").as_ptr());
+                        AppendMenuW(menu, MF_STRING, ID_CTX_DOWNLOADS, to_wide("Indirilenler (Ctrl+J)").as_ptr());
+                        AppendMenuW(menu, MF_STRING, ID_CTX_OPEN_FILE, to_wide("Yerel Dosya Ac... (Ctrl+O)").as_ptr());
+                        AppendMenuW(menu, MF_STRING, ID_CTX_SAVE_PAGE, to_wide("Sayfayi Farkli Kaydet... (Ctrl+S)").as_ptr());
+                        AppendMenuW(menu, MF_STRING, ID_CTX_VIEW_SOURCE, to_wide("Sayfa Kaynagini Gor (Ctrl+U)").as_ptr());
+                        AppendMenuW(menu, MF_STRING, ID_CTX_DEVTOOLS, to_wide("Gelistirici Araclari (DevTools)").as_ptr());
+                        let c = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, null());
+                        DestroyMenu(menu);
+                        c as usize
+                    };
+                    win32_execute_menu_cmd(hwnd, chosen, None, None);
+                }
                 ID_BTN_BOOKMARKS_PAGE => {
                     sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/yer-imleri", true)
                 }
@@ -1425,65 +1609,7 @@ unsafe extern "system" fn wnd_proc(
                     chosen as usize
                 };
 
-                match cmd {
-                    ID_CTX_OPEN_TAB => {
-                        if let Some(url) = href_opt
-                            && let Ok(mut guard) = DURUM.lock()
-                            && let Some(st) = guard.as_mut()
-                        {
-                            if st.state.tabs.len() < MAX_TAB_SLOTS {
-                                st.state.new_tab(&url);
-                            } else {
-                                st.state.navigate(&url, true);
-                            }
-                            pencereyi_yenile(hwnd, st);
-                        }
-                    }
-                    ID_CTX_DL_HREF | ID_CTX_DL_IMG => {
-                        let dl_url = if cmd == ID_CTX_DL_IMG {
-                            img_opt
-                        } else {
-                            href_opt
-                        };
-                        if let Some(url) = dl_url {
-                            let suggested = win32_suggested_name(&url, "indirilen-dosya.bin");
-                            if let Some(path) = win32_prompt_file_dialog(
-                                hwnd,
-                                true,
-                                "Dosyayi Farkli Kaydet",
-                                Some(&suggested),
-                            ) && let Ok(mut guard) = DURUM.lock()
-                                && let Some(st) = guard.as_mut()
-                            {
-                                let _ = st.state.download_url_to_path(&url, Some(path));
-                                pencereyi_yenile(hwnd, st);
-                            }
-                        }
-                    }
-                    ID_CTX_SAVE_PAGE => {
-                        win32_save_page_with_dialog(hwnd);
-                    }
-                    ID_CTX_OPEN_FILE => {
-                        win32_open_file_with_dialog(hwnd);
-                    }
-                    ID_CTX_DOWNLOADS => {
-                        sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/indirilenler", true);
-                    }
-                    ID_CTX_VIEW_SOURCE => {
-                        let cur = DURUM
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.as_ref().map(|s| s.state.current_url().to_string()))
-                            .unwrap_or_default();
-                        if !cur.is_empty() && !cur.starts_with("view-source:") {
-                            sayfayi_yukle_ve_yenile(hwnd, &format!("view-source:{cur}"), true);
-                        }
-                    }
-                    ID_CTX_DEVTOOLS => {
-                        sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/gelistirici", true);
-                    }
-                    _ => {}
-                }
+                win32_execute_menu_cmd(hwnd, cmd, href_opt, img_opt);
             }
             0
         }
@@ -1567,16 +1693,36 @@ unsafe extern "system" fn wnd_proc(
                 };
                 GetClientRect(hwnd, &mut client);
 
-                // 1. Üst araç çubuğu arka planı (Açık gri)
-                let toolbar_rect = RECT {
+                // 1. Üst modern sekme şeridi ve beyaz gezinme çubuğu
+                let tabbar_rect = RECT {
                     left: 0,
                     top: 0,
                     right: client.right,
-                    bottom: TOOLBAR_HEIGHT,
+                    bottom: TAB_BAR_HEIGHT,
                 };
-                let toolbar_brush = CreateSolidBrush(rgb(241, 245, 249));
+                let tabbar_brush = CreateSolidBrush(rgb(226, 232, 240));
+                FillRect(hdc, &tabbar_rect, tabbar_brush);
+                DeleteObject(tabbar_brush as HGDIOBJ);
+
+                let toolbar_rect = RECT {
+                    left: 0,
+                    top: TAB_BAR_HEIGHT,
+                    right: client.right,
+                    bottom: TOOLBAR_HEIGHT - 1,
+                };
+                let toolbar_brush = CreateSolidBrush(rgb(255, 255, 255));
                 FillRect(hdc, &toolbar_rect, toolbar_brush);
                 DeleteObject(toolbar_brush as HGDIOBJ);
+
+                let sep_rect = RECT {
+                    left: 0,
+                    top: TOOLBAR_HEIGHT - 1,
+                    right: client.right,
+                    bottom: TOOLBAR_HEIGHT,
+                };
+                let sep_brush = CreateSolidBrush(rgb(203, 213, 225));
+                FillRect(hdc, &sep_rect, sep_brush);
+                DeleteObject(sep_brush as HGDIOBJ);
 
                 // 2. Orta web sayfası tuvali (Sayfanın kendi `<body>` arka planı veya beyaz)
                 let (canvas_top, page_bg) = DURUM
@@ -1615,16 +1761,25 @@ unsafe extern "system" fn wnd_proc(
                 FillRect(hdc, &page_rect, bg_brush);
                 DeleteObject(bg_brush as HGDIOBJ);
 
-                // 3. Alt durum çubuğu arka planı
+                // 3. Alt durum çubuğu arka planı (#f8fafc + üst hairline #e2e8f0)
                 let status_rect = RECT {
                     left: 0,
                     top: client.bottom - STATUS_HEIGHT,
                     right: client.right,
                     bottom: client.bottom,
                 };
-                let status_brush = CreateSolidBrush(rgb(226, 232, 240));
+                let status_brush = CreateSolidBrush(rgb(248, 250, 252));
                 FillRect(hdc, &status_rect, status_brush);
                 DeleteObject(status_brush as HGDIOBJ);
+                let st_sep = RECT {
+                    left: 0,
+                    top: client.bottom - STATUS_HEIGHT,
+                    right: client.right,
+                    bottom: client.bottom - STATUS_HEIGHT + 1,
+                };
+                let st_sep_br = CreateSolidBrush(rgb(226, 232, 240));
+                FillRect(hdc, &st_sep, st_sep_br);
+                DeleteObject(st_sep_br as HGDIOBJ);
 
                 SetBkMode(hdc, TRANSPARENT);
 
@@ -2103,11 +2258,14 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
     if let Ok(mut guard) = DURUM.lock() {
         *guard = Some(PencereDurumu {
             tab_buttons: [0usize; MAX_TAB_SLOTS],
+            btn_new_tab: 0,
+            btn_close_tab: 0,
             btn_bookmark_toggle: 0,
             btn_shield: 0,
             btn_zoom_out: 0,
             btn_zoom_reset: 0,
             btn_zoom_in: 0,
+            btn_menu: 0,
             url_edit: 0,
             btn_go: 0,
             find_label: 0,
