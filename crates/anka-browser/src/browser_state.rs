@@ -949,8 +949,8 @@ impl BrowserState {
     pub fn window_title(&self) -> String {
         let tab_info = format!("[Sekme {}/{}]", self.active_tab + 1, self.tabs.len());
         match &self.active().page.page_title {
-            Some(t) => format!("{t} {tab_info} — Anka Browser v0.3.8"),
-            None => format!("Anka Browser v0.3.8 {tab_info} — Telek Engine"),
+            Some(t) => format!("{t} {tab_info} — Anka Browser v0.4.0"),
+            None => format!("Anka Browser v0.4.0 {tab_info} — Telek Engine"),
         }
     }
 
@@ -958,9 +958,9 @@ impl BrowserState {
         if self.shield_enabled {
             let count = self.active().page.shield_blocked;
             if count > 0 {
-                format!("Kalkan: Acik ({count})")
+                format!("🛡 Kalkan ({count})")
             } else {
-                "Kalkan: Acik".to_string()
+                "🛡 Kalkan".to_string()
             }
         } else {
             "Kalkan: Kapali".to_string()
@@ -983,11 +983,11 @@ impl BrowserState {
             .page_title
             .as_deref()
             .unwrap_or(tab.current_url.as_str());
-        let kisa: String = ham_baslik.chars().take(16).collect();
-        if index == self.active_tab {
-            format!("● {}: {}", index + 1, kisa)
+        let kisa: String = ham_baslik.chars().take(18).collect();
+        if kisa.is_empty() {
+            format!("Sekme {}", index + 1)
         } else {
-            format!("{}: {}", index + 1, kisa)
+            kisa
         }
     }
 
@@ -2597,7 +2597,7 @@ mod tests {
             state
                 .display_list()
                 .iter()
-                .any(|b| b.text.contains("Anka JS v0.3.8 baslatildi"))
+                .any(|b| b.text.contains("Anka JS v0.4.0 baslatildi"))
         );
 
         // view-source: sayfanin ham HTML kaynağını satır numaralarıyla göstermeli:
@@ -3135,17 +3135,17 @@ mod tests {
     }
 
     #[test]
-    fn test_v038_zengin_js_hover_durumu_svg_ve_gradient() {
+    fn test_v040_zengin_js_hover_durumu_svg_ve_gradient() {
         let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 900);
-        assert!(state.window_title().contains("Anka Browser v0.3.8"));
+        assert!(state.window_title().contains("Anka Browser v0.4.0"));
 
         // `fetch("http://anka.local/durum-json")` + `JSON.parse` + `for` dongusu calismis olmali:
         assert!(state.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.3.8") && c.text.contains("CSS Hover+Gradient+SVG")
+            c.text.contains("Telek v0.4.0") && c.text.contains("CSS Specificity+InlineFlow")
         }));
 
         // `[data-rol="rozet"]`, gradient, monospace ve `<svg>` bulunmali:
-        assert!(state.display_list().iter().any(|c| c.text == "v0.3.8"));
+        assert!(state.display_list().iter().any(|c| c.text == "v0.4.0"));
         assert!(state.display_list().iter().any(|c| c.bg_gradient.is_some()));
         assert!(
             state
@@ -3175,5 +3175,79 @@ mod tests {
         assert!(!state.update_hover(pill_x + 1, pill_y));
         assert!(state.update_hover(2, 2));
         assert!(!state.is_cmd_hovered(pill_idx));
+    }
+
+    #[test]
+    fn test_gercek_web_fixture_tam_boru_hatti() {
+        let fixture_sayfa = |url: &str, html: &str| {
+            let raw = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n{html}");
+            crate::html_motoru_calistir(url, &raw, 1024)
+        };
+
+        let example_html = include_str!("../../../fixtures/example_domain.html");
+        let example_page = fixture_sayfa("https://example.com/", example_html);
+        assert_eq!(example_page.page_title.as_deref(), Some("Example Domain"));
+        let bg = example_page.page_bg.expect("body arka plani olmali");
+        assert_eq!((bg.r, bg.g, bg.b), (240, 240, 242));
+        let card = example_page
+            .display_list
+            .iter()
+            .find(|c| c.tag == "div" && c.width == 600)
+            .expect("600px ortalanmis kart olmali");
+        assert_eq!(card.x, 212);
+        let summary = example_page
+            .display_list
+            .iter()
+            .find(|c| c.text.contains("illustrative examples"))
+            .expect("summary metni olmali");
+        assert_eq!((summary.color.r, summary.color.g, summary.color.b), (30, 41, 59));
+
+        let wiki_html = include_str!("../../../fixtures/wikipedia_article.html");
+        let wiki_page = fixture_sayfa("https://tr.wikipedia.org/wiki/Anka", wiki_html);
+        assert_eq!(wiki_page.page_title.as_deref(), Some("Anka Motoru — Vikipedi"));
+        let sidebar = wiki_page
+            .display_list
+            .iter()
+            .find(|c| {
+                c.tag == "div"
+                    && c.bg_color
+                        .is_some_and(|bg| (bg.r, bg.g, bg.b) == (248, 250, 252))
+            })
+            .expect("mw-sidebar kutusu olmali")
+            .clone();
+        assert!(sidebar.width >= 170 && sidebar.width <= 200);
+        let content = wiki_page
+            .display_list
+            .iter()
+            .find(|c| {
+                c.tag == "div"
+                    && c.bg_color
+                        .is_some_and(|bg| (bg.r, bg.g, bg.b) == (255, 255, 255))
+            })
+            .expect("yan yana mw-content sutunu olmali");
+        assert!(content.x > sidebar.x + sidebar.width);
+        assert_eq!(content.y, sidebar.y);
+        let lead = wiki_page
+            .display_list
+            .iter()
+            .find(|c| c.text.contains("Telek Engine"))
+            .expect("lead metni olmali");
+        assert_eq!((lead.color.r, lead.color.g, lead.color.b), (15, 23, 42));
+
+        let modern_html = include_str!("../../../fixtures/modern_cards.html");
+        let modern_page = fixture_sayfa("http://anka.local/modern-cards", modern_html);
+        assert!(modern_page.display_list.iter().any(|c| c.bg_gradient.is_some()));
+        let sub = modern_page
+            .display_list
+            .iter()
+            .find(|c| c.text.contains("Specificity kontrolu"))
+            .expect("subtitle olmali");
+        assert_eq!((sub.color.r, sub.color.g, sub.color.b), (203, 213, 225));
+        assert!(
+            modern_page
+                .display_list
+                .iter()
+                .any(|c| c.tag == "a" && c.hover_bg_color.is_some())
+        );
     }
 }

@@ -1217,9 +1217,9 @@ mod tests {
         let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
 
         assert!(dec.display_list.iter().any(|c| {
-            c.text.contains("Telek v0.3.8")
+            c.text.contains("Telek v0.4.0")
                 && c.text.contains("JS Dizi+Dongu+JSON")
-                && c.text.contains("CSS Hover+Gradient+SVG")
+                && c.text.contains("CSS Specificity+InlineFlow")
         }));
         assert!(dec.display_list.iter().any(|c| c.bg_gradient.is_some()));
         assert!(
