@@ -71,6 +71,7 @@ pub struct LayoutBox {
     pub is_bold: bool,
     pub is_italic: bool,
     pub z_index: i32,
+    pub opacity_pct: u8,
 }
 
 /// CSS `line-height` ölçüsü (`px` veya yazı boyutuna göre çarpan x100):
@@ -153,7 +154,12 @@ struct ResolvedStyle {
     gap: u32,
     width: Option<SizeSpec>,
     max_width: Option<SizeSpec>,
+    height: Option<SizeSpec>,
+    max_height: Option<SizeSpec>,
     display: String,
+    grid_template_columns: Option<String>,
+    overflow_hidden: bool,
+    opacity_pct: Option<u8>,
     text_align: String,
     position: String,
     top: Option<i32>,
@@ -180,7 +186,12 @@ impl Default for ResolvedStyle {
             gap: 12,
             width: None,
             max_width: None,
+            height: None,
+            max_height: None,
             display: "block".to_string(),
+            grid_template_columns: None,
+            overflow_hidden: false,
+            opacity_pct: None,
             text_align: "left".to_string(),
             position: "static".to_string(),
             top: None,
@@ -213,6 +224,7 @@ struct NodeContext {
     inherited_bold: Option<bool>,
     inherited_italic: Option<bool>,
     inherited_line_height: Option<LineHeightSpec>,
+    inherited_opacity_pct: Option<u8>,
     inherited_z_index: i32,
     /// En yakın `position: relative` / `absolute` kapsayıcının `(x, y, width, height)` alanı
     containing_block: Option<(u32, u32, u32, u32)>,
@@ -424,6 +436,101 @@ fn finalize_absolute_slice(boxes: &mut [LayoutBox], anchor: (u32, u32, u32, u32)
     shift_boxes_slice(boxes, target_x as i32 - min_x as i32, target_y as i32 - min_y as i32);
 }
 
+/// CSS `grid-template-columns` kuralını (`repeat(3, 1fr)`, `200px 1fr 1fr`, `1fr 2fr`)
+/// gerçek sütun genişlikleri listesine çevirir.
+fn parse_grid_column_widths(spec: Option<&str>, avail_w: u32, gap: u32) -> Vec<u32> {
+    let raw = spec.unwrap_or("").trim().to_lowercase();
+    if let Some(inner) = raw
+        .strip_prefix("repeat(")
+        .and_then(|s| s.strip_suffix(')'))
+        && let Some((cnt_str, _)) = inner.split_once(',')
+        && let Ok(cnt) = cnt_str.trim().parse::<u32>()
+    {
+        let c = cnt.clamp(1, 8);
+        let total_gaps = gap.saturating_mul(c.saturating_sub(1));
+        let col_w = avail_w.saturating_sub(total_gaps) / c;
+        return vec![col_w.max(40); c as usize];
+    }
+
+    let tokens: Vec<&str> = raw.split_whitespace().take(8).collect();
+    if tokens.is_empty() {
+        return vec![avail_w.max(40)];
+    }
+
+    let c = tokens.len() as u32;
+    let total_gaps = gap.saturating_mul(c.saturating_sub(1));
+    let usable = avail_w.saturating_sub(total_gaps);
+
+    let mut fixed_sum = 0u32;
+    let mut fr_sum = 0.0f32;
+    let mut parsed: Vec<(Option<u32>, f32)> = Vec::with_capacity(tokens.len());
+
+    for tok in tokens {
+        if let Some(px_s) = tok.strip_suffix("px")
+            && let Ok(px) = px_s.trim().parse::<u32>()
+        {
+            fixed_sum += px;
+            parsed.push((Some(px), 0.0));
+        } else if let Some(fr_s) = tok.strip_suffix("fr")
+            && let Ok(fr) = fr_s.trim().parse::<f32>()
+        {
+            let w = fr.max(0.1);
+            fr_sum += w;
+            parsed.push((None, w));
+        } else if let Some(pct_s) = tok.strip_suffix('%')
+            && let Ok(pct) = pct_s.trim().parse::<u32>()
+        {
+            let px = (usable * pct.min(100)) / 100;
+            fixed_sum += px;
+            parsed.push((Some(px), 0.0));
+        } else {
+            fr_sum += 1.0;
+            parsed.push((None, 1.0));
+        }
+    }
+
+    let rem = usable.saturating_sub(fixed_sum);
+    parsed
+        .into_iter()
+        .map(|(px_opt, fr)| match px_opt {
+            Some(px) => px.max(40),
+            None => {
+                if fr_sum > 0.0 {
+                    ((rem as f32) * (fr / fr_sum)).round() as u32
+                } else {
+                    rem
+                }
+                .max(40)
+            }
+        })
+        .collect()
+}
+
+/// `overflow: hidden` kutusu içinde taşan çocuk kutuları kapsayıcı sınırlarına kırpar.
+fn clip_overflow_children(boxes: &mut Vec<LayoutBox>, container_idx: usize) {
+    let Some(parent) = boxes.get(container_idx).cloned() else {
+        return;
+    };
+    let clip_right = parent.x + parent.width;
+    let clip_bottom = parent.y + parent.height;
+    let start = container_idx + 1;
+    if start >= boxes.len() {
+        return;
+    }
+
+    let mut idx = start;
+    while idx < boxes.len() {
+        let b = &mut boxes[idx];
+        if b.x >= clip_right || b.y >= clip_bottom {
+            boxes.remove(idx);
+            continue;
+        }
+        b.width = b.width.min(clip_right - b.x);
+        b.height = b.height.min(clip_bottom - b.y);
+        idx += 1;
+    }
+}
+
 /// Tek bir CSS bildirimini (`Declaration`) `ResolvedStyle` yapısına uygular.
 fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
     match decl.property.as_str() {
@@ -504,7 +611,29 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
         }
         "width" => style.width = SizeSpec::parse(&decl.value),
         "max-width" => style.max_width = SizeSpec::parse(&decl.value),
+        "height" => style.height = SizeSpec::parse(&decl.value),
+        "max-height" => style.max_height = SizeSpec::parse(&decl.value),
         "display" => style.display = decl.value.trim().to_lowercase(),
+        "grid-template-columns" => style.grid_template_columns = Some(decl.value.trim().to_string()),
+        "overflow" | "overflow-x" | "overflow-y" => {
+            let v = decl.value.trim().to_lowercase();
+            if v == "hidden" {
+                style.overflow_hidden = true;
+            } else if matches!(v.as_str(), "visible" | "auto") {
+                style.overflow_hidden = false;
+            }
+        }
+        "opacity" => {
+            let clean = decl
+                .value
+                .trim()
+                .strip_suffix("!important")
+                .unwrap_or(decl.value.trim())
+                .trim();
+            if let Ok(op) = clean.parse::<f32>() {
+                style.opacity_pct = Some((op.clamp(0.0, 1.0) * 100.0).round() as u8);
+            }
+        }
         "text-align" => style.text_align = decl.value.trim().to_lowercase(),
         "box-shadow" => {
             let v = decl.value.trim().to_lowercase();
@@ -802,6 +931,7 @@ fn layout_node(
                     is_bold: false,
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
+                    opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
                 });
 
                 *inline_x += box_w + 10;
@@ -855,6 +985,7 @@ fn layout_node(
                     is_bold: false,
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
+                    opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
                 });
                 *current_y += 18;
                 return;
@@ -936,6 +1067,7 @@ fn layout_node(
                     is_bold: false,
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
+                    opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
                 });
 
                 *current_y += img_h + 14;
@@ -1034,6 +1166,7 @@ fn layout_node(
                     is_bold: is_submit,
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
+                    opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
                 });
 
                 *inline_x += box_w + 10;
@@ -1106,6 +1239,7 @@ fn layout_node(
                     is_bold: false,
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
+                    opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
                 });
 
                 *current_y += box_h + 12;
@@ -1217,6 +1351,18 @@ fn layout_node(
             own_style.z_index = eff_z;
             next_ctx.inherited_z_index = eff_z;
 
+            let own_op = own_style.opacity_pct.unwrap_or(100);
+            let eff_opacity_pct = match ctx.inherited_opacity_pct {
+                Some(parent_op) => ((parent_op as u16 * own_op as u16) / 100) as u8,
+                None => own_op,
+            };
+            own_style.opacity_pct = Some(eff_opacity_pct);
+            next_ctx.inherited_opacity_pct = if eff_opacity_pct < 100 {
+                Some(eff_opacity_pct)
+            } else {
+                None
+            };
+
             let elem_box_start = boxes.len();
             let anchor = ctx.containing_block.unwrap_or((16, 16, avail_width, 400));
             let flow_base_x = if is_abs { anchor.0 } else { base_x };
@@ -1245,7 +1391,8 @@ fn layout_node(
             }
 
             let is_table_row = tag_name == "tr";
-            let flex_items: Vec<&DomNode> = if own_style.display == "flex" || is_table_row {
+            let is_grid = own_style.display == "grid";
+            let flex_items: Vec<&DomNode> = if own_style.display == "flex" || is_grid || is_table_row {
                 node.children
                     .iter()
                     .filter(|ch| matches!(ch.node_type, NodeType::Element(_)))
@@ -1260,7 +1407,54 @@ fn layout_node(
             ) && (own_style.bg_color.is_some()
                 || own_style.border_color.is_some());
 
-            if !flex_items.is_empty() {
+            if is_grid && !flex_items.is_empty() {
+                // 0.5. CSS GRID (`display: grid` + `grid-template-columns`)
+                let gap = own_style.gap;
+                let col_widths = parse_grid_column_widths(
+                    own_style.grid_template_columns.as_deref(),
+                    box_avail_w,
+                    gap,
+                );
+                let col_count = col_widths.len().max(1);
+                let mut row_start_y = *flow_y;
+                next_ctx.current_style = own_style.clone();
+
+                for (row_idx, row_items) in flex_items.chunks(col_count).enumerate() {
+                    if row_idx > 0 {
+                        row_start_y += gap;
+                    }
+                    let mut col_x = flow_base_x;
+                    let mut max_bottom_y = row_start_y;
+                    for (col_idx, item) in row_items.iter().enumerate() {
+                        let cw = col_widths[col_idx];
+                        let mut col_y = row_start_y;
+                        let mut col_inline_x = col_x;
+                        let mut col_inline_h = 0;
+                        layout_node(
+                            item,
+                            &next_ctx,
+                            rules,
+                            image_sizes,
+                            col_x,
+                            cw.max(50),
+                            &mut col_y,
+                            &mut col_inline_x,
+                            &mut col_inline_h,
+                            boxes,
+                        );
+                        if col_inline_x > col_x {
+                            col_y += col_inline_h + 6;
+                        }
+                        if col_y > max_bottom_y {
+                            max_bottom_y = col_y;
+                        }
+                        col_x += cw + gap;
+                    }
+                    row_start_y = max_bottom_y;
+                }
+
+                *flow_y = row_start_y + own_style.margin;
+            } else if !flex_items.is_empty() {
                 // 1. CSS FLEXBOX (`display: flex`) ve HTML TABLO SATIRI (`<tr>`) YERLEŞİMİ!
                 let count = flex_items.len() as u32;
                 let gap = if is_table_row { 8 } else { own_style.gap };
@@ -1329,6 +1523,7 @@ fn layout_node(
                     is_bold: own_style.font_bold.unwrap_or(false),
                     is_italic: own_style.font_italic.unwrap_or(false),
                     z_index: eff_z,
+                    opacity_pct: eff_opacity_pct,
                 });
 
                 next_ctx.container_painted_bg = true;
@@ -1359,11 +1554,20 @@ fn layout_node(
                 }
 
                 let content_end_y = (*flow_y).saturating_sub(4);
-                let total_h = content_end_y
+                let mut total_h = content_end_y
                     .saturating_sub(box_start_y)
                     .saturating_add(pad)
                     .max(pad * 2 + 16);
+                if let Some(h_spec) = own_style.height {
+                    total_h = h_spec.resolve(anchor.3).max(pad * 2 + 12);
+                }
+                if let Some(mh_spec) = own_style.max_height {
+                    total_h = total_h.min(mh_spec.resolve(anchor.3).max(pad * 2 + 12));
+                }
                 boxes[container_idx].height = total_h;
+                if own_style.overflow_hidden {
+                    clip_overflow_children(boxes, container_idx);
+                }
                 *flow_y = box_start_y + total_h + own_style.margin.max(12);
             } else {
                 // 3. Normal blok / inline element çocukları
@@ -1490,6 +1694,7 @@ fn layout_node(
                     is_bold: text_is_bold,
                     is_italic: text_is_italic,
                     z_index: style.z_index,
+                    opacity_pct: style.opacity_pct.unwrap_or(100),
                 });
 
                 *inline_x += item_w + 12;
@@ -1555,6 +1760,7 @@ fn layout_node(
                     is_bold: text_is_bold,
                     is_italic: text_is_italic,
                     z_index: style.z_index,
+                    opacity_pct: style.opacity_pct.unwrap_or(100),
                 });
                 *current_y += pad;
             }
@@ -1601,6 +1807,7 @@ fn layout_node(
                     is_bold: text_is_bold,
                     is_italic: text_is_italic,
                     z_index: style.z_index,
+                    opacity_pct: style.opacity_pct.unwrap_or(100),
                 });
 
                 if idx + 1 < line_count {
@@ -1939,5 +2146,49 @@ mod tests {
         assert_eq!(rozet.y, kapsayici.y + 6);
         // `position: relative; left: 20px` baz X=16'dan +20 = 36 olmalı:
         assert_eq!(kayik.x, 36);
+    }
+
+    #[test]
+    fn test_css_grid_overflow_hidden_ve_opacity() {
+        let html = concat!(
+            "<body>",
+            "<div class=\"izgara\">",
+            "<div class=\"hucre\"><p>Hucre 1</p></div>",
+            "<div class=\"hucre\"><p>Hucre 2</p></div>",
+            "<div class=\"hucre silik\"><p>Hucre 3</p></div>",
+            "<div class=\"hucre\"><p>Hucre 4</p></div>",
+            "</div>",
+            "<div class=\"kesik\"><p>Gorunur</p><p>Satir 2</p><p>Tasan</p></div>",
+            "</body>"
+        );
+        let css = concat!(
+            ".izgara { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }",
+            ".hucre { background-color: #ecfdf5; border: 1px solid #6ee7b7; padding: 8px; }",
+            ".silik { opacity: 0.6; }",
+            ".kesik { background-color: #ffedd5; overflow: hidden; max-height: 50px; padding: 8px; }"
+        );
+        let dom = parse_html(html);
+        let kurallar = parse_css(css);
+        let kutular = compute_layout(&dom, &kurallar, 800);
+
+        let h1 = kutular.iter().find(|b| b.text == "Hucre 1").unwrap();
+        let h2 = kutular.iter().find(|b| b.text == "Hucre 2").unwrap();
+        let h3 = kutular.iter().find(|b| b.text == "Hucre 3").unwrap();
+        let h4 = kutular.iter().find(|b| b.text == "Hucre 4").unwrap();
+        assert_eq!(h1.y, h2.y);
+        assert_eq!(h2.y, h3.y);
+        assert!(h2.x > h1.x && h3.x > h2.x);
+        // 4. hücre ikinci satıra geçip ilk sütun X konumuna hizalanmalı:
+        assert_eq!(h4.x, h1.x);
+        assert!(h4.y > h1.y);
+        assert_eq!(h3.opacity_pct, 60);
+
+        let kesik = kutular
+            .iter()
+            .find(|b| b.tag == "div" && b.bg_color.as_deref() == Some("#ffedd5"))
+            .unwrap();
+        assert_eq!(kesik.height, 50);
+        // `overflow: hidden` nedeniyle `kesik` altındaki taşan metin elenmeli:
+        assert!(kutular.iter().all(|b| b.text != "Tasan"));
     }
 }

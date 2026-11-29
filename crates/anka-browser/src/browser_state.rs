@@ -77,6 +77,17 @@ pub struct HistoryEntry {
 
 const MAX_HISTORY_ENTRIES: usize = 200;
 const MAX_CLOSED_TABS: usize = 20;
+const MAX_DOWNLOADS: usize = 50;
+
+/// İndirilen veya dışa aktarılan tek bir dosya kaydı (`downloads.tsv`):
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadEntry {
+    pub filename: String,
+    pub url: String,
+    pub size_bytes: usize,
+    pub saved_path: String,
+    pub downloaded_epoch: u64,
+}
 
 /// Kapatılan bir sekmenin (`Ctrl+Shift+T` ile geri açılabilmesi için) saklanan durumu:
 #[derive(Debug, Clone)]
@@ -95,6 +106,7 @@ pub struct BrowserState {
     pub active_tab: usize,
     pub bookmarks: Vec<Bookmark>,
     pub history_entries: Vec<HistoryEntry>,
+    pub downloads: Vec<DownloadEntry>,
     pub viewport_width: u32,
     /// Anka Kalkan (Reklam & İzleyici Engelleyici) açık mı?
     pub shield_enabled: bool,
@@ -108,6 +120,10 @@ pub struct BrowserState {
     cookies_file: Option<PathBuf>,
     /// Ziyaret geçmişinin kaydedileceği dosya yolu (`None` ise disk kaydı yapılmaz)
     history_file: Option<PathBuf>,
+    /// İndirme geçmişinin kaydedileceği TSV dosyası (`None` ise disk kaydı yapılmaz)
+    downloads_file: Option<PathBuf>,
+    /// İndirilen / dışa aktarılan dosyaların kaydedileceği klasör
+    downloads_dir: Option<PathBuf>,
 }
 
 fn default_config_file(filename: &str) -> Option<PathBuf> {
@@ -142,6 +158,76 @@ pub fn default_cookies_path() -> Option<PathBuf> {
 /// İşletim sistemine uygun standart kalıcı gezinme geçmişi dosyası yolunu döndürür:
 pub fn default_history_path() -> Option<PathBuf> {
     default_config_file("history.tsv")
+}
+
+/// İşletim sistemine uygun standart indirme geçmişi (`downloads.tsv`) dosya yolunu döndürür:
+pub fn default_downloads_path() -> Option<PathBuf> {
+    default_config_file("downloads.tsv")
+}
+
+/// İndirilen dosyaların kaydedileceği varsayılan klasör yolunu döndürür:
+pub fn default_downloads_dir() -> Option<PathBuf> {
+    default_config_file("downloads")
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\t' | '\r' | '\n' => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = clean.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "anka-indirme.html".to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
+pub fn serialize_downloads(entries: &[DownloadEntry]) -> String {
+    let mut out = String::new();
+    for d in entries {
+        let fn_c = d.filename.replace(['\t', '\r', '\n'], " ");
+        let url_c = d.url.replace(['\t', '\r', '\n'], "");
+        let path_c = d.saved_path.replace(['\t', '\r', '\n'], "");
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            d.downloaded_epoch, d.size_bytes, fn_c, url_c, path_c
+        ));
+    }
+    out
+}
+
+pub fn deserialize_downloads(raw: &str) -> Vec<DownloadEntry> {
+    let mut list = Vec::new();
+    for line in raw.lines() {
+        let parts: Vec<&str> = line.splitn(5, '\t').collect();
+        if parts.len() != 5 {
+            continue;
+        }
+        let Ok(downloaded_epoch) = parts[0].trim().parse::<u64>() else {
+            continue;
+        };
+        let Ok(size_bytes) = parts[1].trim().parse::<usize>() else {
+            continue;
+        };
+        let filename = parts[2].trim().to_string();
+        let url = parts[3].trim().to_string();
+        let saved_path = parts[4].trim().to_string();
+        if !filename.is_empty() && !url.is_empty() {
+            list.push(DownloadEntry {
+                filename,
+                url,
+                size_bytes,
+                saved_path,
+                downloaded_epoch,
+            });
+        }
+    }
+    list.truncate(MAX_DOWNLOADS);
+    list
 }
 
 fn format_epoch_utc(epoch: u64) -> String {
@@ -267,21 +353,26 @@ fn default_bookmarks() -> Vec<Bookmark> {
 impl BrowserState {
     /// Başlangıç adresi ve pencere genişliği ile ilk sekmeyi ve diskteki kalıcı verileri yükler.
     pub fn new(initial_address: &str, viewport_width: u32) -> Self {
-        let (bookmarks_path, cookies_path, history_path) = if cfg!(test) {
-            (None, None, None)
-        } else {
-            (
-                default_bookmarks_path(),
-                default_cookies_path(),
-                default_history_path(),
-            )
-        };
-        Self::with_all_storage_paths(
+        let (bookmarks_path, cookies_path, history_path, downloads_path, downloads_dir) =
+            if cfg!(test) {
+                (None, None, None, None, None)
+            } else {
+                (
+                    default_bookmarks_path(),
+                    default_cookies_path(),
+                    default_history_path(),
+                    default_downloads_path(),
+                    default_downloads_dir(),
+                )
+            };
+        Self::with_full_storage_paths(
             initial_address,
             viewport_width,
             bookmarks_path,
             cookies_path,
             history_path,
+            downloads_path,
+            downloads_dir,
         )
     }
 
@@ -313,12 +404,34 @@ impl BrowserState {
     }
 
     /// Yer imi, kalıcı çerez ve geçmiş dosya yollarıyla `BrowserState` başlatır.
+    #[allow(dead_code)]
     pub fn with_all_storage_paths(
         initial_address: &str,
         viewport_width: u32,
         bookmarks_file: Option<PathBuf>,
         cookies_file: Option<PathBuf>,
         history_file: Option<PathBuf>,
+    ) -> Self {
+        Self::with_full_storage_paths(
+            initial_address,
+            viewport_width,
+            bookmarks_file,
+            cookies_file,
+            history_file,
+            None,
+            None,
+        )
+    }
+
+    /// Tüm kalıcı yapılandırma dosyaları ve indirme klasörüyle `BrowserState` başlatır.
+    pub fn with_full_storage_paths(
+        initial_address: &str,
+        viewport_width: u32,
+        bookmarks_file: Option<PathBuf>,
+        cookies_file: Option<PathBuf>,
+        history_file: Option<PathBuf>,
+        downloads_file: Option<PathBuf>,
+        downloads_dir: Option<PathBuf>,
     ) -> Self {
         let bookmarks = bookmarks_file
             .as_ref()
@@ -340,6 +453,12 @@ impl BrowserState {
             .map(|raw| deserialize_history(&raw))
             .unwrap_or_default();
 
+        let downloads = downloads_file
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|raw| deserialize_downloads(&raw))
+            .unwrap_or_default();
+
         let mut state = Self {
             tabs: vec![TabState {
                 current_url: String::new(),
@@ -359,6 +478,7 @@ impl BrowserState {
             active_tab: 0,
             bookmarks,
             history_entries,
+            downloads,
             viewport_width,
             shield_enabled: true,
             cookies,
@@ -366,6 +486,8 @@ impl BrowserState {
             bookmarks_file,
             cookies_file,
             history_file,
+            downloads_file,
+            downloads_dir,
         };
         state.persist_cookies();
         state.open_request(initial_address, None, false);
@@ -399,10 +521,131 @@ impl BrowserState {
         Self::write_config_file(&self.history_file, &content);
     }
 
+    /// İndirme geçmişini diskteki `downloads.tsv` dosyasına kalıcı olarak yazar.
+    fn persist_downloads(&self) {
+        let content = serialize_downloads(&self.downloads);
+        Self::write_config_file(&self.downloads_file, &content);
+    }
+
+    fn path_to_file_url(path: &str) -> String {
+        let norm = path.replace('\\', "/");
+        if norm.starts_with('/') {
+            format!("file://{norm}")
+        } else {
+            format!("file:///{norm}")
+        }
+    }
+
+    fn save_bytes_download(
+        &mut self,
+        suggested_filename: &str,
+        source_url: &str,
+        bytes: &[u8],
+    ) -> Result<DownloadEntry, String> {
+        let dir = self
+            .downloads_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("anka-browser-downloads"));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Klasor olusturulamadi: {e}"))?;
+
+        let filename = sanitize_filename(suggested_filename);
+        let dest = dir.join(&filename);
+        std::fs::write(&dest, bytes).map_err(|e| format!("Dosya yazilamadi: {e}"))?;
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let entry = DownloadEntry {
+            filename,
+            url: source_url.to_string(),
+            size_bytes: bytes.len(),
+            saved_path: dest.to_string_lossy().into_owned(),
+            downloaded_epoch: now,
+        };
+        self.downloads.insert(0, entry.clone());
+        self.downloads.truncate(MAX_DOWNLOADS);
+        self.persist_downloads();
+        Ok(entry)
+    }
+
+    /// Belirtilen URL'yi indirip `downloads/` klasörüne ve kalıcı `downloads.tsv` listesine kaydeder.
+    pub fn download_url(&mut self, raw_url: &str) -> Result<DownloadEntry, String> {
+        let cookie_hdr = self.cookie_header_for_str(raw_url);
+        let (final_url, bytes, suggested) =
+            crate::fetch_raw_resource(raw_url, cookie_hdr.as_deref(), self.shield_enabled)?;
+        let entry = self.save_bytes_download(&suggested, &final_url, &bytes)?;
+        self.active_mut().page.status_message =
+            format!("Indirildi: {} ({} bayt)", entry.filename, entry.size_bytes);
+        Ok(entry)
+    }
+
+    /// Açık sayfanın içeriğini indirip kaydeder (`Ctrl+S` / Sağ Tık `"Sayfayi Indir"`).
+    pub fn save_current_page(&mut self) -> Result<DownloadEntry, String> {
+        let cur = self.current_url().to_string();
+        self.download_url(&cur)
+    }
+
+    /// Kayıtlı yer imlerini Netscape/HTML formatında `downloads/anka-yer-imleri.html` olarak dışa aktarır.
+    pub fn export_bookmarks_html(&mut self) -> Result<DownloadEntry, String> {
+        let mut items = String::new();
+        for bm in &self.bookmarks {
+            items.push_str(&format!(
+                "<DT><A HREF=\"{}\">{}</A>\n",
+                html_escape(&bm.url),
+                html_escape(&bm.title)
+            ));
+        }
+        let html = format!(
+            "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
+             <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
+             <html><head><title>Anka Yer Imleri</title></head><body>\n\
+             <h1>Anka Browser — Yer Imleri</h1>\n\
+             <DL><p>\n{items}</DL><p>\n</body></html>\n"
+        );
+        self.save_bytes_download(
+            "anka-yer-imleri.html",
+            "http://anka.local/yer-imleri-disa-aktar",
+            html.as_bytes(),
+        )
+    }
+
+    /// Gezinme geçmişini açılabilir HTML raporu olarak `downloads/anka-gecmis.html` dosyasına aktarır.
+    pub fn export_history_html(&mut self) -> Result<DownloadEntry, String> {
+        let mut rows = String::new();
+        for h in &self.history_entries {
+            let when = format_epoch_utc(h.visited_epoch);
+            rows.push_str(&format!(
+                "<li><a href=\"{}\">{}</a> — {}</li>\n",
+                html_escape(&h.url),
+                html_escape(&h.title),
+                html_escape(&when)
+            ));
+        }
+        let html = format!(
+            "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><title>Anka Gezinme Gecmisi</title></head>\n\
+             <body><h1>Anka Browser — Gezinme Gecmisi ({})</h1><ul>\n{rows}</ul></body></html>\n",
+            self.history_entries.len()
+        );
+        self.save_bytes_download(
+            "anka-gecmis.html",
+            "http://anka.local/gecmis-disa-aktar",
+            html.as_bytes(),
+        )
+    }
+
+    /// İndirme geçmişi kaydını sıfırlar.
+    pub fn clear_downloads(&mut self) {
+        self.downloads.clear();
+        self.persist_downloads();
+    }
+
     fn record_history_visit(&mut self, url: &str, title: Option<&str>) {
         if url.is_empty()
             || url.starts_with("view-source:")
             || url.starts_with("http://anka.local/gecmis")
+            || url.starts_with("http://anka.local/yer-imleri-disa-aktar")
+            || url.starts_with("http://anka.local/indirilenler")
             || url == "http://anka.local/cerez-temizle"
             || url == "http://anka.local/cokme-testi"
         {
@@ -537,8 +780,8 @@ impl BrowserState {
     pub fn window_title(&self) -> String {
         let tab_info = format!("[Sekme {}/{}]", self.active_tab + 1, self.tabs.len());
         match &self.active().page.page_title {
-            Some(t) => format!("{t} {tab_info} — Anka Browser v0.3.5"),
-            None => format!("Anka Browser v0.3.5 {tab_info} — Telek Engine"),
+            Some(t) => format!("{t} {tab_info} — Anka Browser v0.3.6"),
+            None => format!("Anka Browser v0.3.6 {tab_info} — Telek Engine"),
         }
     }
 
@@ -744,6 +987,8 @@ impl BrowserState {
                 "<h1>Anka Browser — Kalici Yer Imlerim ({} Kayit)</h1>",
                 "<nav>",
                 "<a class=\"pill\" href=\"http://anka.local/hosgeldiniz\">Ana Sayfaya Don</a>",
+                "<a class=\"pill\" href=\"http://anka.local/yer-imleri-disa-aktar\">HTML Disa Aktar</a>",
+                "<a class=\"pill\" href=\"http://anka.local/indirilenler\">Indirilenler (Ctrl+J)</a>",
                 "</nav>",
                 "<hr>",
                 "{}",
@@ -802,6 +1047,7 @@ impl BrowserState {
                 "<nav>",
                 "<a class=\"pill\" href=\"http://anka.local/hosgeldiniz\">Ana Sayfa</a>",
                 "<a class=\"pill\" href=\"http://anka.local/gecmis\">Tum Gecmis</a>",
+                "<a class=\"pill\" href=\"http://anka.local/gecmis-disa-aktar\">HTML Disa Aktar</a>",
                 "<a class=\"cikis\" href=\"http://anka.local/gecmis-temizle\">Gecmisi Temizle</a>",
                 "</nav>",
                 "<form action=\"http://anka.local/gecmis\">",
@@ -812,6 +1058,96 @@ impl BrowserState {
                 "</body></html>"
             ),
             matched_count, safe_filter, items_html
+        )
+    }
+
+    fn build_downloads_http_response(&self) -> String {
+        let mut items_html = String::new();
+        for (i, d) in self.downloads.iter().enumerate() {
+            let safe_name = html_escape(&d.filename);
+            let safe_url = html_escape(&d.url);
+            let safe_path = html_escape(&d.saved_path);
+            let file_url = html_escape(&Self::path_to_file_url(&d.saved_path));
+            let when = format_epoch_utc(d.downloaded_epoch);
+            items_html.push_str(&format!(
+                "<div class=\"kart\">\
+                 <p>{idx}. {safe_name} ({size} bayt | {when})</p>\
+                 <p>Kaynak: {safe_url}</p>\
+                 <p>Konum: {safe_path}</p>\
+                 <a class=\"pill\" href=\"{file_url}\">Dosyayi Tarayicida Ac</a>\
+                 </div>",
+                idx = i + 1,
+                size = d.size_bytes,
+            ));
+        }
+        if items_html.is_empty() {
+            items_html = "<div id=\"duyuru\"><p>Henuz indirilen veya disa aktarilan dosya yok. Ctrl+S, Sag Tik -> Indir veya Yer Imleri/Gecmis -> HTML Disa Aktar ile dosya kaydedebilirsiniz.</p></div>".to_string();
+        }
+
+        format!(
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+                "<html><head><title>Indirilenler (Ctrl+J)</title><style>",
+                "h1 {{ color: #1e3a8a; background-color: #eff6ff; border: 1px solid #bfdbfe; border-radius: 8px; padding: 8px; font-size: 26px; }}",
+                "p {{ color: #1e293b; font-size: 15px; }}",
+                ".pill {{ color: #1e40af; background-color: #dbeafe; border: 1px solid #93c5fd; border-radius: 6px; font-size: 14px; }}",
+                ".cikis {{ color: #ffffff; background-color: #dc2626; border: 1px solid #b91c1c; border-radius: 6px; font-size: 14px; }}",
+                ".kart {{ color: #065f46; background-color: #ecfdf5; border: 1px solid #6ee7b7; border-radius: 8px; padding: 8px; font-size: 15px; }}",
+                "#duyuru {{ color: #9a3412; background-color: #ffedd5; border: 1px solid #fdba74; border-radius: 8px; padding: 8px; font-size: 15px; }}",
+                "</style></head><body>",
+                "<h1>Anka Indirme Yoneticisi ({} Dosya)</h1>",
+                "<nav>",
+                "<a class=\"pill\" href=\"http://anka.local/hosgeldiniz\">Ana Sayfa</a>",
+                "<a class=\"pill\" href=\"http://anka.local/yer-imleri-disa-aktar\">Yer Imlerini HTML Disa Aktar</a>",
+                "<a class=\"pill\" href=\"http://anka.local/gecmis-disa-aktar\">Gecmisi HTML Disa Aktar</a>",
+                "<a class=\"cikis\" href=\"http://anka.local/indirilenler-temizle\">Listeyi Temizle</a>",
+                "</nav>",
+                "<hr>{}",
+                "</body></html>"
+            ),
+            self.downloads.len(),
+            items_html
+        )
+    }
+
+    fn build_export_http_response(title: &str, result: Result<DownloadEntry, String>) -> String {
+        let body = match result {
+            Ok(d) => {
+                let f_url = html_escape(&Self::path_to_file_url(&d.saved_path));
+                let s_path = html_escape(&d.saved_path);
+                let s_name = html_escape(&d.filename);
+                format!(
+                    "<div class=\"kart\">\
+                     <p>{title} basariyla diske aktarildi!</p>\
+                     <p>Dosya: {s_name} ({} bayt)</p>\
+                     <p>Tam Yol: {s_path}</p>\
+                     <nav>\
+                     <a class=\"pill\" href=\"{f_url}\">Disa Aktarilan HTML'i Ac</a>\
+                     <a class=\"pill\" href=\"http://anka.local/indirilenler\">Indirilenlere Git (Ctrl+J)</a>\
+                     <a class=\"pill\" href=\"http://anka.local/hosgeldiniz\">Ana Sayfa</a>\
+                     </nav></div>",
+                    d.size_bytes
+                )
+            }
+            Err(e) => format!(
+                "<div id=\"duyuru\"><p>Disa aktarma hatasi: {}</p>\
+                 <a class=\"pill\" href=\"http://anka.local/hosgeldiniz\">Ana Sayfa</a></div>",
+                html_escape(&e)
+            ),
+        };
+        format!(
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+                "<html><head><title>HTML Disa Aktar</title><style>",
+                "h1 {{ color: #065f46; background-color: #ecfdf5; border: 1px solid #6ee7b7; border-radius: 8px; padding: 8px; }}",
+                "p {{ color: #1e293b; font-size: 15px; }}",
+                ".pill {{ color: #1e40af; background-color: #dbeafe; border: 1px solid #93c5fd; border-radius: 6px; font-size: 14px; }}",
+                ".kart {{ color: #065f46; background-color: #ecfdf5; border: 1px solid #6ee7b7; border-radius: 8px; padding: 10px; }}",
+                "#duyuru {{ color: #9a3412; background-color: #ffedd5; border: 1px solid #fdba74; border-radius: 8px; padding: 10px; }}",
+                "</style></head><body><h1>{}</h1>{}</body></html>"
+            ),
+            html_escape(title),
+            body
         )
     }
 
@@ -920,6 +1256,8 @@ impl BrowserState {
             self.clear_cookies();
         } else if clean_url == "http://anka.local/gecmis-temizle" {
             self.clear_history();
+        } else if clean_url == "http://anka.local/indirilenler-temizle" {
+            self.clear_downloads();
         }
 
         let viewport_w = self.viewport_width;
@@ -935,6 +1273,26 @@ impl BrowserState {
             )
         } else if clean_url == "http://anka.local/yer-imleri" {
             let raw_http = self.build_bookmarks_http_response();
+            self.active_mut()
+                .worker
+                .load_html(&clean_url, &raw_http, viewport_w, shield_on)
+        } else if clean_url == "http://anka.local/yer-imleri-disa-aktar" {
+            let res = self.export_bookmarks_html();
+            let raw_http = Self::build_export_http_response("Yer Imleri HTML Disa Aktarimi", res);
+            self.active_mut()
+                .worker
+                .load_html(&clean_url, &raw_http, viewport_w, shield_on)
+        } else if clean_url == "http://anka.local/gecmis-disa-aktar" {
+            let res = self.export_history_html();
+            let raw_http =
+                Self::build_export_http_response("Gezinme Gecmisi HTML Disa Aktarimi", res);
+            self.active_mut()
+                .worker
+                .load_html(&clean_url, &raw_http, viewport_w, shield_on)
+        } else if clean_url == "http://anka.local/indirilenler"
+            || clean_url == "http://anka.local/indirilenler-temizle"
+        {
+            let raw_http = self.build_downloads_http_response();
             self.active_mut()
                 .worker
                 .load_html(&clean_url, &raw_http, viewport_w, shield_on)
@@ -1060,6 +1418,97 @@ impl BrowserState {
     pub fn scroll_by(&mut self, delta_y: i32) {
         let tab = self.active_mut();
         tab.scroll_y = (tab.scroll_y + delta_y).max(0);
+    }
+
+    /// Aktif ve arka plan sekmelerindeki asenkron JS zamanlayıcılarını (`setTimeout` / `fetch`)
+    /// `elapsed_ms` kadar ilerletir. Aktif sekmede DOM/çizim değiştiyse `true` döndürür.
+    pub fn tick_async(&mut self, elapsed_ms: u64) -> bool {
+        let vw = self.viewport_width;
+        let active_idx = self.active_tab;
+        let mut active_changed = false;
+
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            if !tab.page.has_pending_async {
+                continue;
+            }
+            let prev_len = tab.page.display_list.len();
+            let prev_logs = tab.page.js_logs.len();
+            let prev_sig: Vec<(u32, u32, u8, u8, u8, String)> = tab
+                .page
+                .display_list
+                .iter()
+                .map(|c| (c.x, c.y, c.color.r, c.color.g, c.color.b, c.text.clone()))
+                .collect();
+            let new_snap = tab.worker.tick_async(vw, elapsed_ms);
+            let changed = new_snap.display_list.len() != prev_len
+                || new_snap.js_logs.len() != prev_logs
+                || new_snap
+                    .display_list
+                    .iter()
+                    .map(|c| (c.x, c.y, c.color.r, c.color.g, c.color.b, c.text.as_str()))
+                    .ne(prev_sig
+                        .iter()
+                        .map(|(x, y, r, g, b, t)| (*x, *y, *r, *g, *b, t.as_str())));
+            tab.page = new_snap;
+            if idx == active_idx && changed {
+                active_changed = true;
+            }
+        }
+
+        if active_changed && self.active().find_open && !self.active().find_query.is_empty() {
+            self.recompute_find_matches();
+        }
+        active_changed
+    }
+
+    /// Göreli veya tam bir bağ/resim hedefini aktif sekmenin URL'sine göre tam URL'ye çözer.
+    pub fn resolve_target_url(&self, raw: &str) -> Option<String> {
+        let base_url = Url::parse(&self.active().current_url).ok()?;
+        let resolved = base_url.resolve(raw).ok()?;
+        let port_part = resolved.port.map(|p| format!(":{p}")).unwrap_or_default();
+        let query_part = resolved
+            .query
+            .as_ref()
+            .map(|q| format!("?{q}"))
+            .unwrap_or_default();
+        Some(format!(
+            "{}://{}{}{}{}",
+            resolved.scheme, resolved.host, port_part, resolved.path, query_part
+        ))
+    }
+
+    /// Sağ tık bağlam menüsü için `(canvas_x, canvas_y)` altındaki bağlantı (`href`) ve
+    /// görsel (`image_src`) hedeflerini tam URL olarak döndürür.
+    pub fn inspect_at(&self, canvas_x: i32, canvas_y: i32) -> (Option<String>, Option<String>) {
+        let (lx, ly) = self.canvas_to_layout(canvas_x, canvas_y);
+        let tab = self.active();
+        let mut hit_href: Option<String> = None;
+        let mut hit_img: Option<String> = None;
+
+        for komut in tab.page.display_list.iter().rev() {
+            let draw_x = komut.x as i32 + 4;
+            let draw_right = draw_x + komut.width as i32;
+            let draw_y = komut.y as i32 - tab.scroll_y;
+            let draw_bottom = draw_y + komut.height as i32;
+
+            if lx >= draw_x && lx <= draw_right && ly >= draw_y && ly <= draw_bottom {
+                if hit_href.is_none()
+                    && let Some(href) = &komut.href
+                {
+                    hit_href = self.resolve_target_url(href);
+                }
+                if hit_img.is_none()
+                    && let Some(img) = &komut.image_src
+                {
+                    hit_img = self.resolve_target_url(img);
+                }
+                if hit_href.is_some() || hit_img.is_some() {
+                    break;
+                }
+            }
+        }
+
+        (hit_href, hit_img)
     }
 
     /// Aktif sekmenin yakınlaştırma oranını (%) döndürür (`50..=200`).
@@ -1845,7 +2294,7 @@ mod tests {
             state
                 .display_list()
                 .iter()
-                .any(|b| b.text.contains("Anka JS v0.3.5 baslatildi"))
+                .any(|b| b.text.contains("Anka JS v0.3.6 baslatildi"))
         );
 
         // view-source: sayfanin ham HTML kaynağını satır numaralarıyla göstermeli:
@@ -2113,6 +2562,134 @@ mod tests {
         assert_eq!(
             state.click_at(ust.x as i32 + 8, ust.y as i32 + 6),
             ClickAction::Navigate("http://anka.local/oturum".to_string())
+        );
+    }
+
+    #[test]
+    fn test_indirilenler_ve_html_disa_aktar_akisi() {
+        let base_dir = std::env::temp_dir().join("anka_test_v036_downloads");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let bm_path = base_dir.join("bookmarks.tsv");
+        let ck_path = base_dir.join("cookies.tsv");
+        let hs_path = base_dir.join("history.tsv");
+        let dl_path = base_dir.join("downloads.tsv");
+        let dl_dir = base_dir.join("files");
+
+        {
+            let mut state = BrowserState::with_full_storage_paths(
+                "http://anka.local/oturum",
+                860,
+                Some(bm_path.clone()),
+                Some(ck_path.clone()),
+                Some(hs_path.clone()),
+                Some(dl_path.clone()),
+                Some(dl_dir.clone()),
+            );
+            assert!(state.toggle_bookmark());
+
+            // 1. Gorsel URL indir (BMP ikili icerik)
+            let dl = state.download_url("http://anka.local/anka-logo.bmp");
+            assert!(dl.is_ok());
+            assert_eq!(state.downloads.len(), 1);
+            assert!(std::path::Path::new(&state.downloads[0].saved_path).exists());
+
+            // 2. Ctrl+S -> mevcut sayfayi HTML olarak kaydet
+            assert!(state.save_current_page().is_ok());
+            assert_eq!(state.downloads.len(), 2);
+
+            // 3. Yer imleri ve gecmisi HTML olarak disa aktar
+            let bm_entry = state.export_bookmarks_html().unwrap();
+            let hist_entry = state.export_history_html().unwrap();
+            assert_eq!(state.downloads.len(), 4);
+            let bm_export = std::fs::read_to_string(&bm_entry.saved_path).unwrap();
+            assert!(bm_export.contains("<DT><A HREF=\"http://anka.local/oturum\">"));
+            let hist_export = std::fs::read_to_string(&hist_entry.saved_path).unwrap();
+            assert!(hist_export.contains("<a href=\"http://anka.local/oturum\">"));
+
+            // 4. Dahili /indirilenler sayfasi indirilenleri listelemeli
+            state.navigate("http://anka.local/indirilenler", true);
+            assert!(
+                state
+                    .display_list()
+                    .iter()
+                    .any(|b| b.text.contains("anka-logo.bmp"))
+            );
+        }
+
+        // Yeniden acilista downloads.tsv diskten geri yuklenmeli:
+        let mut reopened = BrowserState::with_full_storage_paths(
+            "http://anka.local/indirilenler",
+            860,
+            Some(bm_path),
+            Some(ck_path),
+            Some(hs_path),
+            Some(dl_path),
+            Some(dl_dir),
+        );
+        assert_eq!(reopened.downloads.len(), 4);
+        reopened.navigate("http://anka.local/indirilenler-temizle", true);
+        assert!(reopened.downloads.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_sag_tik_inspect_ve_asenkron_tick() {
+        let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 860);
+        let html = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+            "<html><head><title>Async SagTik</title></head><body>",
+            "<a href=\"/saat\">Saat Linki</a>",
+            "<img src=\"/anka-logo.bmp\" alt=\"Logo\" width=\"120\" height=\"40\">",
+            "<p id=\"sonuc\">Bekliyor</p>",
+            "<script>",
+            "setTimeout(function() {",
+            "  fetch(\"http://anka.local/saat\").then(function(yanit) {",
+            "    document.getElementById(\"sonuc\").innerText = \"Canli: \" + yanit;",
+            "  });",
+            "}, 200);",
+            "</script></body></html>"
+        );
+        let loaded = state
+            .active_mut()
+            .worker
+            .load_html("http://anka.local/sagtik-async", html, 860, true);
+        state.active_mut().current_url = "http://anka.local/sagtik-async".to_string();
+        state.active_mut().page = loaded;
+
+        // 1. Sag tik inspect_at baglanti ve gorsel URL'lerini cozebilmeli
+        let link_cmd = state
+            .display_list()
+            .iter()
+            .find(|b| b.text == "Saat Linki")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            state.inspect_at(link_cmd.x as i32 + 8, link_cmd.y as i32 + 6),
+            (Some("http://anka.local/saat".to_string()), None)
+        );
+
+        let img_cmd = state
+            .display_list()
+            .iter()
+            .find(|b| b.image_src.is_some())
+            .unwrap()
+            .clone();
+        assert_eq!(
+            state.inspect_at(img_cmd.x as i32 + 12, img_cmd.y as i32 + 12),
+            (None, Some("http://anka.local/anka-logo.bmp".to_string()))
+        );
+
+        // 2. Asenkron timer + fetch tick_async ile calisip DOM'u guncellemeli
+        assert!(state.active().page.has_pending_async);
+        assert!(state.tick_async(250));
+        assert!(!state.active().page.has_pending_async);
+        assert!(
+            state
+                .display_list()
+                .iter()
+                .any(|b| b.text.contains("Canli: "))
         );
     }
 }

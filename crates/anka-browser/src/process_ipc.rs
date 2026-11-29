@@ -25,6 +25,7 @@ pub struct RenderSnapshot {
     pub shield_blocked: usize,
     pub set_cookies: Vec<String>,
     pub js_logs: Vec<String>,
+    pub has_pending_async: bool,
 }
 
 impl RenderSnapshot {
@@ -41,6 +42,7 @@ impl RenderSnapshot {
             shield_blocked: 0,
             set_cookies: Vec::new(),
             js_logs: Vec::new(),
+            has_pending_async: false,
         }
     }
 
@@ -57,6 +59,7 @@ impl RenderSnapshot {
             shield_blocked: page.shield_stats.total_blocked(),
             set_cookies: page.set_cookies.clone(),
             js_logs: page.js_runtime.logs.clone(),
+            has_pending_async: page.js_runtime.has_pending_async(),
         }
     }
 
@@ -229,6 +232,7 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
     for log_line in &snap.js_logs {
         out.push_str(&format!("LOG\t{}\n", encode_hex(log_line.as_bytes())));
     }
+    out.push_str(&format!("ASYNC\t{}\n", u8::from(snap.has_pending_async)));
     out.push_str("END\n");
     out
 }
@@ -359,11 +363,24 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
         }
     }
 
+    let mut has_pending_async = false;
     let mut end_line = String::new();
     let end_n = reader
         .read_line(&mut end_line)
         .map_err(|e| format!("IPC END okuma hatasi: {e}"))?;
-    if end_n == 0 || end_line.trim() != "END" {
+    if end_n == 0 {
+        return Err("IPC END isaretcisi eksik".to_string());
+    }
+    if let Some(async_flag) = end_line.trim_end_matches(['\r', '\n']).strip_prefix("ASYNC\t") {
+        has_pending_async = async_flag == "1";
+        end_line.clear();
+        let next_n = reader
+            .read_line(&mut end_line)
+            .map_err(|e| format!("IPC END okuma hatasi: {e}"))?;
+        if next_n == 0 || end_line.trim() != "END" {
+            return Err("IPC END isaretcisi eksik".to_string());
+        }
+    } else if end_line.trim() != "END" {
         return Err("IPC END isaretcisi eksik".to_string());
     }
 
@@ -379,6 +396,7 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
         shield_blocked,
         set_cookies,
         js_logs,
+        has_pending_async,
     })
 }
 
@@ -457,6 +475,15 @@ impl WorkerState {
                 let js_code = decode_hex_string(js_hex).unwrap_or_default();
                 let page = self.current_page.as_mut()?;
                 page.run_inline_js(&js_code, vw);
+                Some(RenderSnapshot::from_loaded_page(page, pid))
+            }
+            ["TICK", vw_s, ms_s] => {
+                let vw = vw_s.parse::<u32>().unwrap_or(860);
+                let elapsed_ms = ms_s.parse::<u64>().unwrap_or(0);
+                let page = self.current_page.as_mut()?;
+                if page.pump_async_tasks(elapsed_ms) {
+                    page.re_render(vw);
+                }
                 Some(RenderSnapshot::from_loaded_page(page, pid))
             }
             _ => None,
@@ -724,6 +751,11 @@ impl TabWorkerClient {
         );
         self.send_command_line(&cmd, false)
     }
+
+    pub fn tick_async(&mut self, viewport_width: u32, elapsed_ms: u64) -> RenderSnapshot {
+        let cmd = format!("TICK\t{viewport_width}\t{elapsed_ms}\n");
+        self.send_command_line(&cmd, false)
+    }
 }
 
 impl Drop for TabWorkerClient {
@@ -843,5 +875,35 @@ mod tests {
             .expect("sifre kutusu olmali");
         assert!(pw_cmd.is_password);
         assert!(pw_cmd.is_post_form);
+    }
+
+    #[test]
+    fn test_ipc_async_tick_ve_has_pending_async() {
+        let mut worker = WorkerState::new();
+        let html = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+            "<html><body><p id=\"msg\">Baslangic</p>",
+            "<script>setTimeout(function() { document.getElementById(\"msg\").innerText = \"Timer Tamam\"; }, 300);</script>",
+            "</body></html>"
+        );
+        let load_req = format!(
+            "LOAD_HTML\t860\t1\t{}\t{}\n",
+            encode_hex(b"http://anka.local/async-test"),
+            encode_hex(html.as_bytes())
+        );
+        let snap1 = worker.process_request_line(&load_req).unwrap();
+        assert!(snap1.has_pending_async);
+        let wire1 = serialize_snapshot(&snap1);
+        let dec1 = deserialize_snapshot(&mut Cursor::new(wire1.into_bytes())).unwrap();
+        assert!(dec1.has_pending_async);
+
+        let snap2 = worker.process_request_line("TICK\t860\t350\n").unwrap();
+        assert!(!snap2.has_pending_async);
+        assert!(
+            snap2
+                .display_list
+                .iter()
+                .any(|c| c.text.contains("Timer Tamam"))
+        );
     }
 }
