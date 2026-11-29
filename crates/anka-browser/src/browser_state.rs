@@ -2,7 +2,7 @@
 // Çok Süreçli (Multi-Process) Sekme İzolasyonu, Anka Kalkan, Kalıcı Yer İmleri, Geçmiş & Çerezler,
 // DevTools, Sayfa İçi Arama (Ctrl+F), Yakınlaştırma (Zoom) ve Canlı HTML `<form>` / `<textarea>` Yönetimi (v0.3.4)
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,8 +10,10 @@ use anka_net::cookies::CookieJar;
 use anka_paint::PaintCommand;
 use anka_url::Url;
 
-use crate::process_ipc::{RenderSnapshot, TabWorkerClient};
-use crate::{extract_form_field, html_escape, normalize_address};
+use crate::process_ipc::{
+    RenderSnapshot, TabWorkerClient, decode_hex_string, encode_hex,
+};
+use crate::{extract_form_field, html_escape, normalize_address, storage_origin_from_url};
 
 /// Sekme yakınlaştırma (`Ctrl+` / `Ctrl-` / `Ctrl+0`) adım tablosu (%)
 const ZOOM_LEVELS: &[u32] = &[50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
@@ -112,6 +114,8 @@ pub struct BrowserState {
     pub shield_enabled: bool,
     /// Tüm sekmeler arasında paylaşılan oturum ve HTTP çerez kavanozu
     pub cookies: CookieJar,
+    /// Origin bazlı kalıcı `localStorage` depoları (`local_storage.tsv`)
+    pub local_storage: HashMap<String, BTreeMap<String, String>>,
     /// Kapatılan sekmeler yığını (`Ctrl+Shift+T` ile son kapatılanı geri açmak için)
     closed_tabs: Vec<ClosedTabRecord>,
     /// Yer imlerinin kaydedileceği dosya yolu (`None` ise disk kaydı yapılmaz — test izolasyonu için)
@@ -124,6 +128,8 @@ pub struct BrowserState {
     downloads_file: Option<PathBuf>,
     /// İndirilen / dışa aktarılan dosyaların kaydedileceği klasör
     downloads_dir: Option<PathBuf>,
+    /// Kalıcı `localStorage` verilerinin kaydedileceği TSV dosyası (`None` ise diske yazılmaz)
+    local_storage_file: Option<PathBuf>,
 }
 
 fn default_config_file(filename: &str) -> Option<PathBuf> {
@@ -168,6 +174,49 @@ pub fn default_downloads_path() -> Option<PathBuf> {
 /// İndirilen dosyaların kaydedileceği varsayılan klasör yolunu döndürür:
 pub fn default_downloads_dir() -> Option<PathBuf> {
     default_config_file("downloads")
+}
+
+/// Origin bazlı kalıcı `localStorage` (`local_storage.tsv`) dosya yolunu döndürür:
+pub fn default_local_storage_path() -> Option<PathBuf> {
+    default_config_file("local_storage.tsv")
+}
+
+pub fn serialize_local_storage(map: &HashMap<String, BTreeMap<String, String>>) -> String {
+    let mut out = String::new();
+    let mut origins: Vec<&String> = map.keys().collect();
+    origins.sort();
+    for origin in origins {
+        if let Some(kv) = map.get(origin) {
+            for (k, v) in kv {
+                out.push_str(&format!(
+                    "{}\t{}\t{}\n",
+                    encode_hex(origin.as_bytes()),
+                    encode_hex(k.as_bytes()),
+                    encode_hex(v.as_bytes())
+                ));
+            }
+        }
+    }
+    out
+}
+
+pub fn deserialize_local_storage(raw: &str) -> HashMap<String, BTreeMap<String, String>> {
+    let mut map: HashMap<String, BTreeMap<String, String>> = HashMap::new();
+    for line in raw.lines() {
+        let mut it = line.splitn(3, '\t');
+        let (Some(oh), Some(kh), Some(vh)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        if let (Some(orig), Some(k), Some(v)) = (
+            decode_hex_string(oh),
+            decode_hex_string(kh),
+            decode_hex_string(vh),
+        ) && !orig.is_empty()
+        {
+            map.entry(orig).or_default().insert(k, v);
+        }
+    }
+    map
 }
 
 fn sanitize_filename(raw: &str) -> String {
@@ -353,19 +402,26 @@ fn default_bookmarks() -> Vec<Bookmark> {
 impl BrowserState {
     /// Başlangıç adresi ve pencere genişliği ile ilk sekmeyi ve diskteki kalıcı verileri yükler.
     pub fn new(initial_address: &str, viewport_width: u32) -> Self {
-        let (bookmarks_path, cookies_path, history_path, downloads_path, downloads_dir) =
-            if cfg!(test) {
-                (None, None, None, None, None)
-            } else {
-                (
-                    default_bookmarks_path(),
-                    default_cookies_path(),
-                    default_history_path(),
-                    default_downloads_path(),
-                    default_downloads_dir(),
-                )
-            };
-        Self::with_full_storage_paths(
+        let (
+            bookmarks_path,
+            cookies_path,
+            history_path,
+            downloads_path,
+            downloads_dir,
+            local_storage_path,
+        ) = if cfg!(test) {
+            (None, None, None, None, None, None)
+        } else {
+            (
+                default_bookmarks_path(),
+                default_cookies_path(),
+                default_history_path(),
+                default_downloads_path(),
+                default_downloads_dir(),
+                default_local_storage_path(),
+            )
+        };
+        Self::with_complete_storage_paths(
             initial_address,
             viewport_width,
             bookmarks_path,
@@ -373,6 +429,7 @@ impl BrowserState {
             history_path,
             downloads_path,
             downloads_dir,
+            local_storage_path,
         )
     }
 
@@ -424,6 +481,7 @@ impl BrowserState {
     }
 
     /// Tüm kalıcı yapılandırma dosyaları ve indirme klasörüyle `BrowserState` başlatır.
+    #[allow(clippy::too_many_arguments)]
     pub fn with_full_storage_paths(
         initial_address: &str,
         viewport_width: u32,
@@ -432,6 +490,30 @@ impl BrowserState {
         history_file: Option<PathBuf>,
         downloads_file: Option<PathBuf>,
         downloads_dir: Option<PathBuf>,
+    ) -> Self {
+        Self::with_complete_storage_paths(
+            initial_address,
+            viewport_width,
+            bookmarks_file,
+            cookies_file,
+            history_file,
+            downloads_file,
+            downloads_dir,
+            None,
+        )
+    }
+
+    /// `local_storage.tsv` dahil tüm kalıcı depolama yollarıyla `BrowserState` başlatır.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_complete_storage_paths(
+        initial_address: &str,
+        viewport_width: u32,
+        bookmarks_file: Option<PathBuf>,
+        cookies_file: Option<PathBuf>,
+        history_file: Option<PathBuf>,
+        downloads_file: Option<PathBuf>,
+        downloads_dir: Option<PathBuf>,
+        local_storage_file: Option<PathBuf>,
     ) -> Self {
         let bookmarks = bookmarks_file
             .as_ref()
@@ -459,6 +541,12 @@ impl BrowserState {
             .map(|raw| deserialize_downloads(&raw))
             .unwrap_or_default();
 
+        let local_storage = local_storage_file
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|raw| deserialize_local_storage(&raw))
+            .unwrap_or_default();
+
         let mut state = Self {
             tabs: vec![TabState {
                 current_url: String::new(),
@@ -482,12 +570,14 @@ impl BrowserState {
             viewport_width,
             shield_enabled: true,
             cookies,
+            local_storage,
             closed_tabs: Vec::new(),
             bookmarks_file,
             cookies_file,
             history_file,
             downloads_file,
             downloads_dir,
+            local_storage_file,
         };
         state.persist_cookies();
         state.open_request(initial_address, None, false);
@@ -527,6 +617,34 @@ impl BrowserState {
         Self::write_config_file(&self.downloads_file, &content);
     }
 
+    /// Kalıcı `localStorage` verilerini diskteki `local_storage.tsv` dosyasına yazar.
+    fn persist_local_storage(&self) {
+        let content = serialize_local_storage(&self.local_storage);
+        Self::write_config_file(&self.local_storage_file, &content);
+    }
+
+    fn sync_snapshot_storage(&mut self, snap: &RenderSnapshot) {
+        if !snap.local_storage_dirty || snap.storage_origin.is_empty() {
+            return;
+        }
+        let mut map = BTreeMap::new();
+        for (k, v) in &snap.local_storage {
+            map.insert(k.clone(), v.clone());
+        }
+        if map.is_empty() {
+            self.local_storage.remove(&snap.storage_origin);
+        } else {
+            self.local_storage.insert(snap.storage_origin.clone(), map);
+        }
+        self.persist_local_storage();
+    }
+
+    /// Tüm origin'lere ait `localStorage` verilerini temizler.
+    pub fn clear_local_storage(&mut self) {
+        self.local_storage.clear();
+        self.persist_local_storage();
+    }
+
     fn path_to_file_url(path: &str) -> String {
         let norm = path.replace('\\', "/");
         if norm.starts_with('/') {
@@ -536,20 +654,34 @@ impl BrowserState {
         }
     }
 
-    fn save_bytes_download(
+    fn save_bytes_download_to(
         &mut self,
         suggested_filename: &str,
         source_url: &str,
         bytes: &[u8],
+        custom_path: Option<PathBuf>,
     ) -> Result<DownloadEntry, String> {
-        let dir = self
-            .downloads_dir
-            .clone()
-            .unwrap_or_else(|| std::env::temp_dir().join("anka-browser-downloads"));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("Klasor olusturulamadi: {e}"))?;
-
-        let filename = sanitize_filename(suggested_filename);
-        let dest = dir.join(&filename);
+        let (dest, filename) = if let Some(path) = custom_path {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| sanitize_filename(suggested_filename));
+            (path, name)
+        } else {
+            let dir = self
+                .downloads_dir
+                .clone()
+                .unwrap_or_else(|| std::env::temp_dir().join("anka-browser-downloads"));
+            std::fs::create_dir_all(&dir).map_err(|e| format!("Klasor olusturulamadi: {e}"))?;
+            let fname = sanitize_filename(suggested_filename);
+            (dir.join(&fname), fname)
+        };
         std::fs::write(&dest, bytes).map_err(|e| format!("Dosya yazilamadi: {e}"))?;
 
         let now = SystemTime::now()
@@ -569,21 +701,55 @@ impl BrowserState {
         Ok(entry)
     }
 
-    /// Belirtilen URL'yi indirip `downloads/` klasörüne ve kalıcı `downloads.tsv` listesine kaydeder.
-    pub fn download_url(&mut self, raw_url: &str) -> Result<DownloadEntry, String> {
+    fn save_bytes_download(
+        &mut self,
+        suggested_filename: &str,
+        source_url: &str,
+        bytes: &[u8],
+    ) -> Result<DownloadEntry, String> {
+        self.save_bytes_download_to(suggested_filename, source_url, bytes, None)
+    }
+
+    /// Belirtilen URL'yi indirip belirtilen yola veya varsayılan `downloads/` klasörüne kaydeder.
+    pub fn download_url_to_path(
+        &mut self,
+        raw_url: &str,
+        custom_path: Option<PathBuf>,
+    ) -> Result<DownloadEntry, String> {
         let cookie_hdr = self.cookie_header_for_str(raw_url);
         let (final_url, bytes, suggested) =
             crate::fetch_raw_resource(raw_url, cookie_hdr.as_deref(), self.shield_enabled)?;
-        let entry = self.save_bytes_download(&suggested, &final_url, &bytes)?;
+        let entry = self.save_bytes_download_to(&suggested, &final_url, &bytes, custom_path)?;
         self.active_mut().page.status_message =
             format!("Indirildi: {} ({} bayt)", entry.filename, entry.size_bytes);
         Ok(entry)
     }
 
-    /// Açık sayfanın içeriğini indirip kaydeder (`Ctrl+S` / Sağ Tık `"Sayfayi Indir"`).
-    pub fn save_current_page(&mut self) -> Result<DownloadEntry, String> {
+    /// Belirtilen URL'yi indirip `downloads/` klasörüne ve kalıcı `downloads.tsv` listesine kaydeder.
+    #[cfg(test)]
+    pub fn download_url(&mut self, raw_url: &str) -> Result<DownloadEntry, String> {
+        self.download_url_to_path(raw_url, None)
+    }
+
+    /// Açık sayfanın içeriğini kullanıcının seçtiği dosya yoluna veya `downloads/` klasörüne kaydeder.
+    pub fn save_current_page_to(
+        &mut self,
+        custom_path: Option<PathBuf>,
+    ) -> Result<DownloadEntry, String> {
         let cur = self.current_url().to_string();
-        self.download_url(&cur)
+        self.download_url_to_path(&cur, custom_path)
+    }
+
+    /// Açık sayfanın içeriğini indirip kaydeder (`Ctrl+S` / Sağ Tık `"Sayfayi Indir"`).
+    #[cfg(test)]
+    pub fn save_current_page(&mut self) -> Result<DownloadEntry, String> {
+        self.save_current_page_to(None)
+    }
+
+    /// Yerel dosya iletişim kutusundan (`Ctrl+O`) seçilen dosyayı `file://` URL'si olarak açar.
+    pub fn open_local_file_path(&mut self, path: &std::path::Path) {
+        let file_url = Self::path_to_file_url(&path.to_string_lossy());
+        self.navigate(&file_url, true);
     }
 
     /// Kayıtlı yer imlerini Netscape/HTML formatında `downloads/anka-yer-imleri.html` olarak dışa aktarır.
@@ -780,8 +946,8 @@ impl BrowserState {
     pub fn window_title(&self) -> String {
         let tab_info = format!("[Sekme {}/{}]", self.active_tab + 1, self.tabs.len());
         match &self.active().page.page_title {
-            Some(t) => format!("{t} {tab_info} — Anka Browser v0.3.6"),
-            None => format!("Anka Browser v0.3.6 {tab_info} — Telek Engine"),
+            Some(t) => format!("{t} {tab_info} — Anka Browser v0.3.7"),
+            None => format!("Anka Browser v0.3.7 {tab_info} — Telek Engine"),
         }
     }
 
@@ -869,6 +1035,27 @@ impl BrowserState {
         } else {
             false
         }
+    }
+
+    /// 1'den başlayan sekme numarası (`Ctrl+1..5`) ile doğrudan sekmeye geçer.
+    pub fn switch_tab_number(&mut self, one_based: usize) -> bool {
+        one_based
+            .checked_sub(1)
+            .is_some_and(|idx| self.switch_tab(idx))
+    }
+
+    /// Sekmeler arasında döngüsel olarak ileri (`Ctrl+Tab`) veya geri (`Ctrl+Shift+Tab`) geçer.
+    pub fn cycle_tab(&mut self, reverse: bool) -> bool {
+        let len = self.tabs.len();
+        if len <= 1 {
+            return false;
+        }
+        self.active_tab = if reverse {
+            (self.active_tab + len - 1) % len
+        } else {
+            (self.active_tab + 1) % len
+        };
+        true
     }
 
     pub fn close_active_tab(&mut self) {
@@ -1198,6 +1385,25 @@ impl BrowserState {
         };
         let safe_source_url = html_escape(&source_target);
 
+        let inspected_origin = Url::parse(&normalize_address(inspected_url))
+            .map(|u| storage_origin_from_url(&u))
+            .unwrap_or_else(|_| "http://anka.local".to_string());
+        let mut ls_html = String::new();
+        let mut ls_count = 0usize;
+        if let Some(entries) = self.local_storage.get(&inspected_origin) {
+            ls_count = entries.len();
+            for (k, v) in entries {
+                ls_html.push_str(&format!(
+                    "<div class=\"kart\"><p>{} = {}</p></div>",
+                    html_escape(k),
+                    html_escape(v)
+                ));
+            }
+        }
+        if ls_html.is_empty() {
+            ls_html = "<div id=\"duyuru\"><p>Bu origin icin kayitli localStorage anahtari yok.</p></div>".to_string();
+        }
+
         format!(
             concat!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
@@ -1216,11 +1422,14 @@ impl BrowserState {
                 "<a class=\"pill\" href=\"http://anka.local/hosgeldiniz\">Ana Sayfa</a>",
                 "<a class=\"pill\" href=\"{}\">Sayfa Kaynagini Gor (Ctrl+U)</a>",
                 "<a class=\"cikis\" href=\"http://anka.local/cerez-temizle\">Cerezleri Temizle</a>",
+                "<a class=\"cikis\" href=\"http://anka.local/depolama-temizle\">Depolamayi Temizle</a>",
                 "</nav>",
                 "<div class=\"kart\"><p>Incelenen Adres: {} | Isci PID: {} | Anka Kalkan Engeli: {}</p></div>",
                 "<h2>1. JavaScript Konsol Ciktisi ({} Kayit)</h2>",
                 "<div class=\"konsol\"><ul>{}</ul></div>",
                 "<h2>2. Cookie Jar ({} Aktif Cerez)</h2>",
+                "{}",
+                "<h2>3. localStorage — {} ({} Anahtar)</h2>",
                 "{}",
                 "</body></html>"
             ),
@@ -1231,7 +1440,10 @@ impl BrowserState {
             snap.js_logs.len(),
             logs_html,
             self.cookies.count(),
-            cookie_html
+            cookie_html,
+            html_escape(&inspected_origin),
+            ls_count,
+            ls_html
         )
     }
 
@@ -1258,6 +1470,16 @@ impl BrowserState {
             self.clear_history();
         } else if clean_url == "http://anka.local/indirilenler-temizle" {
             self.clear_downloads();
+        } else if clean_url == "http://anka.local/depolama-temizle" {
+            self.clear_local_storage();
+        }
+
+        if let Ok(parsed_orig) = Url::parse(&clean_url) {
+            let origin = storage_origin_from_url(&parsed_orig);
+            let entries = self.local_storage.get(&origin).cloned().unwrap_or_default();
+            self.active_mut()
+                .worker
+                .sync_origin_storage(&origin, &entries);
         }
 
         let viewport_w = self.viewport_width;
@@ -1347,6 +1569,22 @@ impl BrowserState {
             self.active_mut()
                 .worker
                 .load_html(&clean_url, raw_http, viewport_w, shield_on)
+        } else if clean_url == "http://anka.local/depolama-temizle" {
+            let raw_http = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+                "<html><head><title>Depolama Temizlendi</title><style>",
+                "h1 { color: #065f46; background-color: #ecfdf5; border: 1px solid #6ee7b7; border-radius: 8px; padding: 8px; }",
+                ".pill { color: #1e40af; background-color: #dbeafe; border: 1px solid #93c5fd; border-radius: 6px; font-size: 15px; }",
+                "</style></head><body>",
+                "<h1>Tum localStorage Verileri Temizlendi!</h1>",
+                "<p>local_storage.tsv dosyasi sifirlandi.</p>",
+                "<nav><a class=\"pill\" href=\"http://anka.local/gelistirici\">Gelistirici Paneline Don</a>",
+                "<a class=\"pill\" href=\"http://anka.local/hosgeldiniz\">Ana Sayfa</a></nav>",
+                "</body></html>"
+            );
+            self.active_mut()
+                .worker
+                .load_html(&clean_url, raw_http, viewport_w, shield_on)
         } else {
             self.active_mut().worker.load_url(
                 raw_address,
@@ -1357,6 +1595,7 @@ impl BrowserState {
         };
 
         self.record_snapshot_cookies(&clean_url, &loaded.set_cookies);
+        self.sync_snapshot_storage(&loaded);
         let loaded_title = loaded.page_title.clone();
         let loaded_crashed = loaded.crashed;
 
@@ -1415,6 +1654,25 @@ impl BrowserState {
         self.navigate(&current, false);
     }
 
+    /// Pencere genişliği anlamlı ölçüde (`>= 12px`) değiştiğinde aktif sekmeyi
+    /// `@media (min-width / max-width)` kurallarıyla yeniden düzenler.
+    pub fn set_viewport_width(&mut self, width: u32) -> bool {
+        let clamped = width.max(240);
+        if clamped.abs_diff(self.viewport_width) < 12 {
+            return false;
+        }
+        self.viewport_width = clamped;
+        let tab = self.active_mut();
+        if tab.page.crashed || tab.current_url.is_empty() {
+            return false;
+        }
+        tab.page = tab.worker.resize(clamped);
+        if tab.find_open && !tab.find_query.is_empty() {
+            self.recompute_find_matches();
+        }
+        true
+    }
+
     pub fn scroll_by(&mut self, delta_y: i32) {
         let tab = self.active_mut();
         tab.scroll_y = (tab.scroll_y + delta_y).max(0);
@@ -1426,6 +1684,7 @@ impl BrowserState {
         let vw = self.viewport_width;
         let active_idx = self.active_tab;
         let mut active_changed = false;
+        let mut dirty_snaps = Vec::new();
 
         for (idx, tab) in self.tabs.iter_mut().enumerate() {
             if !tab.page.has_pending_async {
@@ -1449,10 +1708,17 @@ impl BrowserState {
                     .ne(prev_sig
                         .iter()
                         .map(|(x, y, r, g, b, t)| (*x, *y, *r, *g, *b, t.as_str())));
+            if new_snap.local_storage_dirty {
+                dirty_snaps.push(new_snap.clone());
+            }
             tab.page = new_snap;
             if idx == active_idx && changed {
                 active_changed = true;
             }
+        }
+
+        for snap in &dirty_snaps {
+            self.sync_snapshot_storage(snap);
         }
 
         if active_changed && self.active().find_open && !self.active().find_query.is_empty() {
@@ -1912,10 +2178,13 @@ impl BrowserState {
 
         if let Some(js_code) = found_onclick {
             let vw = self.viewport_width;
-            {
+            let eval_snap = {
                 let tab = self.active_mut();
-                tab.page = tab.worker.eval_js(&js_code, vw);
-            }
+                let snap = tab.worker.eval_js(&js_code, vw);
+                tab.page = snap.clone();
+                snap
+            };
+            self.sync_snapshot_storage(&eval_snap);
             if self.active().find_open && !self.active().find_query.is_empty() {
                 self.recompute_find_matches();
             }
@@ -2294,7 +2563,7 @@ mod tests {
             state
                 .display_list()
                 .iter()
-                .any(|b| b.text.contains("Anka JS v0.3.6 baslatildi"))
+                .any(|b| b.text.contains("Anka JS v0.3.7 baslatildi"))
         );
 
         // view-source: sayfanin ham HTML kaynağını satır numaralarıyla göstermeli:
@@ -2691,5 +2960,143 @@ mod tests {
                 .iter()
                 .any(|b| b.text.contains("Canli: "))
         );
+    }
+
+    #[test]
+    fn test_local_ve_session_storage_sekmeler_ve_disk_kalicilik() {
+        let base_dir = std::env::temp_dir().join("anka_test_v037_storage");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let ls_path = base_dir.join("local_storage.tsv");
+
+        {
+            let mut state = BrowserState::with_complete_storage_paths(
+                "http://anka.local/hosgeldiniz",
+                860,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(ls_path.clone()),
+            );
+            // Ana sayfa ziyaret edildiginde localStorage["anka_ziyaret"] diske yazilmali:
+            assert!(
+                state
+                    .local_storage
+                    .get("http://anka.local")
+                    .and_then(|m| m.get("anka_ziyaret"))
+                    .is_some()
+            );
+
+            // Ikinci sekme ayni sayfayi acinca onceki localStorage kaydini gormeli (`1` -> `11` string ya da artim):
+            let prev_val = state.local_storage["http://anka.local"]["anka_ziyaret"].clone();
+            state.new_tab("http://anka.local/hosgeldiniz");
+            let next_val = state.local_storage["http://anka.local"]["anka_ziyaret"].clone();
+            assert_ne!(prev_val, next_val);
+
+            // DevTools `localStorage` anahtarini listeleyebilmeli:
+            state.navigate("http://anka.local/gelistirici", true);
+            assert!(
+                state
+                    .display_list()
+                    .iter()
+                    .any(|b| b.text.contains("anka_ziyaret"))
+            );
+        }
+
+        // Tarayici yeniden acildiginda local_storage.tsv'den veri geri yuklenmeli:
+        let mut reopened = BrowserState::with_complete_storage_paths(
+            "http://anka.local/oturum",
+            860,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(ls_path),
+        );
+        assert!(reopened.local_storage.contains_key("http://anka.local"));
+        reopened.navigate("http://anka.local/depolama-temizle", true);
+        assert!(reopened.local_storage.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_sekme_kisayollari_dosya_ac_kaydet_ve_duyarli_media() {
+        let base_dir = std::env::temp_dir().join("anka_test_v037_ux_media");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let saved_html = base_dir.join("ozel-kayit.html");
+        let dl_log = base_dir.join("downloads.tsv");
+
+        let mut state = BrowserState::with_complete_storage_paths(
+            "http://anka.local/hosgeldiniz",
+            900,
+            None,
+            None,
+            None,
+            Some(dl_log),
+            Some(base_dir.clone()),
+            None,
+        );
+
+        // 1. Genis ekranda (900px) 3 grid kolonu yatay hizalanmali, 500px daralinca tek sutuna inmeli:
+        let c1_g = state
+            .display_list()
+            .iter()
+            .find(|b| b.text.contains("localStorage Ziyaret"))
+            .unwrap()
+            .clone();
+        let c2_g = state
+            .display_list()
+            .iter()
+            .find(|b| b.text.contains("Overflow Hidden"))
+            .unwrap()
+            .clone();
+        assert_eq!(c1_g.y, c2_g.y);
+
+        assert!(state.set_viewport_width(500));
+        let c1_d = state
+            .display_list()
+            .iter()
+            .find(|b| b.text.contains("localStorage Ziyaret"))
+            .unwrap()
+            .clone();
+        let c2_d = state
+            .display_list()
+            .iter()
+            .find(|b| b.text.contains("Overflow Hidden"))
+            .unwrap()
+            .clone();
+        assert!(c2_d.y > c1_d.y);
+
+        // 2. Ozel yola kaydet (`Ctrl+S` dosya secici) ve yerelden ac (`Ctrl+O` dosya secici):
+        let entry = state.save_current_page_to(Some(saved_html.clone())).unwrap();
+        assert_eq!(entry.filename, "ozel-kayit.html");
+        assert!(saved_html.exists());
+
+        state.open_local_file_path(&saved_html);
+        assert!(state.current_url().starts_with("file://"));
+
+        // 3. Ctrl+1..5 ve Ctrl+Tab / Ctrl+Shift+Tab sekme gecisleri:
+        state.new_tab("http://anka.local/oturum");
+        state.new_tab("http://anka.local/kalkan");
+        assert_eq!(state.tabs.len(), 3);
+        assert_eq!(state.active_tab, 2);
+
+        assert!(state.switch_tab_number(1));
+        assert_eq!(state.active_tab, 0);
+        assert!(!state.switch_tab_number(5));
+
+        assert!(state.cycle_tab(false)); // 0 -> 1
+        assert_eq!(state.active_tab, 1);
+        assert!(state.cycle_tab(true)); // 1 -> 0
+        assert_eq!(state.active_tab, 0);
+        assert!(state.cycle_tab(true)); // 0 -> 2 (dongusel geri)
+        assert_eq!(state.active_tab, 2);
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

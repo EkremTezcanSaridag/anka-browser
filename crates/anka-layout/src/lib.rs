@@ -228,6 +228,7 @@ struct NodeContext {
     inherited_z_index: i32,
     /// En yakın `position: relative` / `absolute` kapsayıcının `(x, y, width, height)` alanı
     containing_block: Option<(u32, u32, u32, u32)>,
+    viewport_width: u32,
     current_style: ResolvedStyle,
     ancestors: Vec<AncestorInfo>,
     /// Üst kapsayıcı (örn: `.kart` veya `#duyuru`) zaten arka plan/çerçeve çizdiyse çocuk metinler tekrar çerçeve çizmez!
@@ -680,6 +681,7 @@ fn resolve_element_style(
     ancestors: &[AncestorInfo],
     inline_decls: &[Declaration],
     rules: &[CssRule],
+    viewport_width: u32,
 ) -> ResolvedStyle {
     let mut style = ResolvedStyle {
         font_size: match tag {
@@ -693,7 +695,9 @@ fn resolve_element_style(
     };
 
     for rule in rules {
-        if selector_matches_with_ancestors(&rule.selector, tag, id, classes, ancestors) {
+        if rule.matches_viewport(viewport_width)
+            && selector_matches_with_ancestors(&rule.selector, tag, id, classes, ancestors)
+        {
             for decl in &rule.declarations {
                 apply_declaration(decl, &mut style);
             }
@@ -761,6 +765,16 @@ pub fn wrap_text(text: &str, max_width: u32, font_size: u32) -> Vec<String> {
 /// Bir HTML sayfasının `<body>` etiketine uygulanan arka plan rengini (`background-color` / `background`)
 /// CSS kurallarından, satır içi `style="..."` veya `bgcolor="..."` özelliğinden çözer.
 pub fn resolve_body_background(root: &DomNode, rules: &[CssRule]) -> Option<String> {
+    resolve_body_background_for_viewport(root, rules, 860)
+}
+
+/// Verilen `viewport_width` değerine göre `@media` kurallarını da dikkate alarak
+/// `<body>` arka plan rengini çözer.
+pub fn resolve_body_background_for_viewport(
+    root: &DomNode,
+    rules: &[CssRule],
+    viewport_width: u32,
+) -> Option<String> {
     let html_ancestors = vec![AncestorInfo {
         tag: "html".to_string(),
         id: None,
@@ -775,6 +789,7 @@ pub fn resolve_body_background(root: &DomNode, rules: &[CssRule]) -> Option<Stri
             &html_ancestors,
             &inline,
             rules,
+            viewport_width,
         );
         if style.bg_color.is_some() {
             return style.bg_color;
@@ -786,7 +801,15 @@ pub fn resolve_body_background(root: &DomNode, rules: &[CssRule]) -> Option<Stri
             }
         }
     }
-    let style = resolve_element_style("body", None, &[], &html_ancestors, &[], rules);
+    let style = resolve_element_style(
+        "body",
+        None,
+        &[],
+        &html_ancestors,
+        &[],
+        rules,
+        viewport_width,
+    );
     style.bg_color
 }
 
@@ -827,6 +850,7 @@ pub fn compute_layout_with_images(
 
     let initial_ctx = NodeContext {
         tag: "body".to_string(),
+        viewport_width,
         ..Default::default()
     };
 
@@ -1255,6 +1279,7 @@ fn layout_node(
                 &ctx.ancestors,
                 &own_inline,
                 rules,
+                ctx.viewport_width,
             );
             if own_style.display == "none" {
                 return;
@@ -2190,5 +2215,41 @@ mod tests {
         assert_eq!(kesik.height, 50);
         // `overflow: hidden` nedeniyle `kesik` altındaki taşan metin elenmeli:
         assert!(kutular.iter().all(|b| b.text != "Tasan"));
+    }
+
+    #[test]
+    fn test_media_query_duyarli_yerlesim() {
+        let html = concat!(
+            "<body>",
+            "<div class=\"duyarli\">",
+            "<div class=\"kutu\"><p>Sutun A</p></div>",
+            "<div class=\"kutu\"><p>Sutun B</p></div>",
+            "<div class=\"kutu gizli_dar\"><p>Ekstra</p></div>",
+            "</div></body>"
+        );
+        let css = concat!(
+            ".duyarli { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }",
+            "@media (max-width: 650px) {",
+            "  .duyarli { grid-template-columns: 1fr; }",
+            "  .gizli_dar { display: none; }",
+            "}"
+        );
+        let dom = parse_html(html);
+        let rules = parse_css(css);
+
+        // Geniş masaüstü (900px): 3 sütun yan yana, `Ekstra` görünür
+        let genis = compute_layout(&dom, &rules, 900);
+        let a_g = genis.iter().find(|b| b.text == "Sutun A").unwrap();
+        let b_g = genis.iter().find(|b| b.text == "Sutun B").unwrap();
+        assert_eq!(a_g.y, b_g.y);
+        assert!(genis.iter().any(|b| b.text == "Ekstra"));
+
+        // Dar mobil/pencere (500px): tek sütun alt alta, `.gizli_dar` gizlenir
+        let dar = compute_layout(&dom, &rules, 500);
+        let a_d = dar.iter().find(|b| b.text == "Sutun A").unwrap();
+        let b_d = dar.iter().find(|b| b.text == "Sutun B").unwrap();
+        assert_eq!(a_d.x, b_d.x);
+        assert!(b_d.y > a_d.y);
+        assert!(dar.iter().all(|b| b.text != "Ekstra"));
     }
 }

@@ -5,6 +5,7 @@
 #![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 
@@ -109,6 +110,12 @@ const ID_CTX_SAVE_PAGE: usize = 304;
 const ID_CTX_DOWNLOADS: usize = 305;
 const ID_CTX_VIEW_SOURCE: usize = 306;
 const ID_CTX_DEVTOOLS: usize = 307;
+const ID_CTX_OPEN_FILE: usize = 308;
+
+const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
 
 const TOOLBAR_HEIGHT: i32 = 84;
 const FIND_BAR_HEIGHT: i32 = 34;
@@ -301,6 +308,139 @@ unsafe extern "system" {
         iUsage: u32,
         rop: u32,
     ) -> i32;
+}
+
+#[repr(C)]
+struct OPENFILENAMEW {
+    lStructSize: u32,
+    hwndOwner: HWND,
+    hInstance: HINSTANCE,
+    lpstrFilter: *const u16,
+    lpstrCustomFilter: *mut u16,
+    nMaxCustFilter: u32,
+    nFilterIndex: u32,
+    lpstrFile: *mut u16,
+    nMaxFile: u32,
+    lpstrFileTitle: *mut u16,
+    nMaxFileTitle: u32,
+    lpstrInitialDir: *const u16,
+    lpstrTitle: *const u16,
+    Flags: u32,
+    nFileOffset: u16,
+    nFileExtension: u16,
+    lpstrDefExt: *const u16,
+    lCustData: isize,
+    lpfnHook: *const c_void,
+    lpTemplateName: *const u16,
+    pvReserved: *mut c_void,
+    dwReserved: u32,
+    FlagsEx: u32,
+}
+
+#[link(name = "comdlg32")]
+unsafe extern "system" {
+    fn GetOpenFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
+    fn GetSaveFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
+}
+
+fn win32_suggested_name(raw_url: &str, fallback: &str) -> String {
+    let seg = raw_url
+        .split('?')
+        .next()
+        .unwrap_or(raw_url)
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if seg.is_empty() {
+        fallback.to_string()
+    } else if seg.contains('.') {
+        seg.to_string()
+    } else {
+        format!("{seg}.html")
+    }
+}
+
+fn win32_prompt_file_dialog(
+    hwnd: HWND,
+    save_mode: bool,
+    title: &str,
+    suggested: Option<&str>,
+) -> Option<PathBuf> {
+    let mut file_buf = [0u16; 1024];
+    if let Some(name) = suggested {
+        let wide: Vec<u16> = name.encode_utf16().collect();
+        let copy_len = wide.len().min(file_buf.len() - 1);
+        file_buf[..copy_len].copy_from_slice(&wide[..copy_len]);
+    }
+    let title_w = to_wide(title);
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = title_w.as_ptr();
+    ofn.Flags = OFN_NOCHANGEDIR
+        | OFN_PATHMUSTEXIST
+        | if save_mode {
+            OFN_OVERWRITEPROMPT
+        } else {
+            OFN_FILEMUSTEXIST
+        };
+
+    let ok = unsafe {
+        if save_mode {
+            GetSaveFileNameW(&mut ofn)
+        } else {
+            GetOpenFileNameW(&mut ofn)
+        }
+    };
+    if ok == 0 {
+        return None;
+    }
+    let nul = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let path_str = String::from_utf16_lossy(&file_buf[..nul]);
+    if path_str.trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path_str))
+    }
+}
+
+fn win32_save_page_with_dialog(hwnd: HWND) {
+    let cur = DURUM
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.state.current_url().to_string()))
+        .unwrap_or_default();
+    if cur.is_empty() {
+        return;
+    }
+    let suggested = win32_suggested_name(&cur, "anka-sayfa.html");
+    let Some(path) =
+        win32_prompt_file_dialog(hwnd, true, "Sayfayi HTML Olarak Kaydet", Some(&suggested))
+    else {
+        return;
+    };
+    if let Ok(mut guard) = DURUM.lock()
+        && let Some(st) = guard.as_mut()
+    {
+        let _ = st.state.save_current_page_to(Some(path));
+        pencereyi_yenile(hwnd, st);
+    }
+}
+
+fn win32_open_file_with_dialog(hwnd: HWND) {
+    let Some(path) = win32_prompt_file_dialog(hwnd, false, "Yerel HTML veya Gorsel Ac", None)
+    else {
+        return;
+    };
+    if let Ok(mut guard) = DURUM.lock()
+        && let Some(st) = guard.as_mut()
+    {
+        st.state.open_local_file_path(&path);
+        pencereyi_yenile(hwnd, st);
+    }
 }
 
 struct PencereDurumu {
@@ -900,9 +1040,12 @@ unsafe extern "system" fn wnd_proc(
                 GetClientRect(hwnd, &mut rc);
                 let width = rc.right - rc.left;
 
-                if let Ok(guard) = DURUM.lock()
-                    && let Some(st) = guard.as_ref()
+                if let Ok(mut guard) = DURUM.lock()
+                    && let Some(st) = guard.as_mut()
                 {
+                    if width > 240 {
+                        let _ = st.state.set_viewport_width(width as u32);
+                    }
                     let edit_w = (width - 388 - 384).max(110);
                     MoveWindow(st.url_edit as HWND, 388, 42, edit_w, 28, 1);
                     MoveWindow(st.btn_go as HWND, 388 + edit_w + 6, 42, 64, 28, 1);
@@ -1248,10 +1391,12 @@ unsafe extern "system" fn wnd_proc(
                         AppendMenuW(menu, MF_STRING, ID_CTX_DL_IMG, lbl_img.as_ptr());
                     }
                     let lbl_save = to_wide("Sayfayi HTML Olarak Kaydet (Ctrl+S)");
+                    let lbl_open = to_wide("Yerel Dosya Ac... (Ctrl+O)");
                     let lbl_dl_mgr = to_wide("Indirilenler (Ctrl+J)");
                     let lbl_src = to_wide("Sayfa Kaynagini Gor (Ctrl+U)");
                     let lbl_dev = to_wide("Gelistirici Araclari (DevTools)");
                     AppendMenuW(menu, MF_STRING, ID_CTX_SAVE_PAGE, lbl_save.as_ptr());
+                    AppendMenuW(menu, MF_STRING, ID_CTX_OPEN_FILE, lbl_open.as_ptr());
                     AppendMenuW(menu, MF_STRING, ID_CTX_DOWNLOADS, lbl_dl_mgr.as_ptr());
                     AppendMenuW(menu, MF_STRING, ID_CTX_VIEW_SOURCE, lbl_src.as_ptr());
                     AppendMenuW(menu, MF_STRING, ID_CTX_DEVTOOLS, lbl_dev.as_ptr());
@@ -1288,21 +1433,26 @@ unsafe extern "system" fn wnd_proc(
                         } else {
                             href_opt
                         };
-                        if let Some(url) = dl_url
-                            && let Ok(mut guard) = DURUM.lock()
-                            && let Some(st) = guard.as_mut()
-                        {
-                            let _ = st.state.download_url(&url);
-                            pencereyi_yenile(hwnd, st);
+                        if let Some(url) = dl_url {
+                            let suggested = win32_suggested_name(&url, "indirilen-dosya.bin");
+                            if let Some(path) = win32_prompt_file_dialog(
+                                hwnd,
+                                true,
+                                "Dosyayi Farkli Kaydet",
+                                Some(&suggested),
+                            ) && let Ok(mut guard) = DURUM.lock()
+                                && let Some(st) = guard.as_mut()
+                            {
+                                let _ = st.state.download_url_to_path(&url, Some(path));
+                                pencereyi_yenile(hwnd, st);
+                            }
                         }
                     }
                     ID_CTX_SAVE_PAGE => {
-                        if let Ok(mut guard) = DURUM.lock()
-                            && let Some(st) = guard.as_mut()
-                        {
-                            let _ = st.state.save_current_page();
-                            pencereyi_yenile(hwnd, st);
-                        }
+                        win32_save_page_with_dialog(hwnd);
+                    }
+                    ID_CTX_OPEN_FILE => {
+                        win32_open_file_with_dialog(hwnd);
                     }
                     ID_CTX_DOWNLOADS => {
                         sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/indirilenler", true);
@@ -2052,6 +2202,26 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                     }
                     InvalidateRect(hwnd, null(), 1);
                     continue;
+                } else if ctrl && msg.wParam == VK_TAB {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                        && st.state.cycle_tab(shift)
+                    {
+                        pencereyi_yenile(hwnd, st);
+                    }
+                    continue;
+                } else if ctrl && (b'1' as usize..=b'5' as usize).contains(&msg.wParam) {
+                    let tab_num = (msg.wParam - b'0' as usize).max(1);
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                        && st.state.switch_tab_number(tab_num)
+                    {
+                        pencereyi_yenile(hwnd, st);
+                    }
+                    continue;
+                } else if ctrl && msg.wParam == b'O' as usize {
+                    win32_open_file_with_dialog(hwnd);
+                    continue;
                 } else if ctrl && msg.wParam == b'H' as usize {
                     sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/gecmis", true);
                     continue;
@@ -2059,12 +2229,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                     sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/indirilenler", true);
                     continue;
                 } else if ctrl && msg.wParam == b'S' as usize {
-                    if let Ok(mut guard) = DURUM.lock()
-                        && let Some(st) = guard.as_mut()
-                    {
-                        let _ = st.state.save_current_page();
-                        pencereyi_yenile(hwnd, st);
-                    }
+                    win32_save_page_with_dialog(hwnd);
                     continue;
                 } else if ctrl && msg.wParam == b'U' as usize {
                     let cur = DURUM

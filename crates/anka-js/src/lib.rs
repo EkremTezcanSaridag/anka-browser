@@ -3,7 +3,7 @@
 // kendi Lexer (sözcük ayrıştırıcı), ifade değerlendirici (expression evaluator),
 // fonksiyon ortamı ve DOM köprümüzü saf Rust ile sıfırdan inşa ediyoruz!
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anka_html::{DomNode, NodeType};
 
@@ -13,6 +13,7 @@ pub enum JsValue {
     Number(f64),
     Str(String),
     Bool(bool),
+    Null,
     /// `document.getElementById("sayac")` çağrısından dönen canlı DOM öğesi referansı!
     ElementRef(String),
     Undefined,
@@ -31,6 +32,7 @@ impl JsValue {
             }
             JsValue::Str(s) => s.clone(),
             JsValue::Bool(b) => b.to_string(),
+            JsValue::Null => "null".to_string(),
             JsValue::ElementRef(id) => format!("[Element #{id}]"),
             JsValue::Undefined => "undefined".to_string(),
         }
@@ -43,7 +45,7 @@ impl JsValue {
             JsValue::Number(n) => *n != 0.0 && !n.is_nan(),
             JsValue::Str(s) => !s.is_empty(),
             JsValue::ElementRef(_) => true,
-            JsValue::Undefined => false,
+            JsValue::Null | JsValue::Undefined => false,
         }
     }
 
@@ -54,7 +56,7 @@ impl JsValue {
             JsValue::Bool(true) => 1.0,
             JsValue::Bool(false) => 0.0,
             JsValue::Str(s) => s.trim().parse::<f64>().unwrap_or(0.0),
-            JsValue::ElementRef(_) | JsValue::Undefined => 0.0,
+            JsValue::ElementRef(_) | JsValue::Null | JsValue::Undefined => 0.0,
         }
     }
 }
@@ -71,6 +73,7 @@ enum Token {
     Return,
     True,
     False,
+    Null,
     Ident(String),
     Number(f64),
     Str(String),
@@ -83,6 +86,7 @@ enum Token {
     Eq,
     EqEq,
     NotEq,
+    Bang,
     Lt,
     Le,
     Gt,
@@ -192,6 +196,7 @@ fn tokenize(src: &str) -> Vec<Token> {
                 "return" => Token::Return,
                 "true" => Token::True,
                 "false" => Token::False,
+                "null" => Token::Null,
                 _ => Token::Ident(ident),
             };
             tokens.push(tok);
@@ -246,6 +251,7 @@ fn tokenize(src: &str) -> Vec<Token> {
                     tokens.push(Token::NotEq);
                     i += 2;
                 } else {
+                    tokens.push(Token::Bang);
                     i += 1;
                 }
             }
@@ -335,6 +341,14 @@ pub struct JsRuntime {
     pub pending_timers: Vec<JsTimer>,
     /// `fetch(...)` ile bekleyen ağ istekleri
     pub pending_fetches: Vec<JsFetchTask>,
+    /// Origin'e özel kalıcı istemci deposu (`localStorage`)
+    pub local_storage: BTreeMap<String, String>,
+    /// Sekme ömrüne özel oturum deposu (`sessionStorage`)
+    pub session_storage: BTreeMap<String, String>,
+    /// Sayfa içinde `localStorage` güncellendiyse diske ve diğer sekmelere yansıtılır
+    pub local_storage_dirty: bool,
+    /// Sayfa içinde `sessionStorage` güncellendiyse işçi sekme deposu yenilenir
+    pub session_storage_dirty: bool,
 }
 
 impl JsRuntime {
@@ -989,6 +1003,15 @@ impl JsRuntime {
                 *pos += 1;
                 JsValue::Bool(false)
             }
+            Token::Null => {
+                *pos += 1;
+                JsValue::Null
+            }
+            Token::Bang => {
+                *pos += 1;
+                let v = self.eval_primary(tokens, pos, dom, steps);
+                JsValue::Bool(!v.is_truthy())
+            }
             Token::Minus => {
                 *pos += 1;
                 let v = self.eval_primary(tokens, pos, dom, steps);
@@ -1146,6 +1169,29 @@ impl JsRuntime {
                     return JsValue::Undefined;
                 }
 
+                // 2.7. `localStorage` / `sessionStorage` API (`setItem`, `getItem`, `removeItem`, `clear`, `key`, `length`)
+                if (name == "localStorage" || name == "sessionStorage")
+                    && matches!(tokens.get(*pos), Some(Token::Dot))
+                {
+                    *pos += 1;
+                    return self.eval_storage_access(
+                        name == "localStorage",
+                        tokens,
+                        pos,
+                        dom,
+                        steps,
+                    );
+                }
+                if name == "window"
+                    && matches!(tokens.get(*pos), Some(Token::Dot))
+                    && matches!(tokens.get(*pos + 1), Some(Token::Ident(s)) if s == "localStorage" || s == "sessionStorage")
+                    && matches!(tokens.get(*pos + 2), Some(Token::Dot))
+                {
+                    let is_local = matches!(tokens.get(*pos + 1), Some(Token::Ident(s)) if s == "localStorage");
+                    *pos += 3;
+                    return self.eval_storage_access(is_local, tokens, pos, dom, steps);
+                }
+
                 // 3. Kullanıcı tanımlı fonksiyon çağrısı: `artir()` veya `topla(3, 5)`
                 if matches!(tokens.get(*pos), Some(Token::LParen)) {
                     *pos += 1;
@@ -1198,6 +1244,85 @@ impl JsRuntime {
             *pos += 1;
         }
         args
+    }
+
+    /// `localStorage` ve `sessionStorage` erişimlerini ortak yoldan değerlendirir.
+    fn eval_storage_access(
+        &mut self,
+        is_local: bool,
+        tokens: &[Token],
+        pos: &mut usize,
+        dom: &mut DomNode,
+        steps: &mut usize,
+    ) -> JsValue {
+        let Some(Token::Ident(member)) = tokens.get(*pos).cloned() else {
+            return JsValue::Undefined;
+        };
+        *pos += 1;
+
+        if member == "length" && !matches!(tokens.get(*pos), Some(Token::LParen)) {
+            let len = if is_local {
+                self.local_storage.len()
+            } else {
+                self.session_storage.len()
+            };
+            return JsValue::Number(len as f64);
+        }
+
+        if !matches!(tokens.get(*pos), Some(Token::LParen)) {
+            return JsValue::Undefined;
+        }
+        *pos += 1;
+        let args = self.parse_call_args(tokens, pos, dom, steps);
+
+        let (store, dirty_flag) = if is_local {
+            (&mut self.local_storage, &mut self.local_storage_dirty)
+        } else {
+            (&mut self.session_storage, &mut self.session_storage_dirty)
+        };
+
+        match member.as_str() {
+            "setItem" => {
+                if args.len() >= 2 {
+                    store.insert(args[0].to_js_string(), args[1].to_js_string());
+                    *dirty_flag = true;
+                }
+                JsValue::Undefined
+            }
+            "getItem" => {
+                let key = args.first().map_or_else(String::new, JsValue::to_js_string);
+                match store.get(&key) {
+                    Some(v) => JsValue::Str(v.clone()),
+                    None => JsValue::Null,
+                }
+            }
+            "removeItem" => {
+                let key = args.first().map_or_else(String::new, JsValue::to_js_string);
+                if store.remove(&key).is_some() {
+                    *dirty_flag = true;
+                }
+                JsValue::Undefined
+            }
+            "clear" => {
+                if !store.is_empty() {
+                    store.clear();
+                    *dirty_flag = true;
+                }
+                JsValue::Undefined
+            }
+            "key" => {
+                let idx = args.first().map_or(-1.0, JsValue::to_number);
+                if idx >= 0.0 {
+                    match store.keys().nth(idx as usize) {
+                        Some(k) => JsValue::Str(k.clone()),
+                        None => JsValue::Null,
+                    }
+                } else {
+                    JsValue::Null
+                }
+            }
+            _ => JsValue::Undefined,
+        }
     }
 }
 
@@ -1434,5 +1559,36 @@ mod tests {
             dom.find_by_id_mut("sonuc").unwrap().get_text(),
             "API: Anka 01:00 UTC"
         );
+    }
+
+    #[test]
+    fn test_local_ve_session_storage_api() {
+        let mut dom = parse_html("<body><p id=\"bilgi\"></p></body>");
+        let mut js = JsRuntime::new();
+
+        js.eval(
+            r##"
+            localStorage.setItem("tema", "koyu");
+            localStorage.setItem("dil", "tr");
+            sessionStorage.setItem("sekme_not", "taslak");
+            let eski = localStorage.getItem("olmayan");
+            if (eski == null) {
+                if (!eski) {
+                    document.getElementById("bilgi").innerText =
+                        localStorage.getItem("tema") + "|" + sessionStorage.getItem("sekme_not") + "|" + localStorage.length;
+                }
+            }
+            localStorage.removeItem("dil");
+            sessionStorage.clear();
+            "##,
+            &mut dom,
+        );
+
+        assert_eq!(dom.find_by_id_mut("bilgi").unwrap().get_text(), "koyu|taslak|2");
+        assert!(js.local_storage_dirty);
+        assert!(js.session_storage_dirty);
+        assert_eq!(js.local_storage.get("tema").map(String::as_str), Some("koyu"));
+        assert!(!js.local_storage.contains_key("dil"));
+        assert!(js.session_storage.is_empty());
     }
 }
