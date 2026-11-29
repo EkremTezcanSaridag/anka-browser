@@ -60,6 +60,8 @@ pub struct TabState {
     pub find_matches: Vec<usize>,
     /// Aktif vurgulu eşleşmenin `find_matches` içindeki sırası
     pub find_active: usize,
+    /// Fare imlecinin üzerinde bulunduğu `:hover` stilli `PaintCommand` indeksi
+    pub hovered_cmd: Option<usize>,
 }
 
 /// Kullanıcının kaydettiği tek bir Yer İmi (Bookmark) kaydı:
@@ -562,6 +564,7 @@ impl BrowserState {
                 find_query: String::new(),
                 find_matches: Vec::new(),
                 find_active: 0,
+                hovered_cmd: None,
             }],
             active_tab: 0,
             bookmarks,
@@ -946,8 +949,8 @@ impl BrowserState {
     pub fn window_title(&self) -> String {
         let tab_info = format!("[Sekme {}/{}]", self.active_tab + 1, self.tabs.len());
         match &self.active().page.page_title {
-            Some(t) => format!("{t} {tab_info} — Anka Browser v0.3.7"),
-            None => format!("Anka Browser v0.3.7 {tab_info} — Telek Engine"),
+            Some(t) => format!("{t} {tab_info} — Anka Browser v0.3.8"),
+            None => format!("Anka Browser v0.3.8 {tab_info} — Telek Engine"),
         }
     }
 
@@ -1022,6 +1025,7 @@ impl BrowserState {
             find_query: String::new(),
             find_matches: Vec::new(),
             find_active: 0,
+            hovered_cmd: None,
         });
         self.active_tab = self.tabs.len() - 1;
         self.open_request(initial_address, None, false);
@@ -1610,6 +1614,7 @@ impl BrowserState {
             tab.find_query.clear();
             tab.find_matches.clear();
             tab.find_active = 0;
+            tab.hovered_cmd = None;
         }
 
         if !loaded_crashed {
@@ -2105,25 +2110,54 @@ impl BrowserState {
             .unwrap_or(ClickAction::None)
     }
 
-    #[allow(dead_code)]
-    pub fn is_interactive_at(&self, canvas_x: i32, canvas_y: i32) -> bool {
+    fn find_top_cmd_at(
+        &self,
+        canvas_x: i32,
+        canvas_y: i32,
+        predicate: impl Fn(&PaintCommand) -> bool,
+    ) -> Option<usize> {
         let (lx, ly) = self.canvas_to_layout(canvas_x, canvas_y);
         let tab = self.active();
-        tab.page.display_list.iter().rev().any(|komut| {
-            if komut.href.is_some()
+        tab.page.display_list.iter().enumerate().rev().find_map(|(idx, komut)| {
+            if !predicate(komut) {
+                return None;
+            }
+            let draw_x = komut.x as i32 + 4;
+            let draw_right = draw_x + komut.width as i32;
+            let draw_y = komut.y as i32 - tab.scroll_y;
+            let draw_bottom = draw_y + komut.height as i32;
+            (lx >= draw_x && lx <= draw_right && ly >= draw_y && ly <= draw_bottom).then_some(idx)
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn is_interactive_at(&self, canvas_x: i32, canvas_y: i32) -> bool {
+        self.find_top_cmd_at(canvas_x, canvas_y, |komut| {
+            komut.href.is_some()
                 || komut.onclick.is_some()
                 || komut.input_name.is_some()
                 || komut.is_submit
-            {
-                let draw_x = komut.x as i32 + 4;
-                let draw_right = draw_x + komut.width as i32;
-                let draw_y = komut.y as i32 - tab.scroll_y;
-                let draw_bottom = draw_y + komut.height as i32;
-                lx >= draw_x && lx <= draw_right && ly >= draw_y && ly <= draw_bottom
-            } else {
-                false
-            }
         })
+        .is_some()
+    }
+
+    /// Fare konumuna (`canvas_x`, `canvas_y`) göre CSS `:hover` eşleşmesini günceller;
+    /// vurgulanan kutu değiştiyse `true` (yeniden çizim gerekli) döndürür.
+    pub fn update_hover(&mut self, canvas_x: i32, canvas_y: i32) -> bool {
+        let next = self.find_top_cmd_at(canvas_x, canvas_y, |komut| {
+            komut.hover_color.is_some() || komut.hover_bg_color.is_some()
+        });
+        let tab = self.active_mut();
+        if tab.hovered_cmd != next {
+            tab.hovered_cmd = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_cmd_hovered(&self, idx: usize) -> bool {
+        self.active().hovered_cmd == Some(idx)
     }
 
     /// Tuval üzerindeki `(canvas_x, canvas_y)` tıklamasını işler:
@@ -2563,7 +2597,7 @@ mod tests {
             state
                 .display_list()
                 .iter()
-                .any(|b| b.text.contains("Anka JS v0.3.7 baslatildi"))
+                .any(|b| b.text.contains("Anka JS v0.3.8 baslatildi"))
         );
 
         // view-source: sayfanin ham HTML kaynağını satır numaralarıyla göstermeli:
@@ -3098,5 +3132,48 @@ mod tests {
         assert_eq!(state.active_tab, 2);
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_v038_zengin_js_hover_durumu_svg_ve_gradient() {
+        let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 900);
+        assert!(state.window_title().contains("Anka Browser v0.3.8"));
+
+        // `fetch("http://anka.local/durum-json")` + `JSON.parse` + `for` dongusu calismis olmali:
+        assert!(state.display_list().iter().any(|c| {
+            c.text.contains("Telek v0.3.8") && c.text.contains("CSS Hover+Gradient+SVG")
+        }));
+
+        // `[data-rol="rozet"]`, gradient, monospace ve `<svg>` bulunmali:
+        assert!(state.display_list().iter().any(|c| c.text == "v0.3.8"));
+        assert!(state.display_list().iter().any(|c| c.bg_gradient.is_some()));
+        assert!(
+            state
+                .display_list()
+                .iter()
+                .any(|c| c.font_family.as_deref() == Some("monospace"))
+        );
+        assert!(
+            state
+                .display_list()
+                .iter()
+                .any(|c| c.tag == "svg" && c.image.is_some())
+        );
+
+        // `:hover` durumu fare hareketiyle gecis yapmali:
+        let (pill_idx, pill_x, pill_y) = state
+            .display_list()
+            .iter()
+            .enumerate()
+            .find_map(|(i, c)| {
+                (c.tag == "a" && c.hover_bg_color.is_some())
+                    .then_some((i, c.x as i32 + 10, c.y as i32 + 5))
+            })
+            .expect("Hover destekli pill link olmali");
+        assert!(state.update_hover(pill_x, pill_y));
+        assert!(state.is_cmd_hovered(pill_idx));
+        assert!(!state.update_hover(pill_x + 1, pill_y));
+        assert!(state.update_hover(2, 2));
+        assert!(!state.is_cmd_hovered(pill_idx));
     }
 }

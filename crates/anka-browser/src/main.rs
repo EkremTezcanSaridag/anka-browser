@@ -12,7 +12,7 @@ use anka_layout::{
     compute_layout, compute_layout_with_images, resolve_body_background_for_viewport,
 };
 use anka_net::{
-    NetError, fetch_request, fetch_with_shield, parse_http_response,
+    NetError, HttpCache, fetch_request, fetch_with_cache, fetch_with_shield, parse_http_response,
     shield::{self, ShieldStats},
 };
 use anka_paint::{DecodedImage, PaintCommand, RgbColor, build_display_list};
@@ -49,6 +49,8 @@ pub struct LoadedPage {
     pub shield_stats: ShieldStats,
     pub set_cookies: Vec<String>,
     pub shield_enabled: bool,
+    pub from_cache: bool,
+    pub cache_hits: u64,
 }
 
 impl LoadedPage {
@@ -69,6 +71,8 @@ impl LoadedPage {
             shield_stats: ShieldStats::default(),
             set_cookies: Vec::new(),
             shield_enabled: true,
+            from_cache: false,
+            cache_hits: 0,
         }
     }
 
@@ -98,11 +102,12 @@ impl LoadedPage {
         let mut cizim_listesi = build_display_list(&yerlesim_kutulari);
 
         // Görselleri önbellekten bağla (yeniden ağdan indirmeye gerek yok!)
+        // (`svg://` görselleri `build_display_list` içinde rasterleştirildiği için `komut.image.is_none()` korunur)
         for komut in &mut cizim_listesi {
             if let Some(src) = &komut.image_src {
                 if let Some(cached) = self.image_cache.get(src) {
                     komut.image = Some(cached.clone());
-                } else if src.contains("anka-logo") {
+                } else if komut.image.is_none() && src.contains("anka-logo") {
                     let banner = DecodedImage::generate_anka_banner(komut.width, komut.height);
                     self.image_cache.insert(src.clone(), banner.clone());
                     komut.image = Some(banner);
@@ -114,6 +119,14 @@ impl LoadedPage {
             Some("https") => "HTTPS/TLS",
             Some("file") => "FILE",
             _ => "HTTP",
+        };
+
+        let onbellek_notu = if self.from_cache {
+            format!(" | 304 Onbellek (Hits: {})", self.cache_hits)
+        } else if self.cache_hits > 0 {
+            format!(" | Cache Hits: {}", self.cache_hits)
+        } else {
+            String::new()
         };
 
         let js_notu = if let Some(son_log) = self.js_runtime.logs.last() {
@@ -129,11 +142,12 @@ impl LoadedPage {
         };
 
         self.status_message = format!(
-            "{} {} | {} bayt | {} kutu | Telek Engine v0.3.7{}{}",
+            "{} {} | {} bayt | {} kutu | Telek Engine v0.3.8{}{}{}",
             protokol_etiketi,
             self.status_code,
             self.body_len,
             cizim_listesi.len(),
+            onbellek_notu,
             kalkan_notu,
             js_notu
         );
@@ -428,6 +442,9 @@ fn yaniti_canli_sayfaya_donustur(
             if image_cache.contains_key(src) {
                 continue;
             }
+            if src.contains("svg://") {
+                continue;
+            }
             if src.contains("anka-logo") {
                 image_cache.insert(
                     src.clone(),
@@ -475,6 +492,8 @@ fn yaniti_canli_sayfaya_donustur(
         shield_stats,
         set_cookies,
         shield_enabled,
+        from_cache: false,
+        cache_hits: 0,
     };
     let _ = page.pump_async_tasks(0);
     page.re_render(viewport_width);
@@ -710,19 +729,50 @@ fn dahili_anka_local_http(
     post_body: Option<&str>,
     cookie_header: Option<&str>,
 ) -> String {
+    dahili_anka_local_http_with_headers(url, method, post_body, cookie_header, None)
+}
+
+fn dahili_anka_local_http_with_headers(
+    url: &Url,
+    method: &str,
+    post_body: Option<&str>,
+    cookie_header: Option<&str>,
+    if_none_match: Option<&str>,
+) -> String {
     if url.path == "/saat" {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.3.6 (Epoch: {secs})"
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.3.8 (Epoch: {secs})"
         )
     } else if url.path == "/durum-json" {
         concat!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n",
-            "{\"motor\":\"Telek v0.3.6\",\"kalkan\":\"aktif\",\"durum\":\"hazir\"}"
+            "{\"motor\":\"Telek v0.3.8\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"HTTP ETag 304\",\"CSS Hover+Gradient+SVG\"]}"
         )
         .to_string()
+    } else if url.path == "/onbellek" {
+        const ETAG: &str = "\"anka-v038-1\"";
+        if if_none_match == Some(ETAG) {
+            return format!("HTTP/1.1 304 Not Modified\r\nETag: {ETAG}\r\n\r\n");
+        }
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nETag: {ETAG}\r\nLast-Modified: Wed, 29 Nov 2026 12:00:00 GMT\r\n\r\n\
+             <html><head><title>ETag 304 Onbellek Testi</title><style>\
+             .hero {{ background: linear-gradient(to right, #0f172a, #1e40af); border-radius: 10px; padding: 14px; }}\
+             .hero h1, .hero p {{ color: #ffffff; }}\
+             .kart {{ background-color: #ecfdf5; border: 1px solid #6ee7b7; border-radius: 8px; padding: 12px; }}\
+             a.pill {{ color: #1d4ed8; background-color: #eff6ff; border: 1px solid #93c5fd; border-radius: 6px; padding: 4px; }}\
+             a.pill:hover {{ color: #ffffff; background-color: #1d4ed8; }}\
+             </style></head><body>\
+             <div class=\"hero\"><h1>HTTP ETag &amp; 304 Not Modified Testi</h1>\
+             <p>Bu sayfa ETag: &quot;anka-v038-1&quot; basligiyla gonderildi. F5 veya Yenile ile tekrar yuklediginizde durum cubugunda 304 Onbellek Hit gorunur!</p></div>\
+             <div class=\"kart\"><p id=\"cache_durum\">Ilk ag yaniti (200 OK) alindi. Yenileyerek 304 test edin!</p>\
+             <p><a class=\"pill\" href=\"http://anka.local/onbellek\">Tekrar Yukle (304 Test)</a> \
+             <a class=\"pill\" href=\"http://anka.local/hosgeldiniz\">Ana Sayfaya Don</a></p></div>\
+             </body></html>"
+        )
     } else if url.path == "/kalkan" {
         concat!(
             "HTTP/1.1 200 OK\r\n",
@@ -769,12 +819,16 @@ fn dahili_anka_local_http(
             "HTTP/1.1 200 OK\r\n",
             "Content-Type: text/html\r\n\r\n",
             "<html><head><title>Ana Sayfa</title><style>",
-            "h1 { color: #dc2626; background-color: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); font-size: 30px; padding: 6px; text-align: center; }",
+            ".hero { background: linear-gradient(to right, #0f172a, #1d4ed8); border-radius: 10px; box-shadow: 0 4px 10px rgba(0,0,0,0.15); padding: 14px; }",
             "h2 { color: #1d4ed8; font-size: 20px; }",
             "p  { color: #334155; font-size: 16px; }",
+            ".hero h1 { color: #ffffff; font-size: 26px; text-align: center; }",
+            ".hero p { color: #dbeafe; font-size: 14px; text-align: center; font-family: monospace; }",
             "li { color: #0f766e; font-size: 16px; }",
-            ".pill { color: #1e40af; background-color: #dbeafe; border: 1px solid #93c5fd; border-radius: 6px; font-weight: bold; font-size: 15px; }",
+            ".pill { color: #1e40af; background-color: #dbeafe; border: 1px solid #93c5fd; border-radius: 6px; font-weight: bold; font-size: 15px; padding: 3px; }",
+            "a.pill:hover { color: #ffffff; background-color: #1d4ed8; }",
             ".jsbtn { color: #ffffff; background-color: #16a34a; border: 1px solid #15803d; border-radius: 6px; font-weight: bold; font-size: 15px; }",
+            ".jsbtn:hover { color: #ffffff; background-color: #15803d; }",
             ".jsreset { color: #ffffff; background-color: #dc2626; border: 1px solid #b91c1c; border-radius: 6px; font-weight: bold; font-size: 15px; }",
             ".satir { display: flex; gap: 14px; }",
             ".grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }",
@@ -782,15 +836,25 @@ fn dahili_anka_local_http(
             ".gkart { color: #1e293b; background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px; font-size: 14px; line-height: 20px; }",
             ".soluk { opacity: 0.72; background-color: #ede9fe; border: 1px solid #c4b5fd; color: #4c1d95; }",
             ".kirp { overflow: hidden; max-height: 92px; background-color: #fef3c7; border: 1px solid #fcd34d; color: #92400e; }",
+            ".mono { font-family: monospace; color: #0f172a; background-color: #e2e8f0; border-radius: 6px; padding: 6px; font-size: 13px; }",
             "@media (max-width: 720px) { .grid3 { grid-template-columns: 1fr; } .satir { display: block; } }",
-            ".rozet { position: absolute; top: 8px; right: 10px; z-index: 20; color: #ffffff; background-color: #ef4444; border-radius: 6px; padding: 4px; font-size: 12px; font-weight: bold; line-height: 16px; }",
-            ".rozet p { color: #ffffff; font-size: 12px; font-weight: bold; line-height: 16px; }",
+            "[data-rol=\"rozet\"] { position: absolute; top: 8px; right: 10px; z-index: 20; color: #ffffff; background-color: #dc2626; border-radius: 6px; padding: 4px; font-size: 12px; font-weight: bold; line-height: 16px; }",
+            "[data-rol=\"rozet\"] p { color: #ffffff; font-size: 12px; font-weight: bold; line-height: 16px; }",
             "#duyuru { color: #9a3412; background-color: #ffedd5; border: 1px solid #fdba74; border-radius: 8px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); font-style: italic; padding: 10px; font-size: 15px; line-height: 24px; }",
             "</style></head><body>",
-            "<h1>Anka Browser v0.3.7 — localStorage, @media Responsive, Ctrl+1..5 &amp; Dosya Diyalog!</h1>",
+            "<div class=\"hero\">",
+            "<h1>Anka Browser v0.3.8 — Zengin JS, ETag 304, font-family, :hover, Gradient &amp; SVG!</h1>",
+            "<p id=\"json_ozet\">JSON Motor Durumu Yukleniyor...</p>",
+            "</div>",
             "<nav>",
+            "<svg width=\"36\" height=\"36\" viewBox=\"0 0 36 36\" aria-label=\"Anka SVG Rozet\">",
+            "<rect x=\"2\" y=\"2\" width=\"32\" height=\"32\" rx=\"8\" fill=\"#0f172a\" stroke=\"#38bdf8\" stroke-width=\"2\"/>",
+            "<circle cx=\"18\" cy=\"18\" r=\"9\" fill=\"#ef4444\"/>",
+            "<line x1=\"9\" y1=\"18\" x2=\"27\" y2=\"18\" stroke=\"#ffffff\" stroke-width=\"2\"/>",
+            "</svg>",
             "<a class=\"pill\" href=\"https://example.com\">HTTPS Example.com</a>",
             "<a class=\"pill\" href=\"http://info.cern.ch\">CERN (1991)</a>",
+            "<a class=\"pill\" href=\"http://anka.local/onbellek\">ETag 304 Onbellek</a>",
             "<a class=\"pill\" href=\"http://anka.local/oturum\">Oturum Testi (POST/Cookie)</a>",
             "<a class=\"pill\" href=\"http://anka.local/not\">Not Formu (Textarea)</a>",
             "<a class=\"pill\" href=\"http://anka.local/yer-imleri\">Kalici Yer Imlerim</a>",
@@ -807,33 +871,44 @@ fn dahili_anka_local_http(
             "<input type=\"submit\" value=\"Vikipedi Ara\">",
             "</form>",
             "<img src=\"http://anka.local/anka-logo.bmp\" alt=\"Anka Telek Engine Piksel Amblemi\" width=\"380\" height=\"110\">",
-            "<h2>CSS Grid (@media Duyarli), Opacity, Overflow, localStorage &amp; Async fetch()!</h2>",
+            "<h2>Zengin JS (JSON.parse + for), ETag 304, CSS :hover, Gradient, font-family &amp; SVG!</h2>",
             "<div class=\"grid3\">",
-            "<div class=\"gkart soluk\"><p id=\"depo_bilgi\">1. Sutun (localStorage)</p><p>Ctrl+1..5, Ctrl+Tab, Ctrl+O/Ctrl+S diyalog ve @media (&lt;720px) hazir!</p></div>",
+            "<div class=\"gkart soluk\"><p id=\"depo_bilgi\">1. Sutun (localStorage)</p><p class=\"mono\">font-family: monospace test kutusu</p></div>",
             "<div class=\"gkart kirp\"><p>2. Sutun (Overflow Hidden / 92px)</p><p>Yukseklik siniri asan icerik kesilir; tasmalar komsu kutulari bozmaz.</p><p>Bu ucuncu satir maks yukseklik disinda kaldigi icin gizlenir.</p></div>",
             "<div class=\"gkart\"><p id=\"canli_saat\">Asenkron Saat: Yukleniyor...</p><button class=\"jsbtn\" onclick=\"saati_guncelle()\">Saati Yenile (fetch)</button></div>",
             "</div>",
             "<div class=\"satir\">",
             "<div class=\"kart\">",
-            "<div class=\"rozet\"><p>v0.3.7</p></div>",
+            "<div data-rol=\"rozet\"><p>v0.3.8</p></div>",
             "<p id=\"js_sayac\">Yukleniyor...</p>",
             "<button class=\"jsbtn\" onclick=\"artir()\">+1 Artir (JS)</button>",
             "<button class=\"jsbtn\" onclick=\"not_ekle()\">+ DOM Ekle</button>",
             "<button class=\"jsreset\">Sifirla</button>",
             "<ul id=\"dom_liste\"></ul>",
             "</div>",
-            "<div id=\"duyuru\"><p>Pencereyi daraltarak @media tek sutun gecisini izleyin, Ctrl+1..5 / Ctrl+Tab ile sekmeleri gezin veya Ctrl+O ile HTML acin.</p></div>",
+            "<div id=\"duyuru\"><p>Fareyi link/buton ustune getirerek canli :hover gecisini, ETag 304 Onbellek sayfasinda F5 tekrar yuklemeyi ve JSON.parse dongu listesini deneyin.</p></div>",
             "</div>",
             "<script>",
             "let tiklama = 0;",
             "document.getElementById(\"js_sayac\").innerText = \"Anka JS Hazir! Tiklama Sayisi: 0\";",
-            "console.log(\"Anka JS v0.3.7 baslatildi!\");",
+            "console.log(\"Anka JS v0.3.8 baslatildi!\");",
             "let onceki = localStorage.getItem(\"anka_ziyaret\");",
             "let ziyaret = 1;",
             "if (onceki != null) { ziyaret = (onceki - 0) + 1; }",
             "localStorage.setItem(\"anka_ziyaret\", ziyaret);",
             "sessionStorage.setItem(\"sekme_oturumu\", \"aktif\");",
             "document.getElementById(\"depo_bilgi\").innerText = \"localStorage Ziyaret: \" + ziyaret + \" | sessionStorage: \" + sessionStorage.getItem(\"sekme_oturumu\");",
+            "function durum_yukle() {",
+            "  fetch(\"http://anka.local/durum-json\").then(function(ham) {",
+            "    let veri = JSON.parse(ham);",
+            "    let satirlar = [];",
+            "    for (let i = 0; i < veri.ozellikler.length; i++) {",
+            "      satirlar.push(veri.ozellikler[i]);",
+            "    }",
+            "    document.getElementById(\"json_ozet\").innerText = veri.motor + \" | \" + satirlar.join(\" • \");",
+            "  });",
+            "}",
+            "setTimeout(durum_yukle, 0);",
             "function saati_guncelle() {",
             "  fetch(\"http://anka.local/saat\").then(function(yanit) {",
             "    document.getElementById(\"canli_saat\").innerText = \"Canli: \" + yanit;",
@@ -1022,6 +1097,32 @@ pub fn motoru_calistir_tam(
     initial_local: BTreeMap<String, String>,
     initial_session: BTreeMap<String, String>,
 ) -> LoadedPage {
+    let mut temp_cache = HttpCache::new();
+    motoru_calistir_onbellekli(
+        hedef_adres,
+        method,
+        post_body,
+        cookie_header,
+        viewport_width,
+        shield_enabled,
+        initial_local,
+        initial_session,
+        &mut temp_cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn motoru_calistir_onbellekli(
+    hedef_adres: &str,
+    method: &str,
+    post_body: Option<&str>,
+    cookie_header: Option<&str>,
+    viewport_width: u32,
+    shield_enabled: bool,
+    initial_local: BTreeMap<String, String>,
+    initial_session: BTreeMap<String, String>,
+    http_cache: &mut HttpCache,
+) -> LoadedPage {
     let mut hedef = normalize_address(hedef_adres);
     if let Some(inner_raw) = hedef.strip_prefix("view-source:") {
         return view_source_sayfasi(inner_raw, cookie_header, viewport_width, shield_enabled);
@@ -1041,18 +1142,33 @@ pub fn motoru_calistir_tam(
         }
     };
 
-    // İSTASYON 2: anka-net (İnternetten, Yerel Diskten veya Dahili Sayfadan HTML İndirme)
-    let yanit = if url.host == "anka.local" {
-        let dahili_http = dahili_anka_local_http(&url, method, post_body, cookie_header);
+    // İSTASYON 2: anka-net (İnternetten, Yerel Diskten veya Dahili Sayfadan HTML İndirme + ETag 304)
+    let (yanit, from_cache) = if url.host == "anka.local" {
+        let cache_k = format!("http://{}{}", url.host, url.path);
+        let inm = http_cache
+            .conditional_headers(&cache_k)
+            .into_iter()
+            .find(|(k, _)| *k == "If-None-Match")
+            .map(|(_, v)| v);
+        let dahili_http =
+            dahili_anka_local_http_with_headers(&url, method, post_body, cookie_header, inm.as_deref());
         match parse_http_response(&dahili_http) {
-            Ok(r) => r,
+            Ok(r) => http_cache.resolve_or_store(&cache_k, method, r),
             Err(e) => {
                 return LoadedPage::error(format!("Hata [anka-net] Dahili yanit hatasi: {e:?}"));
             }
         }
     } else {
-        match fetch_request(&url, method, post_body, None, cookie_header, shield_enabled) {
-            Ok(resp) => resp,
+        match fetch_with_cache(
+            http_cache,
+            &url,
+            method,
+            post_body,
+            None,
+            cookie_header,
+            shield_enabled,
+        ) {
+            Ok((resp, hit)) => (resp, hit),
             Err(NetError::BlockedByShield(host)) => {
                 initial_stats.record_request(&host);
                 let blok_html = format!(
@@ -1081,7 +1197,7 @@ pub fn motoru_calistir_tam(
         }
     };
 
-    yaniti_canli_sayfaya_donustur(
+    let mut page = yaniti_canli_sayfaya_donustur(
         &url,
         &yanit,
         viewport_width,
@@ -1089,7 +1205,13 @@ pub fn motoru_calistir_tam(
         initial_stats,
         initial_local,
         initial_session,
-    )
+    );
+    page.from_cache = from_cache;
+    page.cache_hits = http_cache.hits;
+    if from_cache || page.cache_hits > 0 {
+        page.re_render(viewport_width);
+    }
+    page
 }
 
 fn main() {
@@ -1131,7 +1253,7 @@ fn main() {
     // Ekransız (Headless / `--headless` / CI) ortamda terminal önizlemesi çalışır
     let sayfa = motoru_calistir(&baslangic_adresi, 860);
     println!(
-        "Anka Browser v0.3.7 ({}) [{}] | page_bg={:?} -> {}",
+        "Anka Browser v0.3.8 ({}) [{}] | page_bg={:?} -> {}",
         baslangic_adresi,
         sayfa.page_title.as_deref().unwrap_or("Adsız"),
         sayfa.page_bg,

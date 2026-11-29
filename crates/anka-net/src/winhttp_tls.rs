@@ -20,6 +20,7 @@ const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: DWORD = 0;
 const WINHTTP_FLAG_SECURE: DWORD = 0x0080_0000;
 const WINHTTP_QUERY_STATUS_CODE: DWORD = 19;
 const WINHTTP_QUERY_SET_COOKIE: DWORD = 43;
+const WINHTTP_QUERY_CUSTOM: DWORD = 65535;
 const WINHTTP_QUERY_FLAG_NUMBER: DWORD = 0x2000_0000;
 
 #[link(name = "winhttp")]
@@ -81,11 +82,12 @@ fn to_wide(s: &str) -> Vec<u16> {
 
 /// Verilen `https://` adresine Windows'un yerleşik TLS 1.3 motoru (`winhttp`)
 /// üzerinden güvenli `GET` veya `POST` isteği kurar; çerez gönderir ve `Set-Cookie` başlıklarını okur.
-pub fn request_https(
+pub fn request_https_with_headers(
     url: &Url,
     method: &str,
     cookie_header: Option<&str>,
     post_body: Option<&str>,
+    extra_hdr_pairs: &[(&str, &str)],
 ) -> Result<HttpResponse, NetError> {
     let port = url.effective_port().ok_or(NetError::MissingPort)?;
     let path_and_query = match &url.query {
@@ -138,6 +140,9 @@ pub fn request_https(
         }
         if post_body.is_some() {
             extra_headers.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
+        }
+        for (k, v) in extra_hdr_pairs {
+            extra_headers.push_str(&format!("{k}: {v}\r\n"));
         }
         let extra_w = if extra_headers.is_empty() {
             None
@@ -206,6 +211,30 @@ pub fn request_https(
                 .to_string();
             if !val.is_empty() {
                 headers.push(("Set-Cookie".to_string(), val));
+            }
+        }
+        for header_name in ["ETag", "Last-Modified", "Content-Type"] {
+            let name_w = to_wide(header_name);
+            let mut buf_w = [0u16; 512];
+            let mut buf_bytes: DWORD = (buf_w.len() * 2) as DWORD;
+            let mut idx: DWORD = 0;
+            if WinHttpQueryHeaders(
+                h_request,
+                WINHTTP_QUERY_CUSTOM,
+                name_w.as_ptr(),
+                buf_w.as_mut_ptr().cast::<c_void>(),
+                &mut buf_bytes,
+                &mut idx,
+            ) != 0
+            {
+                let wide_len = (buf_bytes as usize) / 2;
+                let val = String::from_utf16_lossy(&buf_w[..wide_len.min(buf_w.len())])
+                    .trim_end_matches('\0')
+                    .trim()
+                    .to_string();
+                if !val.is_empty() {
+                    headers.push((header_name.to_string(), val));
+                }
             }
         }
 

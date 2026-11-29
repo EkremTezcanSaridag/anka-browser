@@ -41,6 +41,7 @@ const GTK_RESPONSE_ACCEPT: c_int = -3;
 const GTK_RESPONSE_CANCEL: c_int = -6;
 
 // GDK Fare, Klavye ve Kaydırma Olay Maskeleri:
+const GDK_POINTER_MOTION_MASK: c_int = 1 << 2;
 const GDK_BUTTON_PRESS_MASK: c_int = 1 << 8;
 const GDK_KEY_PRESS_MASK: c_int = 1 << 10;
 const GDK_SCROLL_MASK: c_int = 1 << 21;
@@ -157,6 +158,7 @@ struct GtkCairoApi {
     cairo_new_sub_path: unsafe extern "C" fn(*mut CairoT),
     cairo_arc: unsafe extern "C" fn(*mut CairoT, c_double, c_double, c_double, c_double, c_double),
     cairo_close_path: unsafe extern "C" fn(*mut CairoT),
+    cairo_clip: unsafe extern "C" fn(*mut CairoT),
     cairo_fill: unsafe extern "C" fn(*mut CairoT),
     cairo_stroke: unsafe extern "C" fn(*mut CairoT),
     cairo_set_line_width: unsafe extern "C" fn(*mut CairoT, c_double),
@@ -328,6 +330,7 @@ fn gtk_api() -> Option<&'static GtkCairoApi> {
                 cairo_new_sub_path: load_sym(cairo, c"cairo_new_sub_path")?,
                 cairo_arc: load_sym(cairo, c"cairo_arc")?,
                 cairo_close_path: load_sym(cairo, c"cairo_close_path")?,
+                cairo_clip: load_sym(cairo, c"cairo_clip")?,
                 cairo_fill: load_sym(cairo, c"cairo_fill")?,
                 cairo_stroke: load_sym(cairo, c"cairo_stroke")?,
                 cairo_set_line_width: load_sym(cairo, c"cairo_set_line_width")?,
@@ -926,6 +929,30 @@ unsafe extern "C" fn on_async_timer_tick(_data: *mut c_void) -> c_int {
     1
 }
 
+unsafe extern "C" fn on_canvas_motion_notify(
+    widget: *mut GtkWidget,
+    event: *const GdkEvent,
+    _data: *mut c_void,
+) -> c_int {
+    let Some(api) = gtk_api() else { return 0 };
+    let mut x: c_double = 0.0;
+    let mut y: c_double = 0.0;
+    if unsafe { (api.gdk_event_get_coords)(event, &mut x, &mut y) } == 0 {
+        return 0;
+    }
+    let redraw = LINUX_APP
+        .lock()
+        .ok()
+        .and_then(|mut g| g.as_mut().map(|app| app.state.update_hover(x as i32, y as i32)))
+        .unwrap_or(false);
+    if redraw {
+        unsafe {
+            (api.gtk_widget_queue_draw)(widget);
+        }
+    }
+    0
+}
+
 unsafe extern "C" fn on_canvas_button_press(
     widget: *mut GtkWidget,
     event: *const GdkEvent,
@@ -1460,6 +1487,8 @@ unsafe extern "C" fn on_canvas_draw(
         let height = (api.gtk_widget_get_allocated_height)(widget) as c_double;
 
         let font_family = to_cstr("Sans");
+        let mono_font_family = to_cstr("Monospace");
+        let serif_font_family = to_cstr("Serif");
 
         if let Ok(mut guard) = LINUX_APP.lock()
             && let Some(app) = guard.as_mut()
@@ -1525,8 +1554,47 @@ unsafe extern "C" fn on_canvas_draw(
                     (api.cairo_fill)(cr);
                 }
 
-                // 2. Kutu arka plan rengi (`background-color`)
-                if let Some(bg) = &komut.bg_color {
+                let is_hovered = app.state.is_cmd_hovered(cmd_idx);
+                let eff_bg = if is_hovered {
+                    komut.hover_bg_color.or(komut.bg_color)
+                } else {
+                    komut.bg_color
+                };
+                let use_gradient = !is_hovered || komut.hover_bg_color.is_none();
+
+                // 2. Kutu arka plan rengi veya `linear-gradient(...)`
+                if use_gradient && let Some((c1, c2, vertical)) = komut.bg_gradient {
+                    (api.cairo_save)(cr);
+                    cairo_draw_box_path(
+                        api,
+                        cr,
+                        draw_x - 4.0,
+                        draw_y - 2.0,
+                        box_w,
+                        box_h,
+                        komut.border_radius,
+                    );
+                    (api.cairo_clip)(cr);
+                    let steps = 32usize;
+                    for step in 0..steps {
+                        let t = step as c_double / (steps.saturating_sub(1).max(1)) as c_double;
+                        let r = (c1.r as c_double + (c2.r as c_double - c1.r as c_double) * t) / 255.0;
+                        let g = (c1.g as c_double + (c2.g as c_double - c1.g as c_double) * t) / 255.0;
+                        let b = (c1.b as c_double + (c2.b as c_double - c1.b as c_double) * t) / 255.0;
+                        (api.cairo_set_source_rgb)(cr, r, g, b);
+                        if vertical {
+                            let sy = (draw_y - 2.0) + (step as c_double * box_h) / steps as c_double;
+                            let sh = (box_h / steps as c_double) + 1.0;
+                            (api.cairo_rectangle)(cr, draw_x - 4.0, sy, box_w, sh);
+                        } else {
+                            let sx = (draw_x - 4.0) + (step as c_double * box_w) / steps as c_double;
+                            let sw = (box_w / steps as c_double) + 1.0;
+                            (api.cairo_rectangle)(cr, sx, draw_y - 2.0, sw, box_h);
+                        }
+                        (api.cairo_fill)(cr);
+                    }
+                    (api.cairo_restore)(cr);
+                } else if let Some(bg) = &eff_bg {
                     (api.cairo_set_source_rgb)(
                         cr,
                         bg.r as c_double / 255.0,
@@ -1660,7 +1728,11 @@ unsafe extern "C" fn on_canvas_draw(
                 }
 
                 // 4. Metin ve link alt çizgisi (`<input>` ise kullanıcının yazdığı canlı değeri göster!)
-                let mut live_text_color = komut.color;
+                let mut live_text_color = if is_hovered {
+                    komut.hover_color.unwrap_or(komut.color)
+                } else {
+                    komut.color
+                };
                 let render_text: String = if let Some(input_name) = &komut.input_name {
                     if let Some(typed) = app.state.input_value(input_name)
                         && !typed.is_empty()
@@ -1696,12 +1768,12 @@ unsafe extern "C" fn on_canvas_draw(
                             "h1" | "h2" | "h3" | "strong" | "b"
                         );
                     let is_italic = komut.is_italic || matches!(komut.tag.as_str(), "em" | "i");
-                    let is_code = komut.tag == "code";
+                    let is_code = komut.tag == "code" || komut.tag == "pre";
                     let is_link_text = komut.tag == "a"
                         || (komut.href.is_some()
                             && !matches!(
                                 komut.tag.as_str(),
-                                "img" | "button" | "input" | "select"
+                                "img" | "svg" | "button" | "input" | "select"
                             ));
 
                     (api.cairo_set_source_rgb)(
@@ -1722,14 +1794,19 @@ unsafe extern "C" fn on_canvas_draw(
                     let max_bottom = draw_y - 2.0 + box_h - (komut.font_size as c_double) * 0.4;
 
                     if let Some(pango) = &api.pango {
-                        let font_desc_c = match (is_code, is_bold, is_italic) {
-                            (true, true, _) => c"Monospace Bold",
-                            (true, false, _) => c"Monospace",
-                            (false, true, true) => c"Sans Bold Italic",
-                            (false, true, false) => c"Sans Bold",
-                            (false, false, true) => c"Sans Italic",
-                            (false, false, false) => c"Sans",
+                        let base_fam = if is_code {
+                            "Monospace"
+                        } else {
+                            komut.font_family.as_deref().unwrap_or("Sans")
                         };
+                        let mut pango_desc = base_fam.to_string();
+                        if is_bold {
+                            pango_desc.push_str(" Bold");
+                        }
+                        if is_italic {
+                            pango_desc.push_str(" Italic");
+                        }
+                        let font_desc_c = to_cstr(&pango_desc);
                         let layout = (pango.pango_cairo_create_layout)(cr);
                         let desc = (pango.pango_font_description_from_string)(font_desc_c.as_ptr());
                         if !layout.is_null() {
@@ -1804,9 +1881,26 @@ unsafe extern "C" fn on_canvas_draw(
                             CAIRO_FONT_SLANT_NORMAL
                         };
 
+                        let cairo_ff = if is_code
+                            || komut.font_family.as_deref().is_some_and(|f| {
+                                let l = f.to_lowercase();
+                                l.contains("mono") || l.contains("courier") || l.contains("consolas")
+                            }) {
+                            &mono_font_family
+                        } else if komut.font_family.as_deref().is_some_and(|f| {
+                            let l = f.to_lowercase();
+                            (l.contains("serif") && !l.contains("sans-serif"))
+                                || l.contains("georgia")
+                                || l.contains("times")
+                        }) {
+                            &serif_font_family
+                        } else {
+                            &font_family
+                        };
+
                         (api.cairo_select_font_face)(
                             cr,
-                            font_family.as_ptr(),
+                            cairo_ff.as_ptr(),
                             slant,
                             weight,
                         );
@@ -2067,11 +2161,21 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         (api.gtk_widget_set_can_focus)(canvas, 1);
         (api.gtk_widget_add_events)(
             canvas,
-            GDK_BUTTON_PRESS_MASK | GDK_KEY_PRESS_MASK | GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK,
+            GDK_POINTER_MOTION_MASK
+                | GDK_BUTTON_PRESS_MASK
+                | GDK_KEY_PRESS_MASK
+                | GDK_SCROLL_MASK
+                | GDK_SMOOTH_SCROLL_MASK,
         );
         (api.gtk_box_pack_start)(vbox as *mut GtkBox, canvas, 1, 1, 0);
 
         connect_signal(api, canvas, "draw", on_canvas_draw as GCallback);
+        connect_signal(
+            api,
+            canvas,
+            "motion-notify-event",
+            on_canvas_motion_notify as GCallback,
+        );
         connect_signal(
             api,
             canvas,

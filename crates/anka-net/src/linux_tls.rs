@@ -119,11 +119,12 @@ impl Drop for TlsGuard {
 
 /// Verilen `https://` adresine Linux'un yerleşik OpenSSL (`libssl.so`) motoru üzerinden
 /// güvenli HTTP/1.1 `GET` veya `POST` isteği atar ve yanıtı `HttpResponse` olarak döndürür.
-pub fn request_https_once(
+pub fn request_https_once_with_headers(
     url: &Url,
     method: &str,
     cookie_header: Option<&str>,
     post_body: Option<&str>,
+    extra_headers: &[(&str, &str)],
 ) -> Result<HttpResponse, NetError> {
     let api = openssl_api().ok_or(NetError::InvalidResponse)?;
 
@@ -176,7 +177,14 @@ pub fn request_https_once(
         }
 
         // 8. ADIM: Şifreli tünelin içinden HTTP/1.1 mektubumuzu gönder!
-        let request = crate::build_http_request(method, url, cookie_header, post_body, true);
+        let request = crate::build_http_request_with_headers(
+            method,
+            url,
+            cookie_header,
+            post_body,
+            true,
+            extra_headers,
+        );
 
         let req_bytes = request.as_bytes();
         let mut total_written = 0;

@@ -114,9 +114,22 @@ pub fn fetch_request(
     url: &Url,
     method: &str,
     post_body: Option<&str>,
+    cookies: Option<&mut CookieJar>,
+    cookie_override: Option<&str>,
+    shield_enabled: bool,
+) -> Result<HttpResponse, NetError> {
+    fetch_request_with_headers(url, method, post_body, cookies, cookie_override, shield_enabled, &[])
+}
+
+/// Ek HTTP başlıkları (`If-None-Match`, `If-Modified-Since` vb.) ekleyerek HTTP/HTTPS isteği atar.
+pub fn fetch_request_with_headers(
+    url: &Url,
+    method: &str,
+    post_body: Option<&str>,
     mut cookies: Option<&mut CookieJar>,
     cookie_override: Option<&str>,
     shield_enabled: bool,
+    extra_headers: &[(&str, &str)],
 ) -> Result<HttpResponse, NetError> {
     if url.scheme == "file" {
         return fetch_local_file(url);
@@ -155,11 +168,12 @@ pub fn fetch_request(
         let mut response = if current_url.scheme == "https" {
             #[cfg(windows)]
             {
-                let resp = winhttp_tls::request_https(
+                let resp = winhttp_tls::request_https_with_headers(
                     &current_url,
                     &current_method,
                     cookie_header.as_deref(),
                     current_body.as_deref(),
+                    extra_headers,
                 )?;
                 if let Some(jar) = cookies.as_deref_mut() {
                     jar.store_from_headers(&current_url, &resp.headers);
@@ -168,19 +182,21 @@ pub fn fetch_request(
             }
             #[cfg(not(windows))]
             {
-                linux_tls::request_https_once(
+                linux_tls::request_https_once_with_headers(
                     &current_url,
                     &current_method,
                     cookie_header.as_deref(),
                     current_body.as_deref(),
+                    extra_headers,
                 )?
             }
         } else {
-            fetch_once_with_options(
+            fetch_once_with_headers(
                 &current_url,
                 &current_method,
                 cookie_header.as_deref(),
                 current_body.as_deref(),
+                extra_headers,
             )?
         };
 
@@ -223,20 +239,21 @@ pub fn fetch_request(
     Err(NetError::TooManyRedirects)
 }
 
-/// HTTP/1.1 istek metnini (`GET` veya `POST`, `Cookie:` ve `Content-Length`) standart biçimde kurar.
-pub(crate) fn build_http_request(
+/// HTTP/1.1 istek metnine ek başlıklar (`If-None-Match`, `If-Modified-Since`) ekleyerek kurar.
+pub(crate) fn build_http_request_with_headers(
     method: &str,
     url: &Url,
     cookie_header: Option<&str>,
     post_body: Option<&str>,
     accept_gzip: bool,
+    extra_headers: &[(&str, &str)],
 ) -> String {
     let request_path = match &url.query {
         Some(q) => format!("{}?{}", url.path, q),
         None => url.path.clone(),
     };
     let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.3.1 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.3.8 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
         method, request_path, url.host
     );
     if accept_gzip {
@@ -246,6 +263,9 @@ pub(crate) fn build_http_request(
         && !cookie.is_empty()
     {
         req.push_str(&format!("Cookie: {cookie}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
     }
     if let Some(body) = post_body {
         req.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
@@ -284,11 +304,12 @@ fn fetch_local_file(url: &Url) -> Result<HttpResponse, NetError> {
 
 /// Verilen `Url` adresine TCP üzerinden tek bir HTTP/1.1 (`GET`/`POST`) isteği atar
 /// ve sunucudan dönen yanıtı `HttpResponse` paketi olarak döndürür.
-fn fetch_once_with_options(
+fn fetch_once_with_headers(
     url: &Url,
     method: &str,
     cookie_header: Option<&str>,
     post_body: Option<&str>,
+    extra_headers: &[(&str, &str)],
 ) -> Result<HttpResponse, NetError> {
     if url.scheme != "http" {
         return Err(NetError::UnsupportedScheme(url.scheme.clone()));
@@ -300,13 +321,151 @@ fn fetch_once_with_options(
     };
 
     let mut stream = TcpStream::connect((url.host.as_str(), port))?;
-    let request = build_http_request(method, url, cookie_header, post_body, false);
+    let request =
+        build_http_request_with_headers(method, url, cookie_header, post_body, false, extra_headers);
     stream.write_all(request.as_bytes())?;
 
     let mut raw_response = Vec::new();
     stream.read_to_end(&mut raw_response)?;
 
     parse_http_response_bytes(&raw_response)
+}
+
+/// Önbelleğe alınmış bir HTTP yanıtı (`ETag` ve/veya `Last-Modified` doğrulayıcılarıyla birlikte).
+#[derive(Debug, Clone)]
+pub struct CachedEntry {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub response: HttpResponse,
+}
+
+/// Tarayıcı sekmesi/işçisi için bellek içi HTTP `ETag` / `Last-Modified` önbelleği (`304 Not Modified`).
+#[derive(Debug, Default, Clone)]
+pub struct HttpCache {
+    entries: std::collections::HashMap<String, CachedEntry>,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl HttpCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// URL önbellekteyse sunucuya gönderilecek doğrulama başlıklarını (`If-None-Match`, `If-Modified-Since`) döndürür.
+    pub fn conditional_headers(&self, url: &str) -> Vec<(&'static str, String)> {
+        let mut hdrs = Vec::new();
+        if let Some(entry) = self.entries.get(url) {
+            if let Some(etag) = &entry.etag {
+                hdrs.push(("If-None-Match", etag.clone()));
+            }
+            if let Some(lm) = &entry.last_modified {
+                hdrs.push(("If-Modified-Since", lm.clone()));
+            }
+        }
+        hdrs
+    }
+
+    /// Gelen HTTP yanıtı `304 Not Modified` ise önbellekteki gövdeyi `(response, true)` olarak iade eder;
+    /// değilse (`2xx` + `ETag`/`Last-Modified`) önbelleğe alır ve `(response, false)` döndürür.
+    pub fn resolve_or_store(
+        &mut self,
+        url: &str,
+        method: &str,
+        response: HttpResponse,
+    ) -> (HttpResponse, bool) {
+        if !method.eq_ignore_ascii_case("GET") {
+            return (response, false);
+        }
+
+        if response.status_code == 304
+            && let Some(cached) = self.entries.get_mut(url)
+        {
+            if let Some(new_etag) = response.get_header("etag") {
+                cached.etag = Some(new_etag.to_string());
+            }
+            if let Some(new_lm) = response.get_header("last-modified") {
+                cached.last_modified = Some(new_lm.to_string());
+            }
+            self.hits += 1;
+            return (cached.response.clone(), true);
+        }
+
+        self.misses += 1;
+        if (200..=299).contains(&response.status_code) {
+            let etag = response.get_header("etag").map(str::to_string);
+            let last_modified = response.get_header("last-modified").map(str::to_string);
+            if etag.is_some() || last_modified.is_some() {
+                self.entries.insert(
+                    url.to_string(),
+                    CachedEntry {
+                        etag,
+                        last_modified,
+                        response: response.clone(),
+                    },
+                );
+            }
+        }
+        (response, false)
+    }
+
+    pub fn get(&self, url: &str) -> Option<&CachedEntry> {
+        self.entries.get(url)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+fn cache_key(url: &Url) -> String {
+    let port_part = url.port.map_or_else(String::new, |p| format!(":{p}"));
+    let query_part = url
+        .query
+        .as_deref()
+        .map_or_else(String::new, |q| format!("?{q}"));
+    format!(
+        "{}://{}{}{}{}",
+        url.scheme, url.host, port_part, url.path, query_part
+    )
+}
+
+/// `HttpCache` doğrulamasıyla HTTP/HTTPS isteği atar (`If-None-Match` -> `304 Not Modified`).
+/// Dönüş değeri: `(HttpResponse, from_cache_bool)`.
+pub fn fetch_with_cache(
+    cache: &mut HttpCache,
+    url: &Url,
+    method: &str,
+    post_body: Option<&str>,
+    cookies: Option<&mut CookieJar>,
+    cookie_override: Option<&str>,
+    shield_enabled: bool,
+) -> Result<(HttpResponse, bool), NetError> {
+    let url_str = cache_key(url);
+    let cond_owned = if method.eq_ignore_ascii_case("GET") {
+        cache.conditional_headers(&url_str)
+    } else {
+        Vec::new()
+    };
+    let cond_refs: Vec<(&str, &str)> = cond_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let resp = fetch_request_with_headers(
+        url,
+        method,
+        post_body,
+        cookies,
+        cookie_override,
+        shield_enabled,
+        &cond_refs,
+    )?;
+    Ok(cache.resolve_or_store(&url_str, method, resp))
 }
 
 /// Sunucudan gelen ham HTTP metnini doğrayarak `HttpResponse` paketine çevirir.
@@ -518,17 +677,62 @@ mod tests {
     #[test]
     fn test_post_ve_cookie_istek_olusturma() {
         let url = Url::parse("https://example.com/giris").unwrap();
-        let req = build_http_request(
+        let req = build_http_request_with_headers(
             "POST",
             &url,
             Some("anka_user=Ekrem"),
             Some("kullanici=Ekrem&sifre=1234"),
             true,
+            &[],
         );
         assert!(req.starts_with("POST /giris HTTP/1.1\r\n"));
         assert!(req.contains("Cookie: anka_user=Ekrem\r\n"));
         assert!(req.contains("Content-Type: application/x-www-form-urlencoded\r\n"));
         assert!(req.contains("Content-Length: 26\r\n"));
         assert!(req.ends_with("kullanici=Ekrem&sifre=1234"));
+    }
+
+    #[test]
+    fn test_http_etag_onbellek_ve_304_not_modified() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("TCP port baglanamadi");
+        let port = listener.local_addr().unwrap().port();
+
+        let server = std::thread::spawn(move || {
+            // 1. İstek: ETag ile 200 OK döndür
+            // 2. İstek: If-None-Match: "anka-1" görürse 304 Not Modified döndür
+            for step in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                if step == 0 {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nETag: \"anka-1\"\r\nLast-Modified: Wed, 29 Nov 2026 12:00:00 GMT\r\n\r\n<h1>Onbellekli Icerik</h1>";
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if req_text.contains("If-None-Match: \"anka-1\"") {
+                    let resp = "HTTP/1.1 304 Not Modified\r\nETag: \"anka-1\"\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\n\r\n<h1>Tekrar Indirildi</h1>";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/deneme")).unwrap();
+        let mut cache = HttpCache::new();
+
+        let (r1, hit1) = fetch_with_cache(&mut cache, &url, "GET", None, None, None, false).unwrap();
+        assert!(!hit1);
+        assert_eq!(r1.body, "<h1>Onbellekli Icerik</h1>");
+        assert_eq!(cache.misses, 1);
+        assert_eq!(cache.hits, 0);
+
+        let (r2, hit2) = fetch_with_cache(&mut cache, &url, "GET", None, None, None, false).unwrap();
+        assert!(hit2);
+        assert_eq!(r2.body, "<h1>Onbellekli Icerik</h1>");
+        assert_eq!(cache.hits, 1);
+        assert_eq!(cache.misses, 1);
+
+        server.join().unwrap();
     }
 }

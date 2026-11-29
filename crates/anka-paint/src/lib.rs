@@ -207,6 +207,186 @@ impl DecodedImage {
         }
     }
 
+    /// Satır içi `<svg>` (`svg://w=..&h=..&vb=..|R:...;C:...;L:...`) şablonunu
+    /// temel şekilleriyle (`rect`, `circle`, `line`) saf Rust ile RGBA piksellerine rasterleştirir.
+    pub fn from_svg_spec(spec: &str) -> Option<Self> {
+        let body = spec.strip_prefix("svg://")?;
+        let (header, shapes_raw) = body.split_once('|').unwrap_or((body, ""));
+        let mut w = 64u32;
+        let mut h = 64u32;
+        let mut vb = (0.0f32, 0.0f32, 64.0f32, 64.0f32);
+        let mut has_vb = false;
+
+        for kv in header.split('&') {
+            if let Some(v) = kv.strip_prefix("w=") {
+                w = v.parse::<u32>().ok().unwrap_or(64).clamp(4, 1024);
+            } else if let Some(v) = kv.strip_prefix("h=") {
+                h = v.parse::<u32>().ok().unwrap_or(64).clamp(4, 1024);
+            } else if let Some(v) = kv.strip_prefix("vb=") {
+                let nums: Vec<f32> = v.split(',').filter_map(|p| p.parse::<f32>().ok()).collect();
+                if nums.len() == 4 {
+                    vb = (nums[0], nums[1], nums[2].max(1.0), nums[3].max(1.0));
+                    has_vb = true;
+                }
+            }
+        }
+        if !has_vb {
+            vb = (0.0, 0.0, w as f32, h as f32);
+        }
+
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        let sx = w as f32 / vb.2;
+        let sy = h as f32 / vb.3;
+        let scale_min = sx.min(sy).max(0.01);
+
+        let put_px = |buf: &mut [u8], px: i32, py: i32, c: RgbColor| {
+            if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
+                let idx = ((py as u32 * w + px as u32) * 4) as usize;
+                buf[idx] = c.r;
+                buf[idx + 1] = c.g;
+                buf[idx + 2] = c.b;
+                buf[idx + 3] = 255;
+            }
+        };
+
+        for shape in shapes_raw.split(';').filter(|s| !s.is_empty()) {
+            if let Some(rest) = shape.strip_prefix("R:") {
+                let f: Vec<&str> = rest.split('^').collect();
+                if f.len() >= 8 {
+                    let rx_v = f[0].parse::<f32>().unwrap_or(0.0);
+                    let ry_v = f[1].parse::<f32>().unwrap_or(0.0);
+                    let rw_v = f[2].parse::<f32>().unwrap_or(0.0);
+                    let rh_v = f[3].parse::<f32>().unwrap_or(0.0);
+                    let rad_v = f[4].parse::<f32>().unwrap_or(0.0);
+                    let fill_c = (!f[5].eq_ignore_ascii_case("none"))
+                        .then(|| RgbColor::try_from_css(f[5]))
+                        .flatten();
+                    let stroke_c = (!f[6].eq_ignore_ascii_case("none"))
+                        .then(|| RgbColor::try_from_css(f[6]))
+                        .flatten();
+                    let sw = f[7].parse::<f32>().unwrap_or(0.0) * scale_min;
+
+                    let x0 = (rx_v - vb.0) * sx;
+                    let y0 = (ry_v - vb.1) * sy;
+                    let pw = rw_v * sx;
+                    let ph = rh_v * sy;
+                    let cr = (rad_v * scale_min).min(pw * 0.5).min(ph * 0.5).max(0.0);
+
+                    let min_px = (x0.floor() as i32 - 2).max(0);
+                    let max_px = ((x0 + pw).ceil() as i32 + 2).min(w as i32 - 1);
+                    let min_py = (y0.floor() as i32 - 2).max(0);
+                    let max_py = ((y0 + ph).ceil() as i32 + 2).min(h as i32 - 1);
+
+                    for py in min_py..=max_py {
+                        for px in min_px..=max_px {
+                            let fx = px as f32 + 0.5;
+                            let fy = py as f32 + 0.5;
+                            let dx = (fx - (x0 + cr)).min(0.0).abs().max((fx - (x0 + pw - cr)).max(0.0));
+                            let dy = (fy - (y0 + cr)).min(0.0).abs().max((fy - (y0 + ph - cr)).max(0.0));
+                            let in_outer_box = fx >= x0 && fx <= x0 + pw && fy >= y0 && fy <= y0 + ph;
+                            let inside = in_outer_box && (dx * dx + dy * dy <= cr * cr + 0.25);
+                            if !inside {
+                                continue;
+                            }
+                            let near_edge = fx - x0 < sw
+                                || (x0 + pw) - fx < sw
+                                || fy - y0 < sw
+                                || (y0 + ph) - fy < sw
+                                || (cr > 0.5 && (dx * dx + dy * dy).sqrt() > cr - sw);
+                            if let Some(sc) = stroke_c
+                                && sw > 0.0
+                                && near_edge
+                            {
+                                put_px(&mut rgba, px, py, sc);
+                            } else if let Some(fc) = fill_c {
+                                put_px(&mut rgba, px, py, fc);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(rest) = shape.strip_prefix("C:") {
+                let f: Vec<&str> = rest.split('^').collect();
+                if f.len() >= 6 {
+                    let cx = (f[0].parse::<f32>().unwrap_or(0.0) - vb.0) * sx;
+                    let cy = (f[1].parse::<f32>().unwrap_or(0.0) - vb.1) * sy;
+                    let r = f[2].parse::<f32>().unwrap_or(0.0) * scale_min;
+                    let fill_c = (!f[3].eq_ignore_ascii_case("none"))
+                        .then(|| RgbColor::try_from_css(f[3]))
+                        .flatten();
+                    let stroke_c = (!f[4].eq_ignore_ascii_case("none"))
+                        .then(|| RgbColor::try_from_css(f[4]))
+                        .flatten();
+                    let sw = f[5].parse::<f32>().unwrap_or(0.0) * scale_min;
+
+                    let min_px = ((cx - r).floor() as i32 - 2).max(0);
+                    let max_px = ((cx + r).ceil() as i32 + 2).min(w as i32 - 1);
+                    let min_py = ((cy - r).floor() as i32 - 2).max(0);
+                    let max_py = ((cy + r).ceil() as i32 + 2).min(h as i32 - 1);
+                    for py in min_py..=max_py {
+                        for px in min_px..=max_px {
+                            let d = ((px as f32 + 0.5 - cx).powi(2) + (py as f32 + 0.5 - cy).powi(2)).sqrt();
+                            if d <= r + 0.25 {
+                                if let Some(sc) = stroke_c
+                                    && sw > 0.0
+                                    && d >= (r - sw).max(0.0)
+                                {
+                                    put_px(&mut rgba, px, py, sc);
+                                } else if let Some(fc) = fill_c {
+                                    put_px(&mut rgba, px, py, fc);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(rest) = shape.strip_prefix("L:") {
+                let f: Vec<&str> = rest.split('^').collect();
+                if f.len() >= 6 {
+                    let x1 = (f[0].parse::<f32>().unwrap_or(0.0) - vb.0) * sx;
+                    let y1 = (f[1].parse::<f32>().unwrap_or(0.0) - vb.1) * sy;
+                    let x2 = (f[2].parse::<f32>().unwrap_or(0.0) - vb.0) * sx;
+                    let y2 = (f[3].parse::<f32>().unwrap_or(0.0) - vb.1) * sy;
+                    let stroke_c = (!f[4].eq_ignore_ascii_case("none"))
+                        .then(|| RgbColor::try_from_css(f[4]))
+                        .flatten();
+                    let sw = (f[5].parse::<f32>().unwrap_or(1.5) * scale_min).max(1.0);
+                    let half = sw * 0.5;
+                    if let Some(sc) = stroke_c {
+                        let min_px = (x1.min(x2) - half - 1.0).floor().max(0.0) as i32;
+                        let max_px = (x1.max(x2) + half + 1.0).ceil().min(w as f32 - 1.0) as i32;
+                        let min_py = (y1.min(y2) - half - 1.0).floor().max(0.0) as i32;
+                        let max_py = (y1.max(y2) + half + 1.0).ceil().min(h as f32 - 1.0) as i32;
+                        let vx_l = x2 - x1;
+                        let vy_l = y2 - y1;
+                        let len2 = vx_l * vx_l + vy_l * vy_l;
+                        for py in min_py..=max_py {
+                            for px in min_px..=max_px {
+                                let fx = px as f32 + 0.5;
+                                let fy = py as f32 + 0.5;
+                                let t = if len2 > 0.0001 {
+                                    (((fx - x1) * vx_l + (fy - y1) * vy_l) / len2).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let proj_x = x1 + t * vx_l;
+                                let proj_y = y1 + t * vy_l;
+                                let dist = ((fx - proj_x).powi(2) + (fy - proj_y).powi(2)).sqrt();
+                                if dist <= half.max(0.75) {
+                                    put_px(&mut rgba, px, py, sc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(DecodedImage {
+            width: w,
+            height: h,
+            rgba,
+        })
+    }
+
     /// SIFIR BAĞIMLILIKLI SAF RUST BMP ÇÖZÜCÜSÜ (24-bit ve 32-bit sıkıştırılmamış BMP):
     /// Bir BMP dosyasının bayt yapısını adım adım okuyarak RGBA piksellerine çevirir:
     /// - 0..2: `"BM"` dosya imzası
@@ -615,6 +795,90 @@ pub struct PaintCommand {
     pub has_shadow: bool,
     pub is_bold: bool,
     pub is_italic: bool,
+    pub font_family: Option<String>,
+    pub hover_color: Option<RgbColor>,
+    pub hover_bg_color: Option<RgbColor>,
+    pub bg_gradient: Option<(RgbColor, RgbColor, bool)>,
+}
+
+/// CSS `linear-gradient(...)` ifadesinden baslangıç/bitiş renklerini ve yönünü (`true` = dikey) çözer.
+pub fn parse_linear_gradient(val: &str) -> Option<(RgbColor, RgbColor, bool)> {
+    let lower = val.trim().to_lowercase();
+    let idx = lower.find("linear-gradient(")?;
+    let inner_start = idx + "linear-gradient(".len();
+    let rest = &val[inner_start..];
+    let mut depth = 1usize;
+    let mut end_rel = None;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end_rel = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let inner = &rest[..end_rel?];
+
+    let mut args = Vec::new();
+    let mut cur_start = 0;
+    let mut pdepth = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '(' => pdepth += 1,
+            ')' => pdepth = pdepth.saturating_sub(1),
+            ',' if pdepth == 0 => {
+                args.push(inner[cur_start..i].trim());
+                cur_start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push(inner[cur_start..].trim());
+
+    let mut vertical = true;
+    let mut reverse = false;
+    let mut stops_start = 0usize;
+    if let Some(first) = args.first() {
+        let fl = first.to_lowercase();
+        if fl.starts_with("to ") || fl.ends_with("deg") || fl.ends_with("rad") || fl.ends_with("turn") {
+            stops_start = 1;
+            if fl.contains("right") || fl.starts_with("90deg") {
+                vertical = false;
+            } else if fl.contains("left") || fl.starts_with("270deg") {
+                vertical = false;
+                reverse = true;
+            } else if fl.contains("top") && !fl.contains("bottom") {
+                vertical = true;
+                reverse = true;
+            }
+        }
+    }
+
+    let parse_stop = |raw: &str| -> Option<RgbColor> {
+        if let Some(c) = RgbColor::try_from_css(raw) {
+            return Some(c);
+        }
+        // `#1d4ed8 50%` gibi yüzde duraklı tanımlardan renk kısmını ayıkla:
+        let without_pct = raw.rsplit_once(' ').map_or(raw, |(left, _)| left.trim());
+        RgbColor::try_from_css(without_pct)
+    };
+
+    let colors: Vec<RgbColor> = args[stops_start..].iter().filter_map(|s| parse_stop(s)).collect();
+    if colors.len() < 2 {
+        return None;
+    }
+    let first = colors[0];
+    let last = *colors.last()?;
+    if reverse {
+        Some((last, first, vertical))
+    } else {
+        Some((first, last, vertical))
+    }
 }
 
 /// Opaklık yüzdesine (`0..=100`) göre rengi beyaz tabana yaklaştırır (`opacity: 0.6`).
@@ -654,6 +918,25 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             .as_deref()
             .and_then(RgbColor::try_from_css)
             .map(|c| blend_with_white(c, opacity));
+        let bg_gradient = b
+            .bg_color
+            .as_deref()
+            .and_then(parse_linear_gradient)
+            .map(|(c1, c2, vert)| (blend_with_white(c1, opacity), blend_with_white(c2, opacity), vert));
+        let hover_color = b
+            .hover_color
+            .as_deref()
+            .and_then(RgbColor::try_from_css)
+            .map(|c| blend_with_white(c, opacity));
+        let hover_bg_color = b
+            .hover_bg_color
+            .as_deref()
+            .and_then(RgbColor::try_from_css)
+            .map(|c| blend_with_white(c, opacity));
+        let image = b
+            .image_src
+            .as_deref()
+            .and_then(DecodedImage::from_svg_spec);
 
         commands.push(PaintCommand {
             tag: b.tag.clone(),
@@ -670,7 +953,7 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             border_color,
             href: b.href.clone(),
             image_src: b.image_src.clone(),
-            image: None,
+            image,
             onclick: b.onclick.clone(),
             input_name: b.input_name.clone(),
             form_action: b.form_action.clone(),
@@ -682,6 +965,10 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             has_shadow: b.has_shadow,
             is_bold: b.is_bold,
             is_italic: b.is_italic,
+            font_family: b.font_family.clone(),
+            hover_color,
+            hover_bg_color,
+            bg_gradient,
         });
     }
 
@@ -723,6 +1010,9 @@ mod tests {
                 is_italic: false,
                 z_index: 10,
                 opacity_pct: 100,
+                font_family: None,
+                hover_color: None,
+                hover_bg_color: None,
             },
             LayoutBox {
                 tag: "h1".to_string(),
@@ -752,6 +1042,9 @@ mod tests {
                 is_italic: false,
                 z_index: 0,
                 opacity_pct: 100,
+                font_family: None,
+                hover_color: None,
+                hover_bg_color: None,
             },
         ];
 
@@ -878,5 +1171,28 @@ mod tests {
         assert_eq!(img.height, 1);
         assert_eq!(&img.rgba[0..4], &[10, 200, 30, 255]);
         assert_eq!(&img.rgba[4..8], &[250, 120, 5, 255]);
+    }
+
+    #[test]
+    fn test_linear_gradient_hover_font_ve_svg_raster() {
+        assert_eq!(RgbColor::try_from_css("linear-gradient(#fff, #000)"), None);
+        let grad = parse_linear_gradient("linear-gradient(to right, #0f172a, #1d4ed8)")
+            .expect("gradient cozulmeli");
+        assert_eq!(grad.0, RgbColor { r: 15, g: 23, b: 42 });
+        assert_eq!(grad.1, RgbColor { r: 29, g: 78, b: 216 });
+        assert!(!grad.2);
+
+        let svg_img = DecodedImage::from_svg_spec(
+            "svg://w=40&h=40&vb=0,0,40,40|R:0^0^40^40^6^#0f172a^none^0;C:20^20^8^#38bdf8^none^0;L:5^20^35^20^#ffffff^2",
+        )
+        .expect("SVG rasterlestirilmeli");
+        assert_eq!(svg_img.width, 40);
+        assert_eq!(svg_img.height, 40);
+        // Merkez piksel (20,20) beyaz çizginin (`#ffffff`) üzerinde olmalı:
+        let center_idx = ((20 * 40 + 20) * 4) as usize;
+        assert_eq!(&svg_img.rgba[center_idx..center_idx + 4], &[255, 255, 255, 255]);
+        // Köşeye yakın iç piksel (6,6) koyu dikdörtgen renginde (`#0f172a`) olmalı:
+        let corner_idx = ((6 * 40 + 6) * 4) as usize;
+        assert_eq!(&svg_img.rgba[corner_idx..corner_idx + 4], &[15, 23, 42, 255]);
     }
 }

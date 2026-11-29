@@ -14,6 +14,8 @@ pub enum JsValue {
     Str(String),
     Bool(bool),
     Null,
+    Array(Vec<JsValue>),
+    Object(BTreeMap<String, JsValue>),
     /// `document.getElementById("sayac")` çağrısından dönen canlı DOM öğesi referansı!
     ElementRef(String),
     Undefined,
@@ -33,6 +35,12 @@ impl JsValue {
             JsValue::Str(s) => s.clone(),
             JsValue::Bool(b) => b.to_string(),
             JsValue::Null => "null".to_string(),
+            JsValue::Array(items) => items
+                .iter()
+                .map(JsValue::to_js_string)
+                .collect::<Vec<_>>()
+                .join(","),
+            JsValue::Object(_) => "[object Object]".to_string(),
             JsValue::ElementRef(id) => format!("[Element #{id}]"),
             JsValue::Undefined => "undefined".to_string(),
         }
@@ -44,7 +52,7 @@ impl JsValue {
             JsValue::Bool(b) => *b,
             JsValue::Number(n) => *n != 0.0 && !n.is_nan(),
             JsValue::Str(s) => !s.is_empty(),
-            JsValue::ElementRef(_) => true,
+            JsValue::Array(_) | JsValue::Object(_) | JsValue::ElementRef(_) => true,
             JsValue::Null | JsValue::Undefined => false,
         }
     }
@@ -56,7 +64,13 @@ impl JsValue {
             JsValue::Bool(true) => 1.0,
             JsValue::Bool(false) => 0.0,
             JsValue::Str(s) => s.trim().parse::<f64>().unwrap_or(0.0),
-            JsValue::ElementRef(_) | JsValue::Null | JsValue::Undefined => 0.0,
+            JsValue::Array(items) if items.is_empty() => 0.0,
+            JsValue::Array(items) if items.len() == 1 => items[0].to_number(),
+            JsValue::Array(_)
+            | JsValue::Object(_)
+            | JsValue::ElementRef(_)
+            | JsValue::Null
+            | JsValue::Undefined => 0.0,
         }
     }
 }
@@ -70,6 +84,10 @@ enum Token {
     Function,
     If,
     Else,
+    While,
+    For,
+    Break,
+    Continue,
     Return,
     True,
     False,
@@ -87,6 +105,8 @@ enum Token {
     EqEq,
     NotEq,
     Bang,
+    AndAnd,
+    OrOr,
     Lt,
     Le,
     Gt,
@@ -95,9 +115,21 @@ enum Token {
     RParen,
     LBrace,
     RBrace,
+    LBracket,
+    RBracket,
+    Colon,
     Dot,
     Comma,
     Semicolon,
+}
+
+/// Akış kontrolü dönüş durumu (döngülerde `break`/`continue` ve `return` için):
+#[derive(Debug, Clone)]
+enum LoopFlow {
+    Normal(JsValue),
+    Return(JsValue),
+    Break,
+    Continue,
 }
 
 /// Kullanıcı tarafından tanımlanan bir JavaScript fonksiyonu (`function artir() { ... }`):
@@ -193,6 +225,10 @@ fn tokenize(src: &str) -> Vec<Token> {
                 "function" => Token::Function,
                 "if" => Token::If,
                 "else" => Token::Else,
+                "while" => Token::While,
+                "for" => Token::For,
+                "break" => Token::Break,
+                "continue" => Token::Continue,
                 "return" => Token::Return,
                 "true" => Token::True,
                 "false" => Token::False,
@@ -288,6 +324,34 @@ fn tokenize(src: &str) -> Vec<Token> {
             '}' => {
                 tokens.push(Token::RBrace);
                 i += 1;
+            }
+            '[' => {
+                tokens.push(Token::LBracket);
+                i += 1;
+            }
+            ']' => {
+                tokens.push(Token::RBracket);
+                i += 1;
+            }
+            ':' => {
+                tokens.push(Token::Colon);
+                i += 1;
+            }
+            '&' => {
+                if i + 1 < len && chars[i + 1] == '&' {
+                    tokens.push(Token::AndAnd);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            '|' => {
+                if i + 1 < len && chars[i + 1] == '|' {
+                    tokens.push(Token::OrOr);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
             '.' => {
                 tokens.push(Token::Dot);
@@ -484,6 +548,18 @@ impl JsRuntime {
 
     /// Bir token bloğunu sırayla çalıştırır. `steps` sayacı sonsuz döngülere karşı güvenlik sınırıdır.
     fn exec_block(&mut self, tokens: &[Token], dom: &mut DomNode, steps: &mut usize) -> JsValue {
+        match self.exec_block_flow(tokens, dom, steps) {
+            LoopFlow::Normal(v) | LoopFlow::Return(v) => v,
+            LoopFlow::Break | LoopFlow::Continue => JsValue::Undefined,
+        }
+    }
+
+    fn exec_block_flow(
+        &mut self,
+        tokens: &[Token],
+        dom: &mut DomNode,
+        steps: &mut usize,
+    ) -> LoopFlow {
         let mut pos = 0;
         let mut last_val = JsValue::Undefined;
 
@@ -570,17 +646,91 @@ impl JsRuntime {
                         Vec::new()
                     };
 
-                    if cond {
-                        last_val = self.exec_block(&then_block, dom, steps);
+                    let branch_flow = if cond {
+                        self.exec_block_flow(&then_block, dom, steps)
                     } else if !else_block.is_empty() {
-                        last_val = self.exec_block(&else_block, dom, steps);
+                        self.exec_block_flow(&else_block, dom, steps)
+                    } else {
+                        LoopFlow::Normal(last_val.clone())
+                    };
+                    match branch_flow {
+                        LoopFlow::Normal(v) => last_val = v,
+                        other => return other,
                     }
+                }
+
+                // 3.5. `while (kosul) { ... }`
+                Token::While => {
+                    pos += 1;
+                    let cond_tokens = extract_paren_block(tokens, &mut pos);
+                    let body = extract_brace_block(tokens, &mut pos);
+                    while *steps < 10_000 {
+                        *steps += 1;
+                        let mut cpos = 0;
+                        let cond_ok = if cond_tokens.is_empty() {
+                            false
+                        } else {
+                            self.eval_expr(&cond_tokens, &mut cpos, dom, steps)
+                                .is_truthy()
+                        };
+                        if !cond_ok {
+                            break;
+                        }
+                        match self.exec_block_flow(&body, dom, steps) {
+                            LoopFlow::Normal(v) => last_val = v,
+                            LoopFlow::Continue => {}
+                            LoopFlow::Break => break,
+                            LoopFlow::Return(v) => return LoopFlow::Return(v),
+                        }
+                    }
+                }
+
+                // 3.6. `for (baslangic; kosul; artis) { ... }`
+                Token::For => {
+                    pos += 1;
+                    let header_tokens = extract_paren_block(tokens, &mut pos);
+                    let body = extract_brace_block(tokens, &mut pos);
+                    let (init_toks, cond_toks, step_toks) = split_for_header(&header_tokens);
+                    if !init_toks.is_empty() {
+                        let _ = self.exec_block_flow(&init_toks, dom, steps);
+                    }
+                    while *steps < 10_000 {
+                        *steps += 1;
+                        let cond_ok = if cond_toks.is_empty() {
+                            true
+                        } else {
+                            let mut cpos = 0;
+                            self.eval_expr(&cond_toks, &mut cpos, dom, steps)
+                                .is_truthy()
+                        };
+                        if !cond_ok {
+                            break;
+                        }
+                        match self.exec_block_flow(&body, dom, steps) {
+                            LoopFlow::Normal(v) => last_val = v,
+                            LoopFlow::Continue => {}
+                            LoopFlow::Break => break,
+                            LoopFlow::Return(v) => return LoopFlow::Return(v),
+                        }
+                        if !step_toks.is_empty() {
+                            let mut spos = 0;
+                            let _ = self.exec_statement_expr(&step_toks, &mut spos, dom, steps);
+                        }
+                    }
+                }
+
+                Token::Break => {
+                    return LoopFlow::Break;
+                }
+
+                Token::Continue => {
+                    return LoopFlow::Continue;
                 }
 
                 // 4. `return ifade;`
                 Token::Return => {
                     pos += 1;
-                    return self.eval_expr(tokens, &mut pos, dom, steps);
+                    return LoopFlow::Return(self.eval_expr(tokens, &mut pos, dom, steps));
                 }
 
                 // 5. İfade veya Atama Deyimi (`x = x + 1;`, `x++;`, `document.getElementById("a").innerText = "Selam";`)
@@ -593,7 +743,7 @@ impl JsRuntime {
             }
         }
 
-        last_val
+        LoopFlow::Normal(last_val)
     }
 
     /// Atamaları (`x = 5`, `x++`, `document.title = ...`, `el.innerText = ...`, `el.style.color = ...`)
@@ -606,6 +756,7 @@ impl JsRuntime {
         steps: &mut usize,
     ) -> JsValue {
         // A) Basit değişken artırma/azaltma veya atama: `sayac++`, `sayac--`, `sayac = ...`
+        // ve değişken dizi/nesne mutasyonları: `arr.push(...)`, `arr[i] = ...`, `obj.k = ...`
         if let Some(Token::Ident(var_name)) = tokens.get(*pos).cloned() {
             match tokens.get(*pos + 1) {
                 Some(Token::PlusPlus) => {
@@ -635,6 +786,51 @@ impl JsRuntime {
                     let val = self.eval_expr(tokens, pos, dom, steps);
                     self.variables.insert(var_name, val.clone());
                     return val;
+                }
+                Some(Token::Dot) => {
+                    if let (Some(Token::Ident(field)), Some(Token::Eq)) =
+                        (tokens.get(*pos + 2).cloned(), tokens.get(*pos + 3))
+                        && matches!(self.variables.get(&var_name), Some(JsValue::Object(_)))
+                    {
+                        *pos += 4;
+                        let val = self.eval_expr(tokens, pos, dom, steps);
+                        if let Some(JsValue::Object(map)) = self.variables.get_mut(&var_name) {
+                            map.insert(field, val.clone());
+                        }
+                        return val;
+                    }
+                }
+                Some(Token::LBracket) => {
+                    let save_idx_pos = *pos;
+                    *pos += 2;
+                    let key_val = self.eval_expr(tokens, pos, dom, steps);
+                    if matches!(tokens.get(*pos), Some(Token::RBracket))
+                        && matches!(tokens.get(*pos + 1), Some(Token::Eq))
+                    {
+                        *pos += 2;
+                        let rhs = self.eval_expr(tokens, pos, dom, steps);
+                        match self.variables.get_mut(&var_name) {
+                            Some(JsValue::Array(items)) => {
+                                let idx = key_val.to_number();
+                                if idx >= 0.0 {
+                                    let ui = idx as usize;
+                                    while items.len() <= ui && items.len() < 4096 {
+                                        items.push(JsValue::Undefined);
+                                    }
+                                    if ui < items.len() {
+                                        items[ui] = rhs.clone();
+                                    }
+                                }
+                                return rhs;
+                            }
+                            Some(JsValue::Object(map)) => {
+                                map.insert(key_val.to_js_string(), rhs.clone());
+                                return rhs;
+                            }
+                            _ => {}
+                        }
+                    }
+                    *pos = save_idx_pos;
                 }
                 _ => {}
             }
@@ -875,8 +1071,56 @@ impl JsRuntime {
         None
     }
 
-    /// İfade değerlendirme (Karşılaştırma: `==`, `!=`, `<`, `<=`, `>`, `>=`)
+    /// İfade değerlendirme: `||` -> `&&` -> karşılaştırma -> toplama -> çarpma -> birincil + postfix
     fn eval_expr(
+        &mut self,
+        tokens: &[Token],
+        pos: &mut usize,
+        dom: &mut DomNode,
+        steps: &mut usize,
+    ) -> JsValue {
+        self.eval_or(tokens, pos, dom, steps)
+    }
+
+    fn eval_or(
+        &mut self,
+        tokens: &[Token],
+        pos: &mut usize,
+        dom: &mut DomNode,
+        steps: &mut usize,
+    ) -> JsValue {
+        let mut left = self.eval_and(tokens, pos, dom, steps);
+        while matches!(tokens.get(*pos), Some(Token::OrOr)) {
+            *pos += 1;
+            if left.is_truthy() {
+                skip_logical_operand(tokens, pos, false);
+            } else {
+                left = self.eval_and(tokens, pos, dom, steps);
+            }
+        }
+        left
+    }
+
+    fn eval_and(
+        &mut self,
+        tokens: &[Token],
+        pos: &mut usize,
+        dom: &mut DomNode,
+        steps: &mut usize,
+    ) -> JsValue {
+        let mut left = self.eval_comparison(tokens, pos, dom, steps);
+        while matches!(tokens.get(*pos), Some(Token::AndAnd)) {
+            *pos += 1;
+            if !left.is_truthy() {
+                skip_logical_operand(tokens, pos, true);
+            } else {
+                left = self.eval_comparison(tokens, pos, dom, steps);
+            }
+        }
+        left
+    }
+
+    fn eval_comparison(
         &mut self,
         tokens: &[Token],
         pos: &mut usize,
@@ -948,18 +1192,18 @@ impl JsRuntime {
         dom: &mut DomNode,
         steps: &mut usize,
     ) -> JsValue {
-        let mut left = self.eval_primary(tokens, pos, dom, steps);
+        let mut left = self.eval_postfix(tokens, pos, dom, steps);
 
         while let Some(op) = tokens.get(*pos).cloned() {
             match op {
                 Token::Star => {
                     *pos += 1;
-                    let right = self.eval_primary(tokens, pos, dom, steps);
+                    let right = self.eval_postfix(tokens, pos, dom, steps);
                     left = JsValue::Number(left.to_number() * right.to_number());
                 }
                 Token::Slash => {
                     *pos += 1;
-                    let right = self.eval_primary(tokens, pos, dom, steps);
+                    let right = self.eval_postfix(tokens, pos, dom, steps);
                     let denom = right.to_number();
                     left = if denom == 0.0 {
                         JsValue::Number(0.0)
@@ -972,6 +1216,93 @@ impl JsRuntime {
         }
 
         left
+    }
+
+    /// Dizi/nesne indeksleme (`arr[i]`, `obj["k"]`) ve özellik/metot zinciri (`obj.ad`, `arr.length`, `arr.join(", ")`)
+    fn eval_postfix(
+        &mut self,
+        tokens: &[Token],
+        pos: &mut usize,
+        dom: &mut DomNode,
+        steps: &mut usize,
+    ) -> JsValue {
+        let mut val = self.eval_primary(tokens, pos, dom, steps);
+
+        loop {
+            if matches!(tokens.get(*pos), Some(Token::LBracket)) {
+                *pos += 1;
+                let key_val = self.eval_expr(tokens, pos, dom, steps);
+                if matches!(tokens.get(*pos), Some(Token::RBracket)) {
+                    *pos += 1;
+                }
+                val = match val {
+                    JsValue::Array(items) => {
+                        let idx = key_val.to_number();
+                        if idx >= 0.0 {
+                            items.get(idx as usize).cloned().unwrap_or(JsValue::Undefined)
+                        } else {
+                            JsValue::Undefined
+                        }
+                    }
+                    JsValue::Object(map) => {
+                        map.get(&key_val.to_js_string())
+                            .cloned()
+                            .unwrap_or(JsValue::Undefined)
+                    }
+                    JsValue::Str(s) => {
+                        let idx = key_val.to_number();
+                        if idx >= 0.0 {
+                            s.chars()
+                                .nth(idx as usize)
+                                .map(|c| JsValue::Str(c.to_string()))
+                                .unwrap_or(JsValue::Undefined)
+                        } else {
+                            JsValue::Undefined
+                        }
+                    }
+                    _ => JsValue::Undefined,
+                };
+                continue;
+            }
+
+            if matches!(tokens.get(*pos), Some(Token::Dot))
+                && let Some(Token::Ident(prop)) = tokens.get(*pos + 1).cloned()
+            {
+                match &val {
+                    JsValue::Array(items) if prop == "length" && !matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 2;
+                        val = JsValue::Number(items.len() as f64);
+                        continue;
+                    }
+                    JsValue::Array(items) if prop == "join" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let sep = args.first().map_or_else(|| ",".to_string(), JsValue::to_js_string);
+                        let joined = items
+                            .iter()
+                            .map(JsValue::to_js_string)
+                            .collect::<Vec<_>>()
+                            .join(&sep);
+                        val = JsValue::Str(joined);
+                        continue;
+                    }
+                    JsValue::Str(s) if prop == "length" && !matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 2;
+                        val = JsValue::Number(s.chars().count() as f64);
+                        continue;
+                    }
+                    JsValue::Object(map) => {
+                        *pos += 2;
+                        val = map.get(&prop).cloned().unwrap_or(JsValue::Undefined);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            break;
+        }
+
+        val
     }
 
     /// Birincil ifadeler: sayılar, metinler, değişkenler, `console.log`, `document.getElementById`, fonksiyon çağrıları
@@ -1049,6 +1380,51 @@ impl JsRuntime {
                 );
                 JsValue::Str(format!("{anon_name}()"))
             }
+            Token::LBracket => {
+                // Dizi sabiti: `[10, "anka", true]`
+                *pos += 1;
+                let mut items = Vec::new();
+                while *pos < tokens.len() && !matches!(tokens[*pos], Token::RBracket) {
+                    items.push(self.eval_expr(tokens, pos, dom, steps));
+                    if matches!(tokens.get(*pos), Some(Token::Comma)) {
+                        *pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if matches!(tokens.get(*pos), Some(Token::RBracket)) {
+                    *pos += 1;
+                }
+                JsValue::Array(items)
+            }
+            Token::LBrace => {
+                // Nesne sabiti: `{ ad: "Anka", "surum": 3 }`
+                *pos += 1;
+                let mut map = BTreeMap::new();
+                while *pos < tokens.len() && !matches!(tokens[*pos], Token::RBrace) {
+                    let key = match tokens.get(*pos).cloned() {
+                        Some(Token::Ident(k)) | Some(Token::Str(k)) => {
+                            *pos += 1;
+                            k
+                        }
+                        _ => break,
+                    };
+                    if matches!(tokens.get(*pos), Some(Token::Colon)) {
+                        *pos += 1;
+                    }
+                    let val = self.eval_expr(tokens, pos, dom, steps);
+                    map.insert(key, val);
+                    if matches!(tokens.get(*pos), Some(Token::Comma)) {
+                        *pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if matches!(tokens.get(*pos), Some(Token::RBrace)) {
+                    *pos += 1;
+                }
+                JsValue::Object(map)
+            }
             Token::Ident(name) => {
                 *pos += 1;
 
@@ -1064,6 +1440,24 @@ impl JsRuntime {
                     let msg: Vec<String> = args.iter().map(JsValue::to_js_string).collect();
                     self.logs.push(msg.join(" "));
                     return JsValue::Undefined;
+                }
+
+                // 1.5. `JSON.parse(...)` ve `JSON.stringify(...)`
+                if name == "JSON"
+                    && matches!(tokens.get(*pos), Some(Token::Dot))
+                    && let Some(Token::Ident(m)) = tokens.get(*pos + 1).cloned()
+                    && matches!(tokens.get(*pos + 2), Some(Token::LParen))
+                {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    if m == "parse" {
+                        let raw = args.first().map_or_else(String::new, JsValue::to_js_string);
+                        return parse_json_str(&raw).unwrap_or(JsValue::Undefined);
+                    }
+                    if m == "stringify" {
+                        let val = args.first().cloned().unwrap_or(JsValue::Undefined);
+                        return JsValue::Str(stringify_js_value(&val));
+                    }
                 }
 
                 // 2. `document.getElementById(...)`, `document.querySelector(...)`, `document.createElement(...)`, `document.title`
@@ -1197,6 +1591,24 @@ impl JsRuntime {
                     *pos += 1;
                     let args = self.parse_call_args(tokens, pos, dom, steps);
                     return self.call_function_by_name(&name, args, dom, steps);
+                }
+
+                // 3.5. Dizi değişkeni üzerinde mutasyon metodları (`d.push(...)`, `d.pop()`)
+                if matches!(tokens.get(*pos), Some(Token::Dot))
+                    && let Some(Token::Ident(method)) = tokens.get(*pos + 1).cloned()
+                    && matches!(method.as_str(), "push" | "pop")
+                    && matches!(tokens.get(*pos + 2), Some(Token::LParen))
+                    && matches!(self.variables.get(&name), Some(JsValue::Array(_)))
+                {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    if let Some(JsValue::Array(items)) = self.variables.get_mut(&name) {
+                        if method == "push" {
+                            items.extend(args);
+                            return JsValue::Number(items.len() as f64);
+                        }
+                        return items.pop().unwrap_or(JsValue::Undefined);
+                    }
                 }
 
                 // 4. Değişken veya fonksiyon referansı okuması (+ `.innerText` / `.value` okuması)
@@ -1355,6 +1767,302 @@ fn extract_brace_block(tokens: &[Token], pos: &mut usize) -> Vec<Token> {
 
     let end = if depth == 0 { *pos - 1 } else { *pos };
     tokens[start..end].to_vec()
+}
+
+/// Kısa devreli (`&&` / `||`) operatörlerde sağ taraf çalıştırılmadan token konumunu ilerletir.
+fn skip_logical_operand(tokens: &[Token], pos: &mut usize, stop_at_and: bool) {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    while *pos < tokens.len() {
+        match tokens[*pos] {
+            Token::LParen => paren += 1,
+            Token::RParen => {
+                if paren == 0 {
+                    break;
+                }
+                paren -= 1;
+            }
+            Token::LBracket => bracket += 1,
+            Token::RBracket => {
+                if bracket == 0 {
+                    break;
+                }
+                bracket -= 1;
+            }
+            Token::LBrace => brace += 1,
+            Token::RBrace => {
+                if brace == 0 {
+                    break;
+                }
+                brace -= 1;
+            }
+            Token::OrOr if paren == 0 && bracket == 0 && brace == 0 => break,
+            Token::AndAnd if stop_at_and && paren == 0 && bracket == 0 && brace == 0 => break,
+            Token::Semicolon | Token::Comma | Token::Colon
+                if paren == 0 && bracket == 0 && brace == 0 =>
+            {
+                break;
+            }
+            _ => {}
+        }
+        *pos += 1;
+    }
+}
+
+/// `( ... )` parantez bloğunun içindeki token dilimini iç içe parantezleri sayarak ayıklar.
+fn extract_paren_block(tokens: &[Token], pos: &mut usize) -> Vec<Token> {
+    if !matches!(tokens.get(*pos), Some(Token::LParen)) {
+        return Vec::new();
+    }
+    *pos += 1;
+    let start = *pos;
+    let mut depth = 1usize;
+    while *pos < tokens.len() && depth > 0 {
+        match tokens[*pos] {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            _ => {}
+        }
+        *pos += 1;
+    }
+    let end = if depth == 0 { *pos - 1 } else { *pos };
+    tokens[start..end].to_vec()
+}
+
+/// `for (baslangic; kosul; artis)` başlık dilimini `;` sınırlarından 3 parçaya böler.
+fn split_for_header(tokens: &[Token]) -> (Vec<Token>, Vec<Token>, Vec<Token>) {
+    let mut parts: Vec<Vec<Token>> = Vec::with_capacity(3);
+    let mut cur = Vec::new();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    for tok in tokens {
+        match tok {
+            Token::LParen => paren += 1,
+            Token::RParen => paren = paren.saturating_sub(1),
+            Token::LBracket => bracket += 1,
+            Token::RBracket => bracket = bracket.saturating_sub(1),
+            Token::LBrace => brace += 1,
+            Token::RBrace => brace = brace.saturating_sub(1),
+            Token::Semicolon if paren == 0 && bracket == 0 && brace == 0 && parts.len() < 2 => {
+                parts.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(tok.clone());
+    }
+    parts.push(cur);
+    while parts.len() < 3 {
+        parts.push(Vec::new());
+    }
+    let step = parts.pop().unwrap_or_default();
+    let cond = parts.pop().unwrap_or_default();
+    let init = parts.pop().unwrap_or_default();
+    (init, cond, step)
+}
+
+/// Saf Rust JSON ayrıştırıcısı (`JSON.parse` için sıfır bağımlılık).
+pub fn parse_json_str(input: &str) -> Option<JsValue> {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let val = parse_json_value(bytes, &mut i, 0)?;
+    skip_json_ws(bytes, &mut i);
+    if i == bytes.len() { Some(val) } else { None }
+}
+
+fn skip_json_ws(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+}
+
+fn parse_json_value(bytes: &[u8], i: &mut usize, depth: usize) -> Option<JsValue> {
+    if depth > 64 {
+        return None;
+    }
+    skip_json_ws(bytes, i);
+    let b = *bytes.get(*i)?;
+    match b {
+        b'"' => parse_json_string(bytes, i).map(JsValue::Str),
+        b'{' => parse_json_object(bytes, i, depth + 1),
+        b'[' => parse_json_array(bytes, i, depth + 1),
+        b't' if bytes[*i..].starts_with(b"true") => {
+            *i += 4;
+            Some(JsValue::Bool(true))
+        }
+        b'f' if bytes[*i..].starts_with(b"false") => {
+            *i += 5;
+            Some(JsValue::Bool(false))
+        }
+        b'n' if bytes[*i..].starts_with(b"null") => {
+            *i += 4;
+            Some(JsValue::Null)
+        }
+        b'-' | b'0'..=b'9' => parse_json_number(bytes, i).map(JsValue::Number),
+        _ => None,
+    }
+}
+
+fn parse_json_string(bytes: &[u8], i: &mut usize) -> Option<String> {
+    if *bytes.get(*i)? != b'"' {
+        return None;
+    }
+    *i += 1;
+    let mut out = String::new();
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if b == b'"' {
+            *i += 1;
+            return Some(out);
+        }
+        if b == b'\\' {
+            *i += 1;
+            let esc = *bytes.get(*i)?;
+            *i += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
+                b'u' => {
+                    let hex_slice = bytes.get(*i..*i + 4)?;
+                    let hex = std::str::from_utf8(hex_slice).ok()?;
+                    let code = u32::from_str_radix(hex, 16).ok()?;
+                    *i += 4;
+                    if let Some(ch) = char::from_u32(code) {
+                        out.push(ch);
+                    }
+                }
+                other => out.push(other as char),
+            }
+        } else {
+            let s = std::str::from_utf8(&bytes[*i..]).ok()?;
+            let ch = s.chars().next()?;
+            out.push(ch);
+            *i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+fn parse_json_number(bytes: &[u8], i: &mut usize) -> Option<f64> {
+    let start = *i;
+    if bytes.get(*i) == Some(&b'-') {
+        *i += 1;
+    }
+    while *i < bytes.len()
+        && matches!(
+            bytes[*i],
+            b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+        )
+    {
+        *i += 1;
+    }
+    let slice = std::str::from_utf8(bytes.get(start..*i)?).ok()?;
+    slice.parse::<f64>().ok()
+}
+
+fn parse_json_array(bytes: &[u8], i: &mut usize, depth: usize) -> Option<JsValue> {
+    *i += 1; // skip `[`
+    let mut items = Vec::new();
+    skip_json_ws(bytes, i);
+    if bytes.get(*i) == Some(&b']') {
+        *i += 1;
+        return Some(JsValue::Array(items));
+    }
+    loop {
+        items.push(parse_json_value(bytes, i, depth)?);
+        skip_json_ws(bytes, i);
+        match bytes.get(*i) {
+            Some(&b',') => *i += 1,
+            Some(&b']') => {
+                *i += 1;
+                return Some(JsValue::Array(items));
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn parse_json_object(bytes: &[u8], i: &mut usize, depth: usize) -> Option<JsValue> {
+    *i += 1; // skip `{`
+    let mut map = BTreeMap::new();
+    skip_json_ws(bytes, i);
+    if bytes.get(*i) == Some(&b'}') {
+        *i += 1;
+        return Some(JsValue::Object(map));
+    }
+    loop {
+        skip_json_ws(bytes, i);
+        let key = parse_json_string(bytes, i)?;
+        skip_json_ws(bytes, i);
+        if bytes.get(*i) != Some(&b':') {
+            return None;
+        }
+        *i += 1;
+        let val = parse_json_value(bytes, i, depth)?;
+        map.insert(key, val);
+        skip_json_ws(bytes, i);
+        match bytes.get(*i) {
+            Some(&b',') => *i += 1,
+            Some(&b'}') => {
+                *i += 1;
+                return Some(JsValue::Object(map));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Bir `JsValue` değerini standart JSON metnine (`JSON.stringify`) dönüştürür.
+pub fn stringify_js_value(val: &JsValue) -> String {
+    match val {
+        JsValue::Number(n) => {
+            if !n.is_finite() {
+                "null".to_string()
+            } else if n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
+                format!("{}", *n as i64)
+            } else {
+                format!("{n}")
+            }
+        }
+        JsValue::Str(s) => format!("\"{}\"", escape_json_str(s)),
+        JsValue::Bool(b) => b.to_string(),
+        JsValue::Null | JsValue::Undefined | JsValue::ElementRef(_) => "null".to_string(),
+        JsValue::Array(items) => {
+            let parts: Vec<String> = items.iter().map(stringify_js_value).collect();
+            format!("[{}]", parts.join(","))
+        }
+        JsValue::Object(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .filter(|(_, v)| !matches!(v, JsValue::Undefined))
+                .map(|(k, v)| format!("\"{}\":{}", escape_json_str(k), stringify_js_value(v)))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+    }
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1590,5 +2298,81 @@ mod tests {
         assert_eq!(js.local_storage.get("tema").map(String::as_str), Some("koyu"));
         assert!(!js.local_storage.contains_key("dil"));
         assert!(js.session_storage.is_empty());
+    }
+
+    #[test]
+    fn test_zengin_js_diziler_nesneler_donguler_ve_json() {
+        let mut dom = parse_html("<body><p id=\"ozet\"></p></body>");
+        let mut js = JsRuntime::new();
+
+        js.eval(
+            r##"
+            let d = [10, 20];
+            d.push(30);
+            d[1] = 25;
+            let cikarilan = d.pop();
+
+            let obj = { ad: "Anka", surum: "0.3.8" };
+            obj.durum = "Hazir";
+
+            let paket = JSON.parse('{"motor":"Sifirdan","kod":304,"liste":["JS","CSS","Cache"]}');
+            let toplam = 0;
+            for (let i = 0; i < paket.liste.length; i++) {
+                toplam = toplam + (i + 1);
+            }
+
+            let seri = JSON.stringify({ isim: obj.ad, toplam: toplam, seri: d });
+            document.getElementById("ozet").innerText =
+                d.join("-") + "|" + cikarilan + "|" + obj.durum + "|" + paket.motor + "|" + paket.liste[1] + "|" + toplam;
+            console.log(seri);
+            "##,
+            &mut dom,
+        );
+
+        assert_eq!(
+            dom.find_by_id_mut("ozet").unwrap().get_text(),
+            "10-25|30|Hazir|Sifirdan|CSS|6"
+        );
+        assert_eq!(
+            js.logs,
+            vec![r#"{"isim":"Anka","seri":[10,25],"toplam":6}"#.to_string()]
+        );
+    }
+
+    #[test]
+    fn test_mantiksal_and_or_ve_break_continue() {
+        let mut dom = parse_html("<body><p id=\"sonuc\"></p></body>");
+        let mut js = JsRuntime::new();
+
+        js.eval(
+            r##"
+            let yanEtki = 0;
+            function dokun() {
+                yanEtki = yanEtki + 1;
+                return true;
+            }
+            let a = false && dokun();
+            let b = true || dokun();
+            let c = true && (false || 7 > 3);
+
+            let top = 0;
+            let k = 0;
+            while (k < 10) {
+                k++;
+                if (k == 2) { continue; }
+                if (k == 5) { break; }
+                top = top + k;
+            }
+
+            document.getElementById("sonuc").innerText =
+                yanEtki + "|" + a + "|" + b + "|" + c + "|" + top;
+            "##,
+            &mut dom,
+        );
+
+        assert_eq!(
+            dom.find_by_id_mut("sonuc").unwrap().get_text(),
+            "0|false|true|true|8"
+        );
     }
 }
