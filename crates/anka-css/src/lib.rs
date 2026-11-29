@@ -20,6 +20,90 @@ pub struct CssRule {
 
     // Bu etikete uygulanacak özelliklerin listesi
     pub declarations: Vec<Declaration>,
+
+    // Varsa `@media (...)` koşulu (örn: "screen and (max-width: 720px)")
+    pub media: Option<String>,
+}
+
+impl CssRule {
+    /// Bu CSS kuralının verilen pencere/tuval genişliği (`viewport_width`) için
+    /// geçerli olup olmadığını döndürür (`@media min-width / max-width`).
+    pub fn matches_viewport(&self, viewport_width: u32) -> bool {
+        let Some(cond) = self.media.as_deref() else {
+            return true;
+        };
+        media_matches_viewport(cond, viewport_width)
+    }
+}
+
+fn parse_media_px(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if let Some(px) = trimmed.strip_suffix("px") {
+        return px.trim().parse::<f32>().ok().map(|v| v.round().max(0.0) as u32);
+    }
+    if let Some(rem) = trimmed.strip_suffix("rem").or_else(|| trimmed.strip_suffix("em")) {
+        return rem
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .map(|v| (v * 16.0).round().max(0.0) as u32);
+    }
+    trimmed.parse::<f32>().ok().map(|v| v.round().max(0.0) as u32)
+}
+
+fn single_media_query_matches(query: &str, viewport_width: u32) -> bool {
+    let lower = query.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+
+    // `print` veya `speech` ortamlarını ekran tarayıcısında dışla (`all`/`screen` hariç)
+    for part in lower.split("and") {
+        let bare = part.replace("only", "").trim().to_string();
+        if !bare.contains('(') && matches!(bare.as_str(), "print" | "speech") {
+            return false;
+        }
+    }
+
+    // Parantez içi `(min-width: ...)` / `(max-width: ...)` / `(width: ...)` koşullarını denetle
+    let mut rest = lower.as_str();
+    while let Some(open) = rest.find('(') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find(')') else {
+            break;
+        };
+        let feature = &after[..close];
+        if let Some((k, v)) = feature.split_once(':') {
+            let key = k.trim();
+            if key == "min-width"
+                && let Some(limit) = parse_media_px(v)
+                && viewport_width < limit
+            {
+                return false;
+            }
+            if key == "max-width"
+                && let Some(limit) = parse_media_px(v)
+                && viewport_width > limit
+            {
+                return false;
+            }
+            if key == "width"
+                && let Some(exact) = parse_media_px(v)
+                && viewport_width != exact
+            {
+                return false;
+            }
+        }
+        rest = &after[close + 1..];
+    }
+
+    true
+}
+
+fn media_matches_viewport(media: &str, viewport_width: u32) -> bool {
+    media
+        .split(',')
+        .any(|q| single_media_query_matches(q, viewport_width))
 }
 
 /// CSS metnindeki tüm `/* ... */` yorumlarını temizler.
@@ -60,10 +144,7 @@ fn parse_declarations(declarations_part: &str) -> Vec<Declaration> {
     declarations
 }
 
-/// Verilen CSS metnini doğrayarak `CssRule` kutularının listesine çevirir.
-/// Gerçek web sitelerindeki `/* yorum */` bloklarını, `@media (...) { ... }` iç içe kurallarını
-/// ve `@import ...;` satırlarını hatasız yönetir.
-pub fn parse_css(raw: &str) -> Vec<CssRule> {
+fn parse_css_with_media(raw: &str, active_media: Option<&str>) -> Vec<CssRule> {
     let cleaned = strip_css_comments(raw);
     let bytes = cleaned.as_bytes();
     let len = bytes.len();
@@ -71,7 +152,6 @@ pub fn parse_css(raw: &str) -> Vec<CssRule> {
     let mut rules = Vec::new();
 
     while i < len {
-        // Boşlukları atla
         while i < len && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -81,16 +161,17 @@ pub fn parse_css(raw: &str) -> Vec<CssRule> {
 
         // `@` ile başlayan kurallar (@media, @keyframes, @font-face, @import, @charset)
         if bytes[i] == b'@' {
-            // Bir sonraki `{` veya `;` karakterine kadar ilerle
+            let at_start = i;
             while i < len && bytes[i] != b'{' && bytes[i] != b';' {
                 i += 1;
             }
             if i < len && bytes[i] == b';' {
-                i += 1; // `@import ...;` gibi noktalı virgülle biten satırı geç
+                i += 1;
                 continue;
             }
             if i < len && bytes[i] == b'{' {
-                // Parantez derinliğini sayarak tüm iç içe `@media { ... { ... } }` bloğunu atla!
+                let header = cleaned[at_start..i].trim();
+                let inner_start = i + 1;
                 let mut depth = 1usize;
                 i += 1;
                 while i < len && depth > 0 {
@@ -100,6 +181,22 @@ pub fn parse_css(raw: &str) -> Vec<CssRule> {
                         depth -= 1;
                     }
                     i += 1;
+                }
+                let inner_end = if depth == 0 { i.saturating_sub(1) } else { len };
+
+                let header_lower = header.to_ascii_lowercase();
+                if let Some(cond_raw) = header_lower.strip_prefix("@media") {
+                    let cond = cond_raw.trim();
+                    let merged_media = match (active_media, cond.is_empty()) {
+                        (Some(parent), false) => Some(format!("{parent} and {cond}")),
+                        (Some(parent), true) => Some(parent.to_string()),
+                        (None, false) => Some(cond.to_string()),
+                        (None, true) => None,
+                    };
+                    rules.extend(parse_css_with_media(
+                        &cleaned[inner_start..inner_end],
+                        merged_media.as_deref(),
+                    ));
                 }
             }
             continue;
@@ -119,7 +216,7 @@ pub fn parse_css(raw: &str) -> Vec<CssRule> {
         }
 
         let selector = cleaned[sel_start..i].trim().to_lowercase();
-        i += 1; // '{' geç
+        i += 1;
 
         let decl_start = i;
         let mut depth = 1usize;
@@ -144,11 +241,19 @@ pub fn parse_css(raw: &str) -> Vec<CssRule> {
             rules.push(CssRule {
                 selector,
                 declarations,
+                media: active_media.map(str::to_string),
             });
         }
     }
 
     rules
+}
+
+/// Verilen CSS metnini doğrayarak `CssRule` kutularının listesine çevirir.
+/// `/* yorum */` bloklarını temizler, `@media (min-width / max-width) { ... }` iç kurallarını
+/// medya koşuluyla çıkarır ve `@keyframes`/`@import` kurallarını güvenle atlar.
+pub fn parse_css(raw: &str) -> Vec<CssRule> {
+    parse_css_with_media(raw, None)
 }
 
 #[cfg(test)]
@@ -198,6 +303,7 @@ mod tests {
         let css = "
             /* Ana sayfa stilleri */
             @import url('foo.css');
+            @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
             @media (max-width: 600px) {
                 body { background: black; }
                 p { font-size: 10px; }
@@ -206,8 +312,34 @@ mod tests {
         ";
         let kurallar = parse_css(css);
 
-        assert_eq!(kurallar.len(), 1);
-        assert_eq!(kurallar[0].selector, "h1");
-        assert_eq!(kurallar[0].declarations[0].value, "rgb(15, 23, 42)");
+        assert_eq!(kurallar.len(), 3);
+        assert_eq!(kurallar[0].selector, "body");
+        assert!(kurallar[0].matches_viewport(500));
+        assert!(!kurallar[0].matches_viewport(800));
+        assert_eq!(kurallar[2].selector, "h1");
+        assert_eq!(kurallar[2].declarations[0].value, "rgb(15, 23, 42)");
+        assert!(kurallar[2].matches_viewport(1200));
+    }
+
+    #[test]
+    fn test_media_min_ve_max_width_eslesmesi() {
+        let css = "
+            @media screen and (min-width: 600px) and (max-width: 900px) {
+                .tablet { color: #2563eb; }
+            }
+            @media print {
+                .yazdir { color: #000000; }
+            }
+        ";
+        let kurallar = parse_css(css);
+        assert_eq!(kurallar.len(), 2);
+
+        assert!(!kurallar[0].matches_viewport(599));
+        assert!(kurallar[0].matches_viewport(600));
+        assert!(kurallar[0].matches_viewport(780));
+        assert!(kurallar[0].matches_viewport(900));
+        assert!(!kurallar[0].matches_viewport(901));
+
+        assert!(!kurallar[1].matches_viewport(860));
     }
 }

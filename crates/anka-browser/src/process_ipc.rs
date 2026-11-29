@@ -3,12 +3,17 @@
 // `--renderer-worker` işletim sistemi alt sürecinde (`Renderer Process`) çalışır.
 // Bir sekme çökerse diğer sekmeler ve tarayıcı penceresi hayatta kalır!
 
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use anka_paint::{DecodedImage, PaintCommand, RgbColor};
+use anka_url::Url;
 
-use crate::{LoadedPage, html_motoru_calistir_kalkanli, motoru_calistir_istekli};
+use crate::{
+    LoadedPage, html_motoru_calistir_kalkanli, html_motoru_calistir_tam, motoru_calistir_tam,
+    normalize_address, storage_origin_from_url,
+};
 
 /// Bir sekmenin izole işçi sürecinden (`--renderer-worker`) ana arayüz sürecine
 /// gönderdiği eksiksiz çizim anlık görüntüsü (Snapshot):
@@ -26,6 +31,9 @@ pub struct RenderSnapshot {
     pub set_cookies: Vec<String>,
     pub js_logs: Vec<String>,
     pub has_pending_async: bool,
+    pub storage_origin: String,
+    pub local_storage: Vec<(String, String)>,
+    pub local_storage_dirty: bool,
 }
 
 impl RenderSnapshot {
@@ -43,10 +51,28 @@ impl RenderSnapshot {
             set_cookies: Vec::new(),
             js_logs: Vec::new(),
             has_pending_async: false,
+            storage_origin: String::new(),
+            local_storage: Vec::new(),
+            local_storage_dirty: false,
         }
     }
 
     pub fn from_loaded_page(page: &LoadedPage, pid: u32) -> Self {
+        let storage_origin = page
+            .parsed_url
+            .as_ref()
+            .map(storage_origin_from_url)
+            .unwrap_or_default();
+        let dirty = page.js_runtime.local_storage_dirty;
+        let local_storage = if dirty {
+            page.js_runtime
+                .local_storage
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
             pid,
             crashed: false,
@@ -60,6 +86,9 @@ impl RenderSnapshot {
             set_cookies: page.set_cookies.clone(),
             js_logs: page.js_runtime.logs.clone(),
             has_pending_async: page.js_runtime.has_pending_async(),
+            storage_origin,
+            local_storage,
+            local_storage_dirty: dirty,
         }
     }
 
@@ -233,6 +262,20 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
         out.push_str(&format!("LOG\t{}\n", encode_hex(log_line.as_bytes())));
     }
     out.push_str(&format!("ASYNC\t{}\n", u8::from(snap.has_pending_async)));
+    if snap.local_storage_dirty {
+        out.push_str(&format!(
+            "LSYNC\t{}\t{}\n",
+            encode_hex(snap.storage_origin.as_bytes()),
+            snap.local_storage.len()
+        ));
+        for (k, v) in &snap.local_storage {
+            out.push_str(&format!(
+                "KV\t{}\t{}\n",
+                encode_hex(k.as_bytes()),
+                encode_hex(v.as_bytes())
+            ));
+        }
+    }
     out.push_str("END\n");
     out
 }
@@ -364,24 +407,52 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
     }
 
     let mut has_pending_async = false;
-    let mut end_line = String::new();
-    let end_n = reader
-        .read_line(&mut end_line)
-        .map_err(|e| format!("IPC END okuma hatasi: {e}"))?;
-    if end_n == 0 {
-        return Err("IPC END isaretcisi eksik".to_string());
-    }
-    if let Some(async_flag) = end_line.trim_end_matches(['\r', '\n']).strip_prefix("ASYNC\t") {
-        has_pending_async = async_flag == "1";
-        end_line.clear();
-        let next_n = reader
-            .read_line(&mut end_line)
+    let mut storage_origin = String::new();
+    let mut local_storage = Vec::new();
+    let mut local_storage_dirty = false;
+
+    loop {
+        let mut line = String::new();
+        let n_read = reader
+            .read_line(&mut line)
             .map_err(|e| format!("IPC END okuma hatasi: {e}"))?;
-        if next_n == 0 || end_line.trim() != "END" {
+        if n_read == 0 {
             return Err("IPC END isaretcisi eksik".to_string());
         }
-    } else if end_line.trim() != "END" {
-        return Err("IPC END isaretcisi eksik".to_string());
+        let tr = line.trim_end_matches(['\r', '\n']);
+        if tr == "END" {
+            break;
+        }
+        if let Some(async_flag) = tr.strip_prefix("ASYNC\t") {
+            has_pending_async = async_flag == "1";
+        } else if let Some(lsync_rest) = tr.strip_prefix("LSYNC\t") {
+            let mut it = lsync_rest.split('\t');
+            let orig_hex = it.next().unwrap_or("");
+            let kv_count = it
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            storage_origin = decode_hex_string(orig_hex).unwrap_or_default();
+            local_storage_dirty = true;
+            for _ in 0..kv_count {
+                let mut kv_line = String::new();
+                let kn = reader
+                    .read_line(&mut kv_line)
+                    .map_err(|e| format!("IPC KV okuma hatasi: {e}"))?;
+                if kn == 0 {
+                    return Err("IPC KV aktarimi yarim kaldi".to_string());
+                }
+                if let Some(kv_rest) = kv_line.trim_end_matches(['\r', '\n']).strip_prefix("KV\t")
+                    && let Some((k_hex, v_hex)) = kv_rest.split_once('\t')
+                    && let (Some(k), Some(v)) =
+                        (decode_hex_string(k_hex), decode_hex_string(v_hex))
+                {
+                    local_storage.push((k, v));
+                }
+            }
+        } else {
+            return Err("IPC END isaretcisi eksik".to_string());
+        }
     }
 
     Ok(RenderSnapshot {
@@ -397,17 +468,63 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
         set_cookies,
         js_logs,
         has_pending_async,
+        storage_origin,
+        local_storage,
+        local_storage_dirty,
     })
 }
 
 /// İzole işçi sürecinin içinde yaşayan sekme motoru durumu:
 pub struct WorkerState {
     current_page: Option<LoadedPage>,
+    local_storage_by_origin: HashMap<String, BTreeMap<String, String>>,
+    session_storage_by_origin: HashMap<String, BTreeMap<String, String>>,
 }
 
 impl WorkerState {
     pub fn new() -> Self {
-        Self { current_page: None }
+        Self {
+            current_page: None,
+            local_storage_by_origin: HashMap::new(),
+            session_storage_by_origin: HashMap::new(),
+        }
+    }
+
+    fn origin_for_address(addr: &str) -> String {
+        Url::parse(&normalize_address(addr))
+            .map(|u| storage_origin_from_url(&u))
+            .unwrap_or_default()
+    }
+
+    fn initial_storages(&self, addr: &str) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+        let orig = Self::origin_for_address(addr);
+        let loc = self
+            .local_storage_by_origin
+            .get(&orig)
+            .cloned()
+            .unwrap_or_default();
+        let ses = self
+            .session_storage_by_origin
+            .get(&orig)
+            .cloned()
+            .unwrap_or_default();
+        (loc, ses)
+    }
+
+    fn sync_and_snapshot(page: &mut LoadedPage, local_by_orig: &mut HashMap<String, BTreeMap<String, String>>, session_by_orig: &mut HashMap<String, BTreeMap<String, String>>, pid: u32) -> RenderSnapshot {
+        if let Some(url) = page.parsed_url.as_ref() {
+            let origin = storage_origin_from_url(url);
+            if page.js_runtime.local_storage_dirty {
+                local_by_orig.insert(origin.clone(), page.js_runtime.local_storage.clone());
+            }
+            if page.js_runtime.session_storage_dirty {
+                session_by_orig.insert(origin, page.js_runtime.session_storage.clone());
+            }
+        }
+        let snap = RenderSnapshot::from_loaded_page(page, pid);
+        page.js_runtime.local_storage_dirty = false;
+        page.js_runtime.session_storage_dirty = false;
+        snap
     }
 
     pub fn process_request_line(&mut self, line: &str) -> Option<RenderSnapshot> {
@@ -416,12 +533,32 @@ impl WorkerState {
         let pid = std::process::id();
 
         match parts.as_slice() {
+            ["SET_STORAGE", orig_hex, tsv_hex] => {
+                let orig = decode_hex_string(orig_hex).unwrap_or_default();
+                let tsv = decode_hex_string(tsv_hex).unwrap_or_default();
+                let mut map = BTreeMap::new();
+                for kv_line in tsv.lines() {
+                    if let Some((kh, vh)) = kv_line.split_once('\t')
+                        && let (Some(k), Some(v)) = (decode_hex_string(kh), decode_hex_string(vh))
+                    {
+                        map.insert(k, v);
+                    }
+                }
+                self.local_storage_by_origin.insert(orig, map);
+                Some(RenderSnapshot::empty())
+            }
             ["LOAD", vw_s, sh_s, addr_hex] => {
                 let vw = vw_s.parse::<u32>().unwrap_or(860);
                 let shield_on = *sh_s != "0";
                 let addr = decode_hex_string(addr_hex).unwrap_or_default();
-                let page = motoru_calistir_istekli(&addr, "GET", None, None, vw, shield_on);
-                let snap = RenderSnapshot::from_loaded_page(&page, pid);
+                let (loc, ses) = self.initial_storages(&addr);
+                let mut page = motoru_calistir_tam(&addr, "GET", None, None, vw, shield_on, loc, ses);
+                let snap = Self::sync_and_snapshot(
+                    &mut page,
+                    &mut self.local_storage_by_origin,
+                    &mut self.session_storage_by_origin,
+                    pid,
+                );
                 self.current_page = Some(page);
                 Some(snap)
             }
@@ -430,15 +567,23 @@ impl WorkerState {
                 let shield_on = *sh_s != "0";
                 let addr = decode_hex_string(addr_hex).unwrap_or_default();
                 let cookie_opt = decode_opt_str_hex(cookie_hex);
-                let page = motoru_calistir_istekli(
+                let (loc, ses) = self.initial_storages(&addr);
+                let mut page = motoru_calistir_tam(
                     &addr,
                     "GET",
                     None,
                     cookie_opt.as_deref(),
                     vw,
                     shield_on,
+                    loc,
+                    ses,
                 );
-                let snap = RenderSnapshot::from_loaded_page(&page, pid);
+                let snap = Self::sync_and_snapshot(
+                    &mut page,
+                    &mut self.local_storage_by_origin,
+                    &mut self.session_storage_by_origin,
+                    pid,
+                );
                 self.current_page = Some(page);
                 Some(snap)
             }
@@ -448,15 +593,23 @@ impl WorkerState {
                 let addr = decode_hex_string(addr_hex).unwrap_or_default();
                 let body = decode_hex_string(body_hex).unwrap_or_default();
                 let cookie_opt = decode_opt_str_hex(cookie_hex);
-                let page = motoru_calistir_istekli(
+                let (loc, ses) = self.initial_storages(&addr);
+                let mut page = motoru_calistir_tam(
                     &addr,
                     "POST",
                     Some(&body),
                     cookie_opt.as_deref(),
                     vw,
                     shield_on,
+                    loc,
+                    ses,
                 );
-                let snap = RenderSnapshot::from_loaded_page(&page, pid);
+                let snap = Self::sync_and_snapshot(
+                    &mut page,
+                    &mut self.local_storage_by_origin,
+                    &mut self.session_storage_by_origin,
+                    pid,
+                );
                 self.current_page = Some(page);
                 Some(snap)
             }
@@ -465,8 +618,15 @@ impl WorkerState {
                 let shield_on = *sh_s != "0";
                 let url_s = decode_hex_string(url_hex).unwrap_or_default();
                 let raw_html = decode_hex_string(html_hex).unwrap_or_default();
-                let page = html_motoru_calistir_kalkanli(&url_s, &raw_html, vw, shield_on);
-                let snap = RenderSnapshot::from_loaded_page(&page, pid);
+                let (loc, ses) = self.initial_storages(&url_s);
+                let mut page =
+                    html_motoru_calistir_tam(&url_s, &raw_html, vw, shield_on, loc, ses);
+                let snap = Self::sync_and_snapshot(
+                    &mut page,
+                    &mut self.local_storage_by_origin,
+                    &mut self.session_storage_by_origin,
+                    pid,
+                );
                 self.current_page = Some(page);
                 Some(snap)
             }
@@ -475,7 +635,12 @@ impl WorkerState {
                 let js_code = decode_hex_string(js_hex).unwrap_or_default();
                 let page = self.current_page.as_mut()?;
                 page.run_inline_js(&js_code, vw);
-                Some(RenderSnapshot::from_loaded_page(page, pid))
+                Some(Self::sync_and_snapshot(
+                    page,
+                    &mut self.local_storage_by_origin,
+                    &mut self.session_storage_by_origin,
+                    pid,
+                ))
             }
             ["TICK", vw_s, ms_s] => {
                 let vw = vw_s.parse::<u32>().unwrap_or(860);
@@ -484,6 +649,17 @@ impl WorkerState {
                 if page.pump_async_tasks(elapsed_ms) {
                     page.re_render(vw);
                 }
+                Some(Self::sync_and_snapshot(
+                    page,
+                    &mut self.local_storage_by_origin,
+                    &mut self.session_storage_by_origin,
+                    pid,
+                ))
+            }
+            ["RESIZE", vw_s] => {
+                let vw = vw_s.parse::<u32>().unwrap_or(860);
+                let page = self.current_page.as_mut()?;
+                page.re_render(vw);
                 Some(RenderSnapshot::from_loaded_page(page, pid))
             }
             _ => None,
@@ -752,6 +928,31 @@ impl TabWorkerClient {
         self.send_command_line(&cmd, false)
     }
 
+    pub fn sync_origin_storage(&mut self, origin: &str, entries: &BTreeMap<String, String>) {
+        if origin.is_empty() {
+            return;
+        }
+        let mut tsv = String::new();
+        for (k, v) in entries {
+            tsv.push_str(&format!(
+                "{}\t{}\n",
+                encode_hex(k.as_bytes()),
+                encode_hex(v.as_bytes())
+            ));
+        }
+        let cmd = format!(
+            "SET_STORAGE\t{}\t{}\n",
+            encode_hex(origin.as_bytes()),
+            encode_hex(tsv.as_bytes())
+        );
+        let _ = self.send_command_line(&cmd, true);
+    }
+
+    pub fn resize(&mut self, viewport_width: u32) -> RenderSnapshot {
+        let cmd = format!("RESIZE\t{viewport_width}\n");
+        self.send_command_line(&cmd, false)
+    }
+
     pub fn tick_async(&mut self, viewport_width: u32, elapsed_ms: u64) -> RenderSnapshot {
         let cmd = format!("TICK\t{viewport_width}\t{elapsed_ms}\n");
         self.send_command_line(&cmd, false)
@@ -905,5 +1106,46 @@ mod tests {
                 .iter()
                 .any(|c| c.text.contains("Timer Tamam"))
         );
+    }
+
+    #[test]
+    fn test_ipc_storage_senkronizasyonu_ve_resize_yeniden_yerlesim() {
+        let mut worker = WorkerState::new();
+        let html = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+            "<html><head><style>",
+            ".izg { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }",
+            "@media (max-width: 600px) { .izg { grid-template-columns: 1fr; } }",
+            "</style></head><body>",
+            "<div class=\"izg\"><div><p>Kolon 1</p></div><div><p>Kolon 2</p></div></div>",
+            "<script>localStorage.setItem(\"tercih\", \"gece\");</script>",
+            "</body></html>"
+        );
+        let load_req = format!(
+            "LOAD_HTML\t860\t1\t{}\t{}\n",
+            encode_hex(b"http://anka.local/depo-resize"),
+            encode_hex(html.as_bytes())
+        );
+        let snap1 = worker.process_request_line(&load_req).unwrap();
+        assert!(snap1.local_storage_dirty);
+        assert_eq!(snap1.storage_origin, "http://anka.local");
+        let wire1 = serialize_snapshot(&snap1);
+        let dec1 = deserialize_snapshot(&mut Cursor::new(wire1.into_bytes())).unwrap();
+        assert!(dec1.local_storage_dirty);
+        assert_eq!(
+            dec1.local_storage,
+            vec![("tercih".to_string(), "gece".to_string())]
+        );
+
+        let k1_g = dec1.display_list.iter().find(|c| c.text == "Kolon 1").unwrap();
+        let k2_g = dec1.display_list.iter().find(|c| c.text == "Kolon 2").unwrap();
+        assert_eq!(k1_g.y, k2_g.y);
+
+        // Pencere 500px daraltilinca RESIZE komutu @media tek sutun kuralini devreye almali:
+        let snap2 = worker.process_request_line("RESIZE\t500\n").unwrap();
+        let k1_d = snap2.display_list.iter().find(|c| c.text == "Kolon 1").unwrap();
+        let k2_d = snap2.display_list.iter().find(|c| c.text == "Kolon 2").unwrap();
+        assert_eq!(k1_d.x, k2_d.x);
+        assert!(k2_d.y > k1_d.y);
     }
 }

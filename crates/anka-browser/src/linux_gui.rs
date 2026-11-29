@@ -8,6 +8,7 @@
 #![cfg(target_os = "linux")]
 
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_ulong, c_void};
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, OnceLock};
 
@@ -34,6 +35,10 @@ const RTLD_NOW: c_int = 2;
 const GTK_WINDOW_TOPLEVEL: c_int = 0;
 const GTK_ORIENTATION_HORIZONTAL: c_int = 0;
 const GTK_ORIENTATION_VERTICAL: c_int = 1;
+const GTK_FILE_CHOOSER_ACTION_OPEN: c_int = 0;
+const GTK_FILE_CHOOSER_ACTION_SAVE: c_int = 1;
+const GTK_RESPONSE_ACCEPT: c_int = -3;
+const GTK_RESPONSE_CANCEL: c_int = -6;
 
 // GDK Fare, Klavye ve Kaydırma Olay Maskeleri:
 const GDK_BUTTON_PRESS_MASK: c_int = 1 << 8;
@@ -169,6 +174,38 @@ struct GtkCairoApi {
     cairo_scale: unsafe extern "C" fn(*mut CairoT, c_double, c_double),
     cairo_paint: unsafe extern "C" fn(*mut CairoT),
     pango: Option<PangoApi>,
+    file_dialog: Option<FileDialogApi>,
+}
+
+/// Yerel "Farklı Kaydet" / "Dosya Aç" iletişim kutusu (`GtkFileChooserDialog`) opsiyonel API'si:
+struct FileDialogApi {
+    gtk_file_chooser_dialog_new:
+        unsafe extern "C" fn(*const c_char, *mut GtkWindow, c_int, *const c_char, ...) -> *mut GtkWidget,
+    gtk_dialog_run: unsafe extern "C" fn(*mut c_void) -> c_int,
+    gtk_file_chooser_set_current_name: unsafe extern "C" fn(*mut c_void, *const c_char),
+    gtk_file_chooser_get_filename: unsafe extern "C" fn(*mut c_void) -> *mut c_char,
+    gtk_widget_destroy: unsafe extern "C" fn(*mut GtkWidget),
+    g_free: unsafe extern "C" fn(*mut c_void),
+}
+
+unsafe fn load_file_dialog_api(gtk: *mut c_void) -> Option<FileDialogApi> {
+    let glib = unsafe { open_lib(&[c"libglib-2.0.so.0", c"libglib-2.0.so"]) };
+    if glib.is_null() {
+        return None;
+    }
+    unsafe {
+        Some(FileDialogApi {
+            gtk_file_chooser_dialog_new: load_sym(gtk, c"gtk_file_chooser_dialog_new")?,
+            gtk_dialog_run: load_sym(gtk, c"gtk_dialog_run")?,
+            gtk_file_chooser_set_current_name: load_sym(
+                gtk,
+                c"gtk_file_chooser_set_current_name",
+            )?,
+            gtk_file_chooser_get_filename: load_sym(gtk, c"gtk_file_chooser_get_filename")?,
+            gtk_widget_destroy: load_sym(gtk, c"gtk_widget_destroy")?,
+            g_free: load_sym(glib, c"g_free")?,
+        })
+    }
 }
 
 unsafe impl Send for GtkCairoApi {}
@@ -310,6 +347,7 @@ fn gtk_api() -> Option<&'static GtkCairoApi> {
                 cairo_scale: load_sym(cairo, c"cairo_scale")?,
                 cairo_paint: load_sym(cairo, c"cairo_paint")?,
                 pango: load_pango_api(gobj),
+                file_dialog: load_file_dialog_api(gtk),
             })
         })
         .as_ref()
@@ -606,6 +644,143 @@ unsafe extern "C" fn on_ctx_open_new_tab(_widget: *mut GtkWidget, _data: *mut c_
     }
 }
 
+enum DialogOutcome {
+    Selected(PathBuf),
+    Cancelled,
+    Unavailable,
+}
+
+fn suggested_download_name(raw_url: &str, fallback: &str) -> String {
+    let seg = raw_url
+        .split('?')
+        .next()
+        .unwrap_or(raw_url)
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if seg.is_empty() {
+        fallback.to_string()
+    } else if seg.contains('.') {
+        seg.to_string()
+    } else {
+        format!("{seg}.html")
+    }
+}
+
+fn prompt_file_dialog(
+    api: &GtkCairoApi,
+    save_mode: bool,
+    title: &str,
+    suggested_name: Option<&str>,
+) -> DialogOutcome {
+    let Some(fd) = &api.file_dialog else {
+        return DialogOutcome::Unavailable;
+    };
+    let parent = LINUX_APP
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|a| a.window as *mut GtkWindow))
+        .unwrap_or(null_mut());
+    let c_title = to_cstr(title);
+    let c_cancel = to_cstr("Iptal");
+    let c_accept = to_cstr(if save_mode { "Kaydet" } else { "Ac" });
+    let action = if save_mode {
+        GTK_FILE_CHOOSER_ACTION_SAVE
+    } else {
+        GTK_FILE_CHOOSER_ACTION_OPEN
+    };
+
+    unsafe {
+        let dialog = (fd.gtk_file_chooser_dialog_new)(
+            c_title.as_ptr(),
+            parent,
+            action,
+            c_cancel.as_ptr(),
+            GTK_RESPONSE_CANCEL,
+            c_accept.as_ptr(),
+            GTK_RESPONSE_ACCEPT,
+            null::<c_void>(),
+        );
+        if dialog.is_null() {
+            return DialogOutcome::Unavailable;
+        }
+        if save_mode && let Some(name) = suggested_name {
+            let c_name = to_cstr(name);
+            (fd.gtk_file_chooser_set_current_name)(dialog, c_name.as_ptr());
+        }
+        let resp = (fd.gtk_dialog_run)(dialog);
+        let out = if resp == GTK_RESPONSE_ACCEPT {
+            let raw_path = (fd.gtk_file_chooser_get_filename)(dialog);
+            if raw_path.is_null() {
+                DialogOutcome::Cancelled
+            } else {
+                let pb = PathBuf::from(CStr::from_ptr(raw_path).to_string_lossy().as_ref());
+                (fd.g_free)(raw_path as *mut c_void);
+                DialogOutcome::Selected(pb)
+            }
+        } else {
+            DialogOutcome::Cancelled
+        };
+        (fd.gtk_widget_destroy)(dialog);
+        out
+    }
+}
+
+fn gui_download_url_with_dialog(api: &GtkCairoApi, url: &str) {
+    let suggested = suggested_download_name(url, "indirilen-dosya.bin");
+    let dest = match prompt_file_dialog(api, true, "Dosyayi Farkli Kaydet", Some(&suggested)) {
+        DialogOutcome::Selected(p) => Some(p),
+        DialogOutcome::Cancelled => return,
+        DialogOutcome::Unavailable => None,
+    };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        let _ = app.state.download_url_to_path(url, dest);
+        arayuzu_guncelle(api, app);
+    }
+}
+
+fn gui_save_page_with_dialog(api: &GtkCairoApi) {
+    let cur = LINUX_APP
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|a| a.state.current_url().to_string()))
+        .unwrap_or_default();
+    if cur.is_empty() {
+        return;
+    }
+    let suggested = suggested_download_name(&cur, "anka-sayfa.html");
+    let dest = match prompt_file_dialog(
+        api,
+        true,
+        "Sayfayi HTML Olarak Kaydet",
+        Some(&suggested),
+    ) {
+        DialogOutcome::Selected(p) => Some(p),
+        DialogOutcome::Cancelled => return,
+        DialogOutcome::Unavailable => None,
+    };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        let _ = app.state.save_current_page_to(dest);
+        arayuzu_guncelle(api, app);
+    }
+}
+
+fn gui_open_file_with_dialog(api: &GtkCairoApi) {
+    if let DialogOutcome::Selected(path) =
+        prompt_file_dialog(api, false, "Yerel HTML veya Gorsel Dosyasi Ac", None)
+        && let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        app.state.open_local_file_path(&path);
+        arayuzu_guncelle(api, app);
+    }
+}
+
 unsafe extern "C" fn on_ctx_download_target(_widget: *mut GtkWidget, data: *mut c_void) {
     let Some(api) = gtk_api() else { return };
     let use_img = (data as usize) == 1;
@@ -613,23 +788,19 @@ unsafe extern "C" fn on_ctx_download_target(_widget: *mut GtkWidget, data: *mut 
         .lock()
         .ok()
         .and_then(|g| if use_img { g.1.clone() } else { g.0.clone() });
-    if let Some(url) = target
-        && let Ok(mut guard) = LINUX_APP.lock()
-        && let Some(app) = guard.as_mut()
-    {
-        let _ = app.state.download_url(&url);
-        arayuzu_guncelle(api, app);
+    if let Some(url) = target {
+        gui_download_url_with_dialog(api, &url);
     }
 }
 
 unsafe extern "C" fn on_ctx_save_page(_widget: *mut GtkWidget, _data: *mut c_void) {
     let Some(api) = gtk_api() else { return };
-    if let Ok(mut guard) = LINUX_APP.lock()
-        && let Some(app) = guard.as_mut()
-    {
-        let _ = app.state.save_current_page();
-        arayuzu_guncelle(api, app);
-    }
+    gui_save_page_with_dialog(api);
+}
+
+unsafe extern "C" fn on_ctx_open_file(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    gui_open_file_with_dialog(api);
 }
 
 unsafe extern "C" fn on_ctx_open_route(_widget: *mut GtkWidget, data: *mut c_void) {
@@ -709,6 +880,13 @@ unsafe fn show_canvas_context_menu(
             menu,
             "Sayfayi HTML Olarak Kaydet (Ctrl+S)",
             on_ctx_save_page as GCallback,
+            0,
+        );
+        append_context_item(
+            api,
+            menu,
+            "Yerel Dosya Ac... (Ctrl+O)",
+            on_ctx_open_file as GCallback,
             0,
         );
         append_context_item(
@@ -1135,13 +1313,43 @@ unsafe extern "C" fn on_window_key_press(
         return 1;
     }
 
-    if ctrl && matches!(keyval, 0x0073 | 0x0053) {
+    if ctrl && (keyval == GDK_KEY_TAB || keyval == GDK_KEY_ISO_LEFT_TAB) {
+        let reverse = keyval == GDK_KEY_ISO_LEFT_TAB || (mod_state & GDK_SHIFT_MASK) != 0;
         if let Ok(mut guard) = LINUX_APP.lock()
             && let Some(app) = guard.as_mut()
+            && app.state.cycle_tab(reverse)
         {
-            let _ = app.state.save_current_page();
             arayuzu_guncelle(api, app);
         }
+        return 1;
+    }
+
+    if ctrl
+        && let Some(tab_num) = match keyval {
+            0x0031 | 0xffb1 => Some(1),
+            0x0032 | 0xffb2 => Some(2),
+            0x0033 | 0xffb3 => Some(3),
+            0x0034 | 0xffb4 => Some(4),
+            0x0035 | 0xffb5 => Some(5),
+            _ => None,
+        }
+    {
+        if let Ok(mut guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_mut()
+            && app.state.switch_tab_number(tab_num)
+        {
+            arayuzu_guncelle(api, app);
+        }
+        return 1;
+    }
+
+    if ctrl && matches!(keyval, 0x006f | 0x004f) {
+        gui_open_file_with_dialog(api);
+        return 1;
+    }
+
+    if ctrl && matches!(keyval, 0x0073 | 0x0053) {
+        gui_save_page_with_dialog(api);
         return 1;
     }
 
@@ -1253,9 +1461,12 @@ unsafe extern "C" fn on_canvas_draw(
 
         let font_family = to_cstr("Sans");
 
-        if let Ok(guard) = LINUX_APP.lock()
-            && let Some(app) = guard.as_ref()
+        if let Ok(mut guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_mut()
         {
+            if width > 240.0 {
+                let _ = app.state.set_viewport_width(width as u32);
+            }
             // 1. Sayfanın kendi <body> arka planını (yoksa beyazı) boya
             let page_bg = app.state.page_bg().unwrap_or(anka_paint::RgbColor {
                 r: 255,

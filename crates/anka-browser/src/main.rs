@@ -1,6 +1,6 @@
 // Anka Browser - Ana Tarayıcı Uygulaması (7 İstasyonlu Telek Engine + Linux/Windows GUI)
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anka_css::{CssRule, parse_css};
 use anka_html::{
@@ -8,7 +8,9 @@ use anka_html::{
     parse_html,
 };
 use anka_js::JsRuntime;
-use anka_layout::{compute_layout, compute_layout_with_images, resolve_body_background};
+use anka_layout::{
+    compute_layout, compute_layout_with_images, resolve_body_background_for_viewport,
+};
 use anka_net::{
     NetError, fetch_request, fetch_with_shield, parse_http_response,
     shield::{self, ShieldStats},
@@ -91,7 +93,7 @@ impl LoadedPage {
             .collect();
         let yerlesim_kutulari =
             compute_layout_with_images(dom, &self.css_rules, viewport_width, &image_sizes);
-        self.page_bg = resolve_body_background(dom, &self.css_rules)
+        self.page_bg = resolve_body_background_for_viewport(dom, &self.css_rules, viewport_width)
             .and_then(|bg| RgbColor::try_from_css(&bg));
         let mut cizim_listesi = build_display_list(&yerlesim_kutulari);
 
@@ -127,7 +129,7 @@ impl LoadedPage {
         };
 
         self.status_message = format!(
-            "{} {} | {} bayt | {} kutu | Telek Engine v0.3.6{}{}",
+            "{} {} | {} bayt | {} kutu | Telek Engine v0.3.7{}{}",
             protokol_etiketi,
             self.status_code,
             self.body_len,
@@ -253,11 +255,40 @@ pub fn html_motoru_calistir(
     html_motoru_calistir_kalkanli(sayfa_url_str, ham_http_yaniti, viewport_width, true)
 }
 
+/// Verilen URL'den `localStorage` / `sessionStorage` izolasyon anahtarını (`origin`) üretir.
+pub(crate) fn storage_origin_from_url(url: &Url) -> String {
+    if url.scheme == "file" {
+        "file://local".to_string()
+    } else if let Some(p) = url.port {
+        format!("{}://{}:{p}", url.scheme, url.host)
+    } else {
+        format!("{}://{}", url.scheme, url.host)
+    }
+}
+
 pub fn html_motoru_calistir_kalkanli(
     sayfa_url_str: &str,
     ham_http_yaniti: &str,
     viewport_width: u32,
     shield_enabled: bool,
+) -> LoadedPage {
+    html_motoru_calistir_tam(
+        sayfa_url_str,
+        ham_http_yaniti,
+        viewport_width,
+        shield_enabled,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+}
+
+pub fn html_motoru_calistir_tam(
+    sayfa_url_str: &str,
+    ham_http_yaniti: &str,
+    viewport_width: u32,
+    shield_enabled: bool,
+    initial_local: BTreeMap<String, String>,
+    initial_session: BTreeMap<String, String>,
 ) -> LoadedPage {
     let Ok(url) = Url::parse(sayfa_url_str) else {
         return LoadedPage::error("Gecersiz dahili URL".to_string());
@@ -265,7 +296,15 @@ pub fn html_motoru_calistir_kalkanli(
     let Ok(yanit) = parse_http_response(ham_http_yaniti) else {
         return LoadedPage::error("Dahili HTTP yanit hatasi".to_string());
     };
-    yaniti_canli_sayfaya_donustur(&url, &yanit, viewport_width, shield_enabled, ShieldStats::default())
+    yaniti_canli_sayfaya_donustur(
+        &url,
+        &yanit,
+        viewport_width,
+        shield_enabled,
+        ShieldStats::default(),
+        initial_local,
+        initial_session,
+    )
 }
 
 /// DOM ağacı içindeki reklam kutularını, 1x1 gizli izleme piksellerini ve izleyici URL'li
@@ -331,6 +370,8 @@ fn yaniti_canli_sayfaya_donustur(
     viewport_width: u32,
     shield_enabled: bool,
     mut shield_stats: ShieldStats,
+    initial_local: BTreeMap<String, String>,
+    initial_session: BTreeMap<String, String>,
 ) -> LoadedPage {
     // İSTASYON 3: anka-html (HTML Metnini DOM Ağacına Çevirme)
     let mut dom_agaci = parse_html(&yanit.body);
@@ -341,6 +382,8 @@ fn yaniti_canli_sayfaya_donustur(
 
     // İSTASYON 7: anka-js (Sayfadaki tüm `<script>...</script>` bloklarını canlı DOM üzerinde çalıştır!)
     let mut js_runtime = JsRuntime::new();
+    js_runtime.local_storage = initial_local;
+    js_runtime.session_storage = initial_session;
     js_runtime.document_title = extract_title(&dom_agaci);
     let scripts = extract_scripts(&dom_agaci);
     for script_code in scripts {
@@ -739,11 +782,12 @@ fn dahili_anka_local_http(
             ".gkart { color: #1e293b; background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px; font-size: 14px; line-height: 20px; }",
             ".soluk { opacity: 0.72; background-color: #ede9fe; border: 1px solid #c4b5fd; color: #4c1d95; }",
             ".kirp { overflow: hidden; max-height: 92px; background-color: #fef3c7; border: 1px solid #fcd34d; color: #92400e; }",
+            "@media (max-width: 720px) { .grid3 { grid-template-columns: 1fr; } .satir { display: block; } }",
             ".rozet { position: absolute; top: 8px; right: 10px; z-index: 20; color: #ffffff; background-color: #ef4444; border-radius: 6px; padding: 4px; font-size: 12px; font-weight: bold; line-height: 16px; }",
             ".rozet p { color: #ffffff; font-size: 12px; font-weight: bold; line-height: 16px; }",
             "#duyuru { color: #9a3412; background-color: #ffedd5; border: 1px solid #fdba74; border-radius: 8px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); font-style: italic; padding: 10px; font-size: 15px; line-height: 24px; }",
             "</style></head><body>",
-            "<h1>Anka Browser v0.3.6 — CSS Grid, Asenkron JS fetch(), Indirilenler &amp; Sag Tik!</h1>",
+            "<h1>Anka Browser v0.3.7 — localStorage, @media Responsive, Ctrl+1..5 &amp; Dosya Diyalog!</h1>",
             "<nav>",
             "<a class=\"pill\" href=\"https://example.com\">HTTPS Example.com</a>",
             "<a class=\"pill\" href=\"http://info.cern.ch\">CERN (1991)</a>",
@@ -763,27 +807,33 @@ fn dahili_anka_local_http(
             "<input type=\"submit\" value=\"Vikipedi Ara\">",
             "</form>",
             "<img src=\"http://anka.local/anka-logo.bmp\" alt=\"Anka Telek Engine Piksel Amblemi\" width=\"380\" height=\"110\">",
-            "<h2>CSS Grid (3 Sutun), Opacity, Overflow &amp; Asenkron fetch() Vitrini!</h2>",
+            "<h2>CSS Grid (@media Duyarli), Opacity, Overflow, localStorage &amp; Async fetch()!</h2>",
             "<div class=\"grid3\">",
-            "<div class=\"gkart soluk\"><p>1. Sutun (Opacity 0.72)</p><p>Sag tik menusu, Ctrl+S sayfa kaydetme ve HTML disa aktarim hazir!</p></div>",
+            "<div class=\"gkart soluk\"><p id=\"depo_bilgi\">1. Sutun (localStorage)</p><p>Ctrl+1..5, Ctrl+Tab, Ctrl+O/Ctrl+S diyalog ve @media (&lt;720px) hazir!</p></div>",
             "<div class=\"gkart kirp\"><p>2. Sutun (Overflow Hidden / 92px)</p><p>Yukseklik siniri asan icerik kesilir; tasmalar komsu kutulari bozmaz.</p><p>Bu ucuncu satir maks yukseklik disinda kaldigi icin gizlenir.</p></div>",
             "<div class=\"gkart\"><p id=\"canli_saat\">Asenkron Saat: Yukleniyor...</p><button class=\"jsbtn\" onclick=\"saati_guncelle()\">Saati Yenile (fetch)</button></div>",
             "</div>",
             "<div class=\"satir\">",
             "<div class=\"kart\">",
-            "<div class=\"rozet\"><p>v0.3.6</p></div>",
+            "<div class=\"rozet\"><p>v0.3.7</p></div>",
             "<p id=\"js_sayac\">Yukleniyor...</p>",
             "<button class=\"jsbtn\" onclick=\"artir()\">+1 Artir (JS)</button>",
             "<button class=\"jsbtn\" onclick=\"not_ekle()\">+ DOM Ekle</button>",
             "<button class=\"jsreset\">Sifirla</button>",
             "<ul id=\"dom_liste\"></ul>",
             "</div>",
-            "<div id=\"duyuru\"><p>Sag tiklayin (Yeni sekme/Indir/DevTools), Ctrl+J ile indirilenleri acin veya Ctrl+S ile HTML kaydedin.</p></div>",
+            "<div id=\"duyuru\"><p>Pencereyi daraltarak @media tek sutun gecisini izleyin, Ctrl+1..5 / Ctrl+Tab ile sekmeleri gezin veya Ctrl+O ile HTML acin.</p></div>",
             "</div>",
             "<script>",
             "let tiklama = 0;",
             "document.getElementById(\"js_sayac\").innerText = \"Anka JS Hazir! Tiklama Sayisi: 0\";",
-            "console.log(\"Anka JS v0.3.6 baslatildi!\");",
+            "console.log(\"Anka JS v0.3.7 baslatildi!\");",
+            "let onceki = localStorage.getItem(\"anka_ziyaret\");",
+            "let ziyaret = 1;",
+            "if (onceki != null) { ziyaret = (onceki - 0) + 1; }",
+            "localStorage.setItem(\"anka_ziyaret\", ziyaret);",
+            "sessionStorage.setItem(\"sekme_oturumu\", \"aktif\");",
+            "document.getElementById(\"depo_bilgi\").innerText = \"localStorage Ziyaret: \" + ziyaret + \" | sessionStorage: \" + sessionStorage.getItem(\"sekme_oturumu\");",
             "function saati_guncelle() {",
             "  fetch(\"http://anka.local/saat\").then(function(yanit) {",
             "    document.getElementById(\"canli_saat\").innerText = \"Canli: \" + yanit;",
@@ -898,6 +948,8 @@ fn view_source_sayfasi(
         viewport_width,
         false,
         ShieldStats::default(),
+        BTreeMap::new(),
+        BTreeMap::new(),
     )
 }
 
@@ -947,6 +999,29 @@ pub fn motoru_calistir_istekli(
     viewport_width: u32,
     shield_enabled: bool,
 ) -> LoadedPage {
+    motoru_calistir_tam(
+        hedef_adres,
+        method,
+        post_body,
+        cookie_header,
+        viewport_width,
+        shield_enabled,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn motoru_calistir_tam(
+    hedef_adres: &str,
+    method: &str,
+    post_body: Option<&str>,
+    cookie_header: Option<&str>,
+    viewport_width: u32,
+    shield_enabled: bool,
+    initial_local: BTreeMap<String, String>,
+    initial_session: BTreeMap<String, String>,
+) -> LoadedPage {
     let mut hedef = normalize_address(hedef_adres);
     if let Some(inner_raw) = hedef.strip_prefix("view-source:") {
         return view_source_sayfasi(inner_raw, cookie_header, viewport_width, shield_enabled);
@@ -994,6 +1069,8 @@ pub fn motoru_calistir_istekli(
                     viewport_width,
                     shield_enabled,
                     initial_stats,
+                    initial_local,
+                    initial_session,
                 );
             }
             Err(hata) => {
@@ -1004,7 +1081,15 @@ pub fn motoru_calistir_istekli(
         }
     };
 
-    yaniti_canli_sayfaya_donustur(&url, &yanit, viewport_width, shield_enabled, initial_stats)
+    yaniti_canli_sayfaya_donustur(
+        &url,
+        &yanit,
+        viewport_width,
+        shield_enabled,
+        initial_stats,
+        initial_local,
+        initial_session,
+    )
 }
 
 fn main() {
@@ -1046,7 +1131,7 @@ fn main() {
     // Ekransız (Headless / `--headless` / CI) ortamda terminal önizlemesi çalışır
     let sayfa = motoru_calistir(&baslangic_adresi, 860);
     println!(
-        "Anka Browser v0.3.6 ({}) [{}] | page_bg={:?} -> {}",
+        "Anka Browser v0.3.7 ({}) [{}] | page_bg={:?} -> {}",
         baslangic_adresi,
         sayfa.page_title.as_deref().unwrap_or("Adsız"),
         sayfa.page_bg,
