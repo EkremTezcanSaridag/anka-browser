@@ -253,7 +253,7 @@ pub(crate) fn build_http_request_with_headers(
         None => url.path.clone(),
     };
     let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.4.0 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.4.1 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
         method, request_path, url.host
     );
     if accept_gzip {
@@ -466,6 +466,50 @@ pub fn fetch_with_cache(
         &cond_refs,
     )?;
     Ok(cache.resolve_or_store(&url_str, method, resp))
+}
+
+/// Birden fazla URL'yi `std::thread::scope` ile paralel indirir ve her yanıtı sıra bozulmadan `HttpCache` üzerinden çözer.
+pub fn fetch_many_cached(
+    cache: &mut HttpCache,
+    urls: &[Url],
+    shield_enabled: bool,
+) -> Vec<Result<(HttpResponse, bool), NetError>> {
+    if urls.is_empty() {
+        return Vec::new();
+    }
+    let prepared: Vec<(String, Vec<(&'static str, String)>)> = urls
+        .iter()
+        .map(|u| {
+            let key = cache_key(u);
+            let hdrs = cache.conditional_headers(&key);
+            (key, hdrs)
+        })
+        .collect();
+
+    let raw_results: Vec<Result<HttpResponse, NetError>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(urls.len());
+        for (idx, url) in urls.iter().enumerate() {
+            let cond = &prepared[idx].1;
+            handles.push(scope.spawn(move || {
+                let cond_refs: Vec<(&str, &str)> =
+                    cond.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                fetch_request_with_headers(url, "GET", None, None, None, shield_enabled, &cond_refs)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(res) => res,
+                Err(_) => Err(NetError::InvalidResponse),
+            })
+            .collect()
+    });
+
+    raw_results
+        .into_iter()
+        .enumerate()
+        .map(|(idx, res)| res.map(|resp| cache.resolve_or_store(&prepared[idx].0, "GET", resp)))
+        .collect()
 }
 
 /// Sunucudan gelen ham HTTP metnini doğrayarak `HttpResponse` paketine çevirir.
@@ -732,6 +776,55 @@ mod tests {
         assert_eq!(r2.body, "<h1>Onbellekli Icerik</h1>");
         assert_eq!(cache.hits, 1);
         assert_eq!(cache.misses, 1);
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn test_paralel_coklu_kaynak_onbellekleme() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let is_second = req.contains("/b.css");
+                let etag = if is_second { "\"css-b1\"" } else { "\"css-a1\"" };
+                let body = if is_second { "p { color: #0f172a; }" } else { "h1 { color: #1d4ed8; }" };
+                if req.contains(&format!("If-None-Match: {etag}")) {
+                    let resp = format!("HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\n\r\n");
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nETag: {etag}\r\n\r\n{body}"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let urls = vec![
+            Url::parse(&format!("http://127.0.0.1:{port}/a.css")).unwrap(),
+            Url::parse(&format!("http://127.0.0.1:{port}/b.css")).unwrap(),
+        ];
+        let mut cache = HttpCache::new();
+
+        let first = fetch_many_cached(&mut cache, &urls, false);
+        assert_eq!(first.len(), 2);
+        assert!(!first[0].as_ref().unwrap().1);
+        assert!(first[0].as_ref().unwrap().0.body.contains("#1d4ed8"));
+        assert!(first[1].as_ref().unwrap().0.body.contains("#0f172a"));
+
+        let second = fetch_many_cached(&mut cache, &urls, false);
+        assert!(second[0].as_ref().unwrap().1);
+        assert!(second[1].as_ref().unwrap().1);
+        assert_eq!(cache.hits, 2);
 
         server.join().unwrap();
     }

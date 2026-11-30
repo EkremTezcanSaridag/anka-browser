@@ -4,15 +4,16 @@ use std::collections::{BTreeMap, HashMap};
 
 use anka_css::{CssRule, parse_css};
 use anka_html::{
-    DomNode, NodeType, extract_scripts, extract_styles, extract_stylesheet_links, extract_title,
-    parse_html,
+    DomNode, NodeType, extract_favicon_href, extract_scripts, extract_styles,
+    extract_stylesheet_links, extract_title, parse_html,
 };
 use anka_js::JsRuntime;
 use anka_layout::{
     compute_layout, compute_layout_with_images, resolve_body_background_for_viewport,
 };
 use anka_net::{
-    NetError, HttpCache, fetch_request, fetch_with_cache, fetch_with_shield, parse_http_response,
+    HttpCache, NetError, fetch_many_cached, fetch_request, fetch_with_cache, fetch_with_shield,
+    parse_http_response,
     shield::{self, ShieldStats},
 };
 use anka_paint::{DecodedImage, PaintCommand, RgbColor, build_display_list};
@@ -51,6 +52,7 @@ pub struct LoadedPage {
     pub shield_enabled: bool,
     pub from_cache: bool,
     pub cache_hits: u64,
+    pub favicon_href: Option<String>,
 }
 
 impl LoadedPage {
@@ -73,6 +75,7 @@ impl LoadedPage {
             shield_enabled: true,
             from_cache: false,
             cache_hits: 0,
+            favicon_href: None,
         }
     }
 
@@ -142,7 +145,7 @@ impl LoadedPage {
         };
 
         self.status_message = format!(
-            "{} {} | {} bayt | {} kutu | Telek Engine v0.4.0{}{}{}",
+            "{} {} | {} bayt | {} kutu | Telek Engine v0.4.1{}{}{}",
             protokol_etiketi,
             self.status_code,
             self.body_len,
@@ -230,6 +233,246 @@ impl LoadedPage {
         }
         let _ = self.pump_async_tasks(0);
         self.re_render(viewport_width);
+    }
+
+    /// Sayfadaki tüm `<select>` öğelerinin seçenek listesini ve aktif indeksini (`(ord, labels, active)`) döndürür.
+    pub fn collect_select_menus(&self) -> Vec<(usize, Vec<String>, usize)> {
+        fn walk_selects(node: &DomNode, out: &mut Vec<(usize, Vec<String>, usize)>) {
+            if let NodeType::Element(tag) = &node.node_type {
+                if matches!(
+                    tag.as_str(),
+                    "head" | "style" | "script" | "title" | "noscript" | "template" | "datalist"
+                ) || node.get_attribute("hidden").is_some()
+                {
+                    return;
+                }
+                if tag == "select" {
+                    let ord = out.len();
+                    let mut opts = Vec::new();
+                    let mut active_idx = 0usize;
+                    let mut found_selected = false;
+                    fn collect_opts(
+                        n: &DomNode,
+                        opts: &mut Vec<String>,
+                        active_idx: &mut usize,
+                        found_selected: &mut bool,
+                    ) {
+                        if let NodeType::Element(t) = &n.node_type
+                            && t == "option"
+                        {
+                            let txt = n.get_text().trim().to_string();
+                            if !txt.is_empty() {
+                                if !*found_selected && n.get_attribute("selected").is_some() {
+                                    *active_idx = opts.len();
+                                    *found_selected = true;
+                                }
+                                opts.push(txt);
+                            }
+                            return;
+                        }
+                        for ch in &n.children {
+                            collect_opts(ch, opts, active_idx, found_selected);
+                        }
+                    }
+                    collect_opts(node, &mut opts, &mut active_idx, &mut found_selected);
+                    out.push((ord, opts, active_idx));
+                    return;
+                }
+            }
+            for ch in &node.children {
+                walk_selects(ch, out);
+            }
+        }
+        let mut res = Vec::new();
+        if let Some(dom) = &self.dom {
+            walk_selects(dom, &mut res);
+        }
+        res
+    }
+
+    /// Canlı DOM üzerindeki `<input type="checkbox">`, `<input type="radio">` veya `<select>` kontrolünü günceller.
+    pub fn interact_control(
+        &mut self,
+        viewport_width: u32,
+        target_tag: &str,
+        ordinal: usize,
+        opt_idx: i32,
+    ) -> bool {
+        fn is_hidden_branch(node: &DomNode, tag: &str) -> bool {
+            matches!(
+                tag,
+                "head" | "style" | "script" | "title" | "noscript" | "template" | "datalist"
+            ) || node.get_attribute("hidden").is_some()
+        }
+        fn collect_option_nodes<'a>(node: &'a mut DomNode, out: &mut Vec<&'a mut DomNode>) {
+            let is_opt = matches!(&node.node_type, NodeType::Element(t) if t == "option");
+            if is_opt {
+                if !node.get_text().trim().is_empty() {
+                    out.push(node);
+                }
+                return;
+            }
+            for ch in &mut node.children {
+                collect_option_nodes(ch, out);
+            }
+        }
+
+        let Some(dom) = self.dom.as_mut() else {
+            return false;
+        };
+
+        let mut changed_js: Option<String> = None;
+
+        if target_tag == "radio" {
+            fn find_radio_name(
+                node: &DomNode,
+                ord: usize,
+                counter: &mut usize,
+            ) -> Option<Option<String>> {
+                if let NodeType::Element(tag) = &node.node_type {
+                    if is_hidden_branch(node, tag) {
+                        return None;
+                    }
+                    if tag == "input"
+                        && node
+                            .get_attribute("type")
+                            .is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"))
+                    {
+                        if *counter == ord {
+                            return Some(
+                                node.get_attribute("name")
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty()),
+                            );
+                        }
+                        *counter += 1;
+                    }
+                }
+                for ch in &node.children {
+                    if let Some(found) = find_radio_name(ch, ord, counter) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            let mut c = 0usize;
+            let Some(radio_group_name) = find_radio_name(dom, ordinal, &mut c) else {
+                return false;
+            };
+            if let Some(ref gname) = radio_group_name {
+                fn clear_radio_group(node: &mut DomNode, group: &str) {
+                    if let NodeType::Element(tag) = &node.node_type {
+                        if is_hidden_branch(node, tag) {
+                            return;
+                        }
+                        if tag == "input"
+                            && node
+                                .get_attribute("type")
+                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"))
+                            && node
+                                .get_attribute("name")
+                                .is_some_and(|n| n.trim() == group)
+                        {
+                            node.remove_attribute("checked");
+                        }
+                    }
+                    for ch in &mut node.children {
+                        clear_radio_group(ch, group);
+                    }
+                }
+                clear_radio_group(dom, gname);
+            }
+        }
+
+        fn mutate_target(
+            node: &mut DomNode,
+            target_tag: &str,
+            ord: usize,
+            opt_idx: i32,
+            counter: &mut usize,
+            out_js: &mut Option<String>,
+        ) -> bool {
+            if let NodeType::Element(tag) = &node.node_type {
+                if is_hidden_branch(node, tag) {
+                    return false;
+                }
+                let matches_ctrl = match target_tag {
+                    "checkbox" => {
+                        tag == "input"
+                            && node
+                                .get_attribute("type")
+                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("checkbox"))
+                    }
+                    "radio" => {
+                        tag == "input"
+                            && node
+                                .get_attribute("type")
+                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"))
+                    }
+                    "select" => tag == "select",
+                    _ => false,
+                };
+                if matches_ctrl {
+                    if *counter == ord {
+                        if target_tag == "checkbox" {
+                            if node.get_attribute("checked").is_some() {
+                                node.remove_attribute("checked");
+                            } else {
+                                node.set_attribute("checked", "checked");
+                            }
+                        } else if target_tag == "radio" {
+                            node.set_attribute("checked", "checked");
+                        } else if target_tag == "select" {
+                            let mut opts = Vec::new();
+                            collect_option_nodes(node, &mut opts);
+                            if !opts.is_empty() {
+                                let cur_idx = opts
+                                    .iter()
+                                    .position(|o| o.get_attribute("selected").is_some())
+                                    .unwrap_or(0);
+                                let next_idx = if opt_idx >= 0 {
+                                    (opt_idx as usize).min(opts.len() - 1)
+                                } else {
+                                    (cur_idx + 1) % opts.len()
+                                };
+                                for (i, opt) in opts.into_iter().enumerate() {
+                                    if i == next_idx {
+                                        opt.set_attribute("selected", "selected");
+                                    } else {
+                                        opt.remove_attribute("selected");
+                                    }
+                                }
+                            }
+                        }
+                        *out_js = node
+                            .get_attribute("onchange")
+                            .or_else(|| node.get_attribute("onclick"))
+                            .map(str::to_string);
+                        return true;
+                    }
+                    *counter += 1;
+                }
+            }
+            for ch in &mut node.children {
+                if mutate_target(ch, target_tag, ord, opt_idx, counter, out_js) {
+                    return true;
+                }
+            }
+            false
+        }
+
+        let mut counter = 0usize;
+        if !mutate_target(dom, target_tag, ordinal, opt_idx, &mut counter, &mut changed_js) {
+            return false;
+        }
+        if let Some(js) = changed_js
+            && let Some(dom_mut) = self.dom.as_mut()
+        {
+            self.js_runtime.eval(&js, dom_mut);
+        }
+        let _ = self.pump_async_tasks(0);
+        self.re_render(viewport_width);
+        true
     }
 }
 
@@ -378,7 +621,30 @@ fn dom_kalkan_temizle(node: &mut DomNode, base_url: &Url, stats: &mut ShieldStat
     node.children = kept;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn yaniti_canli_sayfaya_donustur(
+    url: &Url,
+    yanit: &anka_net::HttpResponse,
+    viewport_width: u32,
+    shield_enabled: bool,
+    shield_stats: ShieldStats,
+    initial_local: BTreeMap<String, String>,
+    initial_session: BTreeMap<String, String>,
+) -> LoadedPage {
+    yaniti_canli_sayfaya_donustur_onbellekli(
+        url,
+        yanit,
+        viewport_width,
+        shield_enabled,
+        shield_stats,
+        initial_local,
+        initial_session,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn yaniti_canli_sayfaya_donustur_onbellekli(
     url: &Url,
     yanit: &anka_net::HttpResponse,
     viewport_width: u32,
@@ -386,6 +652,7 @@ fn yaniti_canli_sayfaya_donustur(
     mut shield_stats: ShieldStats,
     initial_local: BTreeMap<String, String>,
     initial_session: BTreeMap<String, String>,
+    http_cache: Option<&mut HttpCache>,
 ) -> LoadedPage {
     // İSTASYON 3: anka-html (HTML Metnini DOM Ağacına Çevirme)
     let mut dom_agaci = parse_html(&yanit.body);
@@ -404,7 +671,7 @@ fn yaniti_canli_sayfaya_donustur(
         js_runtime.eval(&script_code, &mut dom_agaci);
     }
 
-    // İSTASYON 4: anka-css (Varsayılan Stiller + Harici CSS + Sayfa İçi `<style>`)
+    // İSTASYON 4: anka-css (Varsayılan Stiller + Paralel/Önbellekli Harici CSS + Sayfa İçi `<style>`)
     let varsayilan_css = "
         h1 { color: red; font-size: 30px; }
         h2 { color: blue; font-size: 22px; }
@@ -414,15 +681,20 @@ fn yaniti_canli_sayfaya_donustur(
         button { color: #0f172a; background-color: #e2e8f0; border: 1px solid #94a3b8; border-radius: 6px; font-size: 15px; }
     ";
     let mut css_kurallari = parse_css(varsayilan_css);
+    let mut gecici_cache = HttpCache::new();
+    let cache_ref: &mut HttpCache = http_cache.unwrap_or(&mut gecici_cache);
 
     if url.host != "anka.local" {
-        for css_href in extract_stylesheet_links(&dom_agaci).into_iter().take(3) {
-            if let Ok(css_url) = url.resolve(&css_href) {
-                match fetch_with_shield(&css_url, shield_enabled) {
-                    Ok(css_resp) => css_kurallari.extend(parse_css(&css_resp.body)),
-                    Err(NetError::BlockedByShield(host)) => shield_stats.record_request(&host),
-                    Err(_) => {}
-                }
+        let css_urls: Vec<Url> = extract_stylesheet_links(&dom_agaci)
+            .into_iter()
+            .take(8)
+            .filter_map(|href| url.resolve(&href).ok())
+            .collect();
+        for res in fetch_many_cached(cache_ref, &css_urls, shield_enabled) {
+            match res {
+                Ok((css_resp, _)) => css_kurallari.extend(parse_css(&css_resp.body)),
+                Err(NetError::BlockedByShield(host)) => shield_stats.record_request(&host),
+                Err(_) => {}
             }
         }
     }
@@ -432,17 +704,14 @@ fn yaniti_canli_sayfaya_donustur(
         css_kurallari.extend(parse_css(&sayfa_css));
     }
 
-    // İSTASYON 5 & 6: İlk Layout + Görsel İndirme Önbelleği
+    // İSTASYON 5 & 6: İlk Layout + Paralel/Önbellekli Görsel İndirme
     let yerlesim_kutulari = compute_layout(&dom_agaci, &css_kurallari, viewport_width);
     let mut image_cache = HashMap::new();
-    let mut indirilen_gorsel = 0usize;
+    let mut pending_imgs: Vec<(String, Url)> = Vec::new();
 
     for kutu in &yerlesim_kutulari {
         if let Some(src) = &kutu.image_src {
-            if image_cache.contains_key(src) {
-                continue;
-            }
-            if src.contains("svg://") {
+            if image_cache.contains_key(src) || src.contains("svg://") {
                 continue;
             }
             if src.contains("anka-logo") {
@@ -452,20 +721,30 @@ fn yaniti_canli_sayfaya_donustur(
                 );
                 continue;
             }
-            if indirilen_gorsel < 8
+            if pending_imgs.len() < 12
                 && url.host != "anka.local"
+                && !pending_imgs.iter().any(|(s, _)| s == src)
                 && let Ok(img_url) = url.resolve(src)
             {
-                match fetch_with_shield(&img_url, shield_enabled) {
-                    Ok(img_resp) => {
-                        if let Some(decoded) = DecodedImage::decode_bytes(&img_resp.raw_body) {
-                            image_cache.insert(src.clone(), decoded);
-                            indirilen_gorsel += 1;
-                        }
+                pending_imgs.push((src.clone(), img_url));
+            }
+        }
+    }
+
+    if !pending_imgs.is_empty() {
+        let img_urls: Vec<Url> = pending_imgs.iter().map(|(_, u)| u.clone()).collect();
+        for ((src, _), res) in pending_imgs
+            .into_iter()
+            .zip(fetch_many_cached(cache_ref, &img_urls, shield_enabled))
+        {
+            match res {
+                Ok((img_resp, _)) => {
+                    if let Some(decoded) = DecodedImage::decode_bytes(&img_resp.raw_body) {
+                        image_cache.insert(src, decoded);
                     }
-                    Err(NetError::BlockedByShield(host)) => shield_stats.record_request(&host),
-                    Err(_) => {}
                 }
+                Err(NetError::BlockedByShield(host)) => shield_stats.record_request(&host),
+                Err(_) => {}
             }
         }
     }
@@ -476,6 +755,14 @@ fn yaniti_canli_sayfaya_donustur(
         .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
         .map(|(_, v)| v.clone())
         .collect();
+
+    let favicon_href = extract_favicon_href(&dom_agaci)
+        .and_then(|href| url.resolve(&href).ok())
+        .map(|u| {
+            let port_part = u.port.map_or_else(String::new, |p| format!(":{p}"));
+            format!("{}://{}{}{}", u.scheme, u.host, port_part, u.path)
+        })
+        .or_else(|| (url.host == "anka.local").then(|| "anka://rozet".to_string()));
 
     let mut page = LoadedPage {
         parsed_url: Some(url.clone()),
@@ -494,6 +781,7 @@ fn yaniti_canli_sayfaya_donustur(
         shield_enabled,
         from_cache: false,
         cache_hits: 0,
+        favicon_href,
     };
     let _ = page.pump_async_tasks(0);
     page.re_render(viewport_width);
@@ -744,16 +1032,16 @@ fn dahili_anka_local_http_with_headers(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.4.0 (Epoch: {secs})"
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.4.1 (Epoch: {secs})"
         )
     } else if url.path == "/durum-json" {
         concat!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n",
-            "{\"motor\":\"Telek v0.4.0\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"HTTP ETag 304\",\"CSS Specificity+InlineFlow\",\"SVG+Gradient\"]}"
+            "{\"motor\":\"Telek v0.4.1\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"HTTP ETag 304\",\"CSS Tablo+SVG Path\",\"Checkbox+Radio+Select\"]}"
         )
         .to_string()
     } else if url.path == "/onbellek" {
-        const ETAG: &str = "\"anka-v040-1\"";
+        const ETAG: &str = "\"anka-v041-1\"";
         if if_none_match == Some(ETAG) {
             return format!("HTTP/1.1 304 Not Modified\r\nETag: {ETAG}\r\n\r\n");
         }
@@ -767,7 +1055,7 @@ fn dahili_anka_local_http_with_headers(
              a.pill:hover {{ color: #ffffff; background-color: #1d4ed8; }}\
              </style></head><body>\
              <div class=\"hero\"><h1>HTTP ETag &amp; 304 Not Modified Testi</h1>\
-             <p>Bu sayfa ETag: &quot;anka-v040-1&quot; basligiyla gonderildi. F5 veya Yenile ile tekrar yuklediginizde durum cubugunda 304 Onbellek Hit gorunur!</p></div>\
+             <p>Bu sayfa ETag: &quot;anka-v041-1&quot; basligiyla gonderildi. F5 veya Yenile ile tekrar yuklediginizde durum cubugunda 304 Onbellek Hit gorunur!</p></div>\
              <div class=\"kart\"><p id=\"cache_durum\">Ilk ag yaniti (200 OK) alindi. Yenileyerek 304 test edin!</p>\
              <p><a class=\"pill\" href=\"http://anka.local/onbellek\">Tekrar Yukle (304 Test)</a> \
              <a class=\"pill\" href=\"http://anka.local/hosgeldiniz\">Ana Sayfaya Don</a></p></div>\
@@ -847,7 +1135,7 @@ fn dahili_anka_local_http_with_headers(
             "</style></head><body>",
             "<div class=\"shell\">",
             "<div class=\"hero\">",
-            "<h1>Anka Browser v0.4.0</h1>",
+            "<h1>Anka Browser v0.4.1</h1>",
             "<p id=\"json_ozet\">Telek Engine durumu yukleniyor...</p>",
             "</div>",
             "<div class=\"card\">",
@@ -887,21 +1175,32 @@ fn dahili_anka_local_http_with_headers(
             "</div>",
             "<div class=\"satir\">",
             "<div class=\"kart\">",
-            "<div data-rol=\"rozet\"><p>v0.4.0</p></div>",
+            "<div data-rol=\"rozet\"><p>v0.4.1</p></div>",
             "<p id=\"js_sayac\">Yukleniyor...</p>",
             "<button class=\"jsbtn\" onclick=\"artir()\">+1 Artir (JS)</button>",
             "<button class=\"jsbtn\" onclick=\"not_ekle()\">+ DOM Ekle</button>",
             "<button class=\"jsreset\">Sifirla</button>",
             "<ul id=\"dom_liste\"></ul>",
             "</div>",
-            "<div id=\"duyuru\"><p>Telek v0.4.0: CSS Ozgulluk Basamagi (Cascade), border-box kutu modeli, margin: 0 auto hizalama ve gercek satir ici akis (inline flow) aktif.</p></div>",
+            "<div id=\"duyuru\"><p>Telek v0.4.1: Paralel Harici CSS+HttpCache, Tablo Sutun Hizalama, SVG &lt;path&gt;, Canli Form Kontrolleri ve Klavye/Hover URL aktif.</p></div>",
+            "</div>",
+            "<div class=\"card\">",
+            "<h2>v0.4.1 Motor Yetenek Tablosu &amp; SVG Path Vitrini</h2>",
+            "<svg width=\"40\" height=\"40\" viewBox=\"0 0 40 40\" aria-label=\"Anka Vector Yildiz\">",
+            "<path d=\"M 20 4 L 36 32 L 20 24 L 4 32 Z\" fill=\"#2563eb\" stroke=\"#0f172a\" stroke-width=\"1.5\"/>",
+            "</svg>",
+            "<table border=\"1\">",
+            "<thead><tr><th>Alt Sistem</th><th>Yetenek</th><th>Durum</th></tr></thead>",
+            "<tbody><tr><td>Stil &amp; Tablo</td><td>Harici CSS + HttpCache + Colspan</td><td>Aktif</td></tr>",
+            "<tr><td>Form &amp; Vektor</td><td>Checkbox, Radio, Select, SVG Path</td><td>Aktif</td></tr></tbody>",
+            "</table>",
             "</div>",
             "<div class=\"card\"><img src=\"http://anka.local/anka-logo.bmp\" alt=\"Anka Telek Engine Piksel Amblemi\" width=\"380\" height=\"110\"></div>",
             "</div>",
             "<script>",
             "let tiklama = 0;",
             "document.getElementById(\"js_sayac\").innerText = \"Anka JS Hazir! Tiklama Sayisi: 0\";",
-            "console.log(\"Anka JS v0.4.0 baslatildi!\");",
+            "console.log(\"Anka JS v0.4.1 baslatildi!\");",
             "let onceki = localStorage.getItem(\"anka_ziyaret\");",
             "let ziyaret = 1;",
             "if (onceki != null) { ziyaret = (onceki - 0) + 1; }",
@@ -1207,7 +1506,7 @@ pub fn motoru_calistir_onbellekli(
         }
     };
 
-    let mut page = yaniti_canli_sayfaya_donustur(
+    let mut page = yaniti_canli_sayfaya_donustur_onbellekli(
         &url,
         &yanit,
         viewport_width,
@@ -1215,6 +1514,7 @@ pub fn motoru_calistir_onbellekli(
         initial_stats,
         initial_local,
         initial_session,
+        Some(http_cache),
     );
     page.from_cache = from_cache;
     page.cache_hits = http_cache.hits;
@@ -1263,7 +1563,7 @@ fn main() {
     // Ekransız (Headless / `--headless` / CI) ortamda terminal önizlemesi çalışır
     let sayfa = motoru_calistir(&baslangic_adresi, 860);
     println!(
-        "Anka Browser v0.4.0 ({}) [{}] | page_bg={:?} -> {}",
+        "Anka Browser v0.4.1 ({}) [{}] | page_bg={:?} -> {}",
         baslangic_adresi,
         sayfa.page_title.as_deref().unwrap_or("Adsız"),
         sayfa.page_bg,

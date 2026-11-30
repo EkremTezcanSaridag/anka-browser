@@ -240,13 +240,7 @@ impl DecodedImage {
         let scale_min = sx.min(sy).max(0.01);
 
         let put_px = |buf: &mut [u8], px: i32, py: i32, c: RgbColor| {
-            if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
-                let idx = ((py as u32 * w + px as u32) * 4) as usize;
-                buf[idx] = c.r;
-                buf[idx + 1] = c.g;
-                buf[idx + 2] = c.b;
-                buf[idx + 3] = 255;
-            }
+            svg_put_px(buf, w, h, px, py, c);
         };
 
         for shape in shapes_raw.split(';').filter(|s| !s.is_empty()) {
@@ -349,30 +343,89 @@ impl DecodedImage {
                         .then(|| RgbColor::try_from_css(f[4]))
                         .flatten();
                     let sw = (f[5].parse::<f32>().unwrap_or(1.5) * scale_min).max(1.0);
-                    let half = sw * 0.5;
+                    let half = (sw * 0.5).max(0.75);
                     if let Some(sc) = stroke_c {
-                        let min_px = (x1.min(x2) - half - 1.0).floor().max(0.0) as i32;
-                        let max_px = (x1.max(x2) + half + 1.0).ceil().min(w as f32 - 1.0) as i32;
-                        let min_py = (y1.min(y2) - half - 1.0).floor().max(0.0) as i32;
-                        let max_py = (y1.max(y2) + half + 1.0).ceil().min(h as f32 - 1.0) as i32;
-                        let vx_l = x2 - x1;
-                        let vy_l = y2 - y1;
-                        let len2 = vx_l * vx_l + vy_l * vy_l;
-                        for py in min_py..=max_py {
-                            for px in min_px..=max_px {
-                                let fx = px as f32 + 0.5;
-                                let fy = py as f32 + 0.5;
-                                let t = if len2 > 0.0001 {
-                                    (((fx - x1) * vx_l + (fy - y1) * vy_l) / len2).clamp(0.0, 1.0)
-                                } else {
-                                    0.0
-                                };
-                                let proj_x = x1 + t * vx_l;
-                                let proj_y = y1 + t * vy_l;
-                                let dist = ((fx - proj_x).powi(2) + (fy - proj_y).powi(2)).sqrt();
-                                if dist <= half.max(0.75) {
-                                    put_px(&mut rgba, px, py, sc);
+                        svg_stroke_segment(&mut rgba, w, h, x1, y1, x2, y2, half, sc);
+                    }
+                }
+            } else if let Some(rest) = shape.strip_prefix("P:") {
+                let f: Vec<&str> = rest.split('^').collect();
+                if f.len() >= 4 {
+                    let fill_c = (!f[1].eq_ignore_ascii_case("none"))
+                        .then(|| RgbColor::try_from_css(f[1]))
+                        .flatten();
+                    let stroke_c = (!f[2].eq_ignore_ascii_case("none"))
+                        .then(|| RgbColor::try_from_css(f[2]))
+                        .flatten();
+                    let sw = f[3].parse::<f32>().unwrap_or(1.5) * scale_min;
+                    let subpaths = flatten_svg_path(f[0], vb, sx, sy);
+
+                    if let Some(fc) = fill_c {
+                        let (mut min_x, mut min_y, mut max_x, mut max_y) = (w as f32, h as f32, 0.0f32, 0.0f32);
+                        let mut any_poly = false;
+                        for (pts, _) in &subpaths {
+                            if pts.len() >= 3 {
+                                any_poly = true;
+                                for &(px, py) in pts {
+                                    min_x = min_x.min(px);
+                                    min_y = min_y.min(py);
+                                    max_x = max_x.max(px);
+                                    max_y = max_y.max(py);
                                 }
+                            }
+                        }
+                        if any_poly {
+                            let x0 = (min_x.floor() as i32).max(0);
+                            let y0 = (min_y.floor() as i32).max(0);
+                            let x1 = (max_x.ceil() as i32).min(w as i32 - 1);
+                            let y1 = (max_y.ceil() as i32).min(h as i32 - 1);
+                            for py in y0..=y1 {
+                                let fy = py as f32 + 0.5;
+                                for px in x0..=x1 {
+                                    let fx = px as f32 + 0.5;
+                                    let mut inside = false;
+                                    for (pts, _) in &subpaths {
+                                        let n = pts.len();
+                                        if n < 3 {
+                                            continue;
+                                        }
+                                        let mut j = n - 1;
+                                        for i in 0..n {
+                                            let (xi, yi) = pts[i];
+                                            let (xj, yj) = pts[j];
+                                            if ((yi > fy) != (yj > fy))
+                                                && (fx < (xj - xi) * (fy - yi) / (yj - yi) + xi)
+                                            {
+                                                inside = !inside;
+                                            }
+                                            j = i;
+                                        }
+                                    }
+                                    if inside {
+                                        put_px(&mut rgba, px, py, fc);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(sc) = stroke_c
+                        && sw > 0.0
+                    {
+                        let half = (sw * 0.5).max(0.75);
+                        for (pts, closed) in &subpaths {
+                            for win in pts.windows(2) {
+                                svg_stroke_segment(
+                                    &mut rgba, w, h, win[0].0, win[0].1, win[1].0, win[1].1,
+                                    half, sc,
+                                );
+                            }
+                            if *closed && pts.len() >= 2 {
+                                let last = pts[pts.len() - 1];
+                                let first = pts[0];
+                                svg_stroke_segment(
+                                    &mut rgba, w, h, last.0, last.1, first.0, first.1, half, sc,
+                                );
                             }
                         }
                     }
@@ -609,6 +662,277 @@ impl DecodedImage {
     }
 }
 
+fn svg_put_px(buf: &mut [u8], w: u32, h: u32, px: i32, py: i32, c: RgbColor) {
+    if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
+        let idx = ((py as u32 * w + px as u32) * 4) as usize;
+        buf[idx] = c.r;
+        buf[idx + 1] = c.g;
+        buf[idx + 2] = c.b;
+        buf[idx + 3] = 255;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn svg_stroke_segment(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    half: f32,
+    sc: RgbColor,
+) {
+    let min_px = (x1.min(x2) - half - 1.0).floor().max(0.0) as i32;
+    let max_px = (x1.max(x2) + half + 1.0).ceil().min(w as f32 - 1.0) as i32;
+    let min_py = (y1.min(y2) - half - 1.0).floor().max(0.0) as i32;
+    let max_py = (y1.max(y2) + half + 1.0).ceil().min(h as f32 - 1.0) as i32;
+    let vx_l = x2 - x1;
+    let vy_l = y2 - y1;
+    let len2 = vx_l * vx_l + vy_l * vy_l;
+    for py in min_py..=max_py {
+        for px in min_px..=max_px {
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+            let t = if len2 > 0.0001 {
+                (((fx - x1) * vx_l + (fy - y1) * vy_l) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let proj_x = x1 + t * vx_l;
+            let proj_y = y1 + t * vy_l;
+            let dist = ((fx - proj_x).powi(2) + (fy - proj_y).powi(2)).sqrt();
+            if dist <= half {
+                svg_put_px(buf, w, h, px, py, sc);
+            }
+        }
+    }
+}
+
+enum SvgTok {
+    Cmd(char),
+    Num(f32),
+}
+
+fn tokenize_svg_path_d(d: &str) -> Vec<SvgTok> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = d.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_ascii_whitespace() || ch == ',' {
+            i += 1;
+            continue;
+        }
+        if matches!(
+            ch,
+            'M' | 'm' | 'L' | 'l' | 'H' | 'h' | 'V' | 'v' | 'C' | 'c' | 'Q' | 'q' | 'Z' | 'z'
+        ) {
+            out.push(SvgTok::Cmd(ch));
+            i += 1;
+            continue;
+        }
+        if ch == '+' || ch == '-' || ch == '.' || ch.is_ascii_digit() {
+            let start = i;
+            if ch == '+' || ch == '-' {
+                i += 1;
+            }
+            let mut seen_dot = ch == '.';
+            while i < chars.len() {
+                let c = chars[i];
+                if c.is_ascii_digit() {
+                    i += 1;
+                } else if c == '.' && !seen_dot {
+                    seen_dot = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let num_str: String = chars[start..i].iter().collect();
+            if let Ok(v) = num_str.parse::<f32>() {
+                out.push(SvgTok::Num(v));
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn flatten_svg_path(d: &str, vb: (f32, f32, f32, f32), sx: f32, sy: f32) -> Vec<(Vec<(f32, f32)>, bool)> {
+    let toks = tokenize_svg_path_d(d);
+    let mut subpaths: Vec<(Vec<(f32, f32)>, bool)> = Vec::new();
+    let to_px = |x: f32, y: f32| -> (f32, f32) { ((x - vb.0) * sx, (y - vb.1) * sy) };
+
+    let mut cur = (0.0f32, 0.0f32);
+    let mut sub_start = (0.0f32, 0.0f32);
+    let mut cur_cmd = '\0';
+    let mut ti = 0usize;
+
+    let read_num = |toks: &[SvgTok], idx: &mut usize| -> Option<f32> {
+        match toks.get(*idx) {
+            Some(SvgTok::Num(v)) => {
+                *idx += 1;
+                Some(*v)
+            }
+            _ => None,
+        }
+    };
+
+    while ti < toks.len() {
+        if let SvgTok::Cmd(c) = toks[ti] {
+            cur_cmd = c;
+            ti += 1;
+            if c == 'Z' || c == 'z' {
+                if let Some(last) = subpaths.last_mut() {
+                    last.1 = true;
+                }
+                cur = sub_start;
+                continue;
+            }
+        }
+        let Some(next_peek) = toks.get(ti) else {
+            break;
+        };
+        if matches!(next_peek, SvgTok::Cmd(_)) {
+            continue;
+        }
+
+        match cur_cmd {
+            'M' | 'm' => {
+                let (Some(mut x), Some(mut y)) = (read_num(&toks, &mut ti), read_num(&toks, &mut ti))
+                else {
+                    break;
+                };
+                if cur_cmd == 'm' {
+                    x += cur.0;
+                    y += cur.1;
+                }
+                cur = (x, y);
+                sub_start = cur;
+                subpaths.push((vec![to_px(cur.0, cur.1)], false));
+                cur_cmd = if cur_cmd == 'm' { 'l' } else { 'L' };
+            }
+            'L' | 'l' => {
+                let (Some(mut x), Some(mut y)) = (read_num(&toks, &mut ti), read_num(&toks, &mut ti))
+                else {
+                    break;
+                };
+                if cur_cmd == 'l' {
+                    x += cur.0;
+                    y += cur.1;
+                }
+                cur = (x, y);
+                if subpaths.is_empty() {
+                    subpaths.push((Vec::new(), false));
+                }
+                subpaths.last_mut().unwrap().0.push(to_px(cur.0, cur.1));
+            }
+            'H' | 'h' => {
+                let Some(mut x) = read_num(&toks, &mut ti) else {
+                    break;
+                };
+                if cur_cmd == 'h' {
+                    x += cur.0;
+                }
+                cur.0 = x;
+                if subpaths.is_empty() {
+                    subpaths.push((Vec::new(), false));
+                }
+                subpaths.last_mut().unwrap().0.push(to_px(cur.0, cur.1));
+            }
+            'V' | 'v' => {
+                let Some(mut y) = read_num(&toks, &mut ti) else {
+                    break;
+                };
+                if cur_cmd == 'v' {
+                    y += cur.1;
+                }
+                cur.1 = y;
+                if subpaths.is_empty() {
+                    subpaths.push((Vec::new(), false));
+                }
+                subpaths.last_mut().unwrap().0.push(to_px(cur.0, cur.1));
+            }
+            'C' | 'c' => {
+                let (Some(mut x1), Some(mut y1), Some(mut x2), Some(mut y2), Some(mut x), Some(mut y)) = (
+                    read_num(&toks, &mut ti),
+                    read_num(&toks, &mut ti),
+                    read_num(&toks, &mut ti),
+                    read_num(&toks, &mut ti),
+                    read_num(&toks, &mut ti),
+                    read_num(&toks, &mut ti),
+                ) else {
+                    break;
+                };
+                if cur_cmd == 'c' {
+                    x1 += cur.0;
+                    y1 += cur.1;
+                    x2 += cur.0;
+                    y2 += cur.1;
+                    x += cur.0;
+                    y += cur.1;
+                }
+                if subpaths.is_empty() {
+                    subpaths.push((vec![to_px(cur.0, cur.1)], false));
+                }
+                let p0 = cur;
+                let pts = &mut subpaths.last_mut().unwrap().0;
+                for step in 1..=12 {
+                    let t = step as f32 / 12.0;
+                    let mt = 1.0 - t;
+                    let px = mt * mt * mt * p0.0
+                        + 3.0 * mt * mt * t * x1
+                        + 3.0 * mt * t * t * x2
+                        + t * t * t * x;
+                    let py = mt * mt * mt * p0.1
+                        + 3.0 * mt * mt * t * y1
+                        + 3.0 * mt * t * t * y2
+                        + t * t * t * y;
+                    pts.push(to_px(px, py));
+                }
+                cur = (x, y);
+            }
+            'Q' | 'q' => {
+                let (Some(mut x1), Some(mut y1), Some(mut x), Some(mut y)) = (
+                    read_num(&toks, &mut ti),
+                    read_num(&toks, &mut ti),
+                    read_num(&toks, &mut ti),
+                    read_num(&toks, &mut ti),
+                ) else {
+                    break;
+                };
+                if cur_cmd == 'q' {
+                    x1 += cur.0;
+                    y1 += cur.1;
+                    x += cur.0;
+                    y += cur.1;
+                }
+                if subpaths.is_empty() {
+                    subpaths.push((vec![to_px(cur.0, cur.1)], false));
+                }
+                let p0 = cur;
+                let pts = &mut subpaths.last_mut().unwrap().0;
+                for step in 1..=8 {
+                    let t = step as f32 / 8.0;
+                    let mt = 1.0 - t;
+                    let px = mt * mt * p0.0 + 2.0 * mt * t * x1 + t * t * x;
+                    let py = mt * mt * p0.1 + 2.0 * mt * t * y1 + t * t * y;
+                    pts.push(to_px(px, py));
+                }
+                cur = (x, y);
+            }
+            _ => {
+                ti += 1;
+            }
+        }
+    }
+
+    subpaths
+}
+
 /// Linux ortamında PNG, JPEG, GIF ve WebP görsellerini sistemde kurulu `libgdk_pixbuf-2.0.so.0`
 /// kütüphanesini `dlopen` ile çalışma zamanında yükleyerek sıfır crate ve sıfır `-dev`
 /// bağımlılığıyla RGBA piksellerine çözen alt modül:
@@ -791,6 +1115,8 @@ pub struct PaintCommand {
     pub is_password: bool,
     pub is_post_form: bool,
     pub is_multiline: bool,
+    pub is_checked: bool,
+    pub control_value: Option<String>,
     pub border_radius: u32,
     pub has_shadow: bool,
     pub is_bold: bool,
@@ -961,6 +1287,8 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             is_password: b.is_password,
             is_post_form: b.is_post_form,
             is_multiline: b.is_multiline,
+            is_checked: b.is_checked,
+            control_value: b.control_value.clone(),
             border_radius: b.border_radius,
             has_shadow: b.has_shadow,
             is_bold: b.is_bold,
@@ -1004,6 +1332,8 @@ mod tests {
                 is_password: false,
                 is_post_form: false,
                 is_multiline: false,
+                is_checked: false,
+                control_value: None,
                 border_radius: 4,
                 has_shadow: false,
                 is_bold: true,
@@ -1036,6 +1366,8 @@ mod tests {
                 is_password: false,
                 is_post_form: false,
                 is_multiline: false,
+                is_checked: false,
+                control_value: None,
                 border_radius: 8,
                 has_shadow: true,
                 is_bold: true,
@@ -1194,5 +1526,17 @@ mod tests {
         // Köşeye yakın iç piksel (6,6) koyu dikdörtgen renginde (`#0f172a`) olmalı:
         let corner_idx = ((6 * 40 + 6) * 4) as usize;
         assert_eq!(&svg_img.rgba[corner_idx..corner_idx + 4], &[15, 23, 42, 255]);
+
+        // `<path d="...">` üçgen dolgusu + kenar çizgisi rasterizasyonu:
+        let path_img = DecodedImage::from_svg_spec(
+            "svg://w=40&h=40&vb=0,0,40,40|P:M 5 5 L 35 20 L 5 35 Z^#ef4444^#ffffff^2",
+        )
+        .expect("SVG path rasterlestirilmeli");
+        // Üçgen içi (12, 20) kırmızı (#ef4444) dolmalı:
+        let tri_idx = ((20 * 40 + 12) * 4) as usize;
+        assert_eq!(&path_img.rgba[tri_idx..tri_idx + 4], &[239, 68, 68, 255]);
+        // Dış köşe (38, 2) saydam kalmalı:
+        let out_idx = ((2 * 40 + 38) * 4) as usize;
+        assert_eq!(path_img.rgba[out_idx + 3], 0);
     }
 }
