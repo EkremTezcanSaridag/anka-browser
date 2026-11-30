@@ -332,6 +332,46 @@ impl DecodedImage {
                         }
                     }
                 }
+            } else if let Some(rest) = shape.strip_prefix("E:") {
+                let f: Vec<&str> = rest.split('^').collect();
+                if f.len() >= 7 {
+                    let cx = (f[0].parse::<f32>().unwrap_or(0.0) - vb.0) * sx;
+                    let cy = (f[1].parse::<f32>().unwrap_or(0.0) - vb.1) * sy;
+                    let rx = (f[2].parse::<f32>().unwrap_or(10.0) * sx).max(0.5);
+                    let ry = (f[3].parse::<f32>().unwrap_or(6.0) * sy).max(0.5);
+                    let fill_c = (!f[4].eq_ignore_ascii_case("none"))
+                        .then(|| RgbColor::try_from_css(f[4]))
+                        .flatten();
+                    let stroke_c = (!f[5].eq_ignore_ascii_case("none"))
+                        .then(|| RgbColor::try_from_css(f[5]))
+                        .flatten();
+                    let sw = f[6].parse::<f32>().unwrap_or(0.0) * scale_min;
+
+                    let min_px = ((cx - rx).floor() as i32 - 2).max(0);
+                    let max_px = ((cx + rx).ceil() as i32 + 2).min(w as i32 - 1);
+                    let min_py = ((cy - ry).floor() as i32 - 2).max(0);
+                    let max_py = ((cy + ry).ceil() as i32 + 2).min(h as i32 - 1);
+                    let irx = (rx - sw).max(0.01);
+                    let iry = (ry - sw).max(0.01);
+                    for py in min_py..=max_py {
+                        for px in min_px..=max_px {
+                            let dx = px as f32 + 0.5 - cx;
+                            let dy = py as f32 + 0.5 - cy;
+                            let outer = (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry);
+                            if outer <= 1.03 {
+                                let inner = (dx * dx) / (irx * irx) + (dy * dy) / (iry * iry);
+                                if let Some(sc) = stroke_c
+                                    && sw > 0.0
+                                    && inner >= 0.98
+                                {
+                                    put_px(&mut rgba, px, py, sc);
+                                } else if let Some(fc) = fill_c {
+                                    put_px(&mut rgba, px, py, fc);
+                                }
+                            }
+                        }
+                    }
+                }
             } else if let Some(rest) = shape.strip_prefix("L:") {
                 let f: Vec<&str> = rest.split('^').collect();
                 if f.len() >= 6 {
@@ -1125,6 +1165,19 @@ pub struct PaintCommand {
     pub hover_color: Option<RgbColor>,
     pub hover_bg_color: Option<RgbColor>,
     pub bg_gradient: Option<(RgbColor, RgbColor, bool)>,
+    pub is_fixed: bool,
+    pub sticky_top: Option<i32>,
+}
+
+/// `is_fixed` ve `sticky_top` konumlandırmasını dikkate alarak çizim Y koordinatını hesaplar.
+pub fn effective_draw_y(cmd: &PaintCommand, scroll_y: i32) -> i32 {
+    if cmd.is_fixed {
+        cmd.y as i32
+    } else if let Some(st) = cmd.sticky_top {
+        (cmd.y as i32 - scroll_y).max(st)
+    } else {
+        cmd.y as i32 - scroll_y
+    }
 }
 
 /// CSS `linear-gradient(...)` ifadesinden baslangıç/bitiş renklerini ve yönünü (`true` = dikey) çözer.
@@ -1297,6 +1350,8 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             hover_color,
             hover_bg_color,
             bg_gradient,
+            is_fixed: b.is_fixed,
+            sticky_top: b.sticky_top,
         });
     }
 
@@ -1343,6 +1398,8 @@ mod tests {
                 font_family: None,
                 hover_color: None,
                 hover_bg_color: None,
+                is_fixed: false,
+                sticky_top: None,
             },
             LayoutBox {
                 tag: "h1".to_string(),
@@ -1377,6 +1434,8 @@ mod tests {
                 font_family: None,
                 hover_color: None,
                 hover_bg_color: None,
+                is_fixed: false,
+                sticky_top: None,
             },
         ];
 
@@ -1538,5 +1597,95 @@ mod tests {
         // Dış köşe (38, 2) saydam kalmalı:
         let out_idx = ((2 * 40 + 38) * 4) as usize;
         assert_eq!(path_img.rgba[out_idx + 3], 0);
+    }
+
+    #[test]
+    fn test_v042_svg_ellipse_polygon_ve_effective_draw_y() {
+        let svg_img = DecodedImage::from_svg_spec(
+            "svg://w=40&h=40&vb=0,0,40,40|E:20^20^14^8^#2563eb^#ffffff^2;P:M 2 35 L 38 35^none^#ef4444^2",
+        )
+        .expect("SVG ellipse ve polyline rasterlestirilmeli");
+        let center_idx = ((20 * 40 + 20) * 4) as usize;
+        assert_eq!(&svg_img.rgba[center_idx..center_idx + 4], &[37, 99, 235, 255]);
+        let poly_idx = ((35 * 40 + 20) * 4) as usize;
+        assert_eq!(&svg_img.rgba[poly_idx..poly_idx + 4], &[239, 68, 68, 255]);
+
+        let cmds = build_display_list(&[
+            LayoutBox {
+                tag: "div".to_string(),
+                text: "Sabit".to_string(),
+                x: 0,
+                y: 24,
+                width: 100,
+                height: 30,
+                color: "#000000".to_string(),
+                bg_color: None,
+                border_color: None,
+                font_size: 14,
+                padding: 0,
+                text_align: "left".to_string(),
+                href: None,
+                image_src: None,
+                onclick: None,
+                input_name: None,
+                form_action: None,
+                is_submit: false,
+                is_password: false,
+                is_post_form: false,
+                is_multiline: false,
+                is_checked: false,
+                control_value: None,
+                border_radius: 0,
+                has_shadow: false,
+                is_bold: false,
+                is_italic: false,
+                z_index: 50,
+                opacity_pct: 100,
+                font_family: None,
+                hover_color: None,
+                hover_bg_color: None,
+                is_fixed: true,
+                sticky_top: None,
+            },
+            LayoutBox {
+                tag: "div".to_string(),
+                text: "Yapiskan".to_string(),
+                x: 0,
+                y: 200,
+                width: 100,
+                height: 30,
+                color: "#000000".to_string(),
+                bg_color: None,
+                border_color: None,
+                font_size: 14,
+                padding: 0,
+                text_align: "left".to_string(),
+                href: None,
+                image_src: None,
+                onclick: None,
+                input_name: None,
+                form_action: None,
+                is_submit: false,
+                is_password: false,
+                is_post_form: false,
+                is_multiline: false,
+                is_checked: false,
+                control_value: None,
+                border_radius: 0,
+                has_shadow: false,
+                is_bold: false,
+                is_italic: false,
+                z_index: 40,
+                opacity_pct: 100,
+                font_family: None,
+                hover_color: None,
+                hover_bg_color: None,
+                is_fixed: false,
+                sticky_top: Some(12),
+            },
+        ]);
+        assert_eq!(effective_draw_y(&cmds[1], 300), 24);
+        assert_eq!(effective_draw_y(&cmds[0], 50), 150);
+        assert_eq!(effective_draw_y(&cmds[0], 250), 12);
     }
 }

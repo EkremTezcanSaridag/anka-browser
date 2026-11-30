@@ -869,6 +869,21 @@ impl BrowserState {
         &self.active().current_url
     }
 
+    /// Aktif sekme adresine göre adres çubuğunda gösterilecek güvenlik rozetini ve durum sınıfını döndürür.
+    pub fn security_badge(&self) -> (&'static str, &'static str) {
+        let url = self.active().current_url.trim().to_ascii_lowercase();
+        if url.starts_with("https://") {
+            ("🔒 HTTPS", "safe")
+        } else if url.is_empty()
+            || url.starts_with("http://anka.local")
+            || url.starts_with("about:")
+        {
+            ("⌂ Yerel", "local")
+        } else {
+            ("⚠ HTTP", "insecure")
+        }
+    }
+
     pub fn scroll_y(&self) -> i32 {
         self.active().scroll_y
     }
@@ -957,8 +972,8 @@ impl BrowserState {
     pub fn window_title(&self) -> String {
         let tab_info = format!("[Sekme {}/{}]", self.active_tab + 1, self.tabs.len());
         match &self.active().page.page_title {
-            Some(t) => format!("{t} {tab_info} — Anka Browser v0.4.1"),
-            None => format!("Anka Browser v0.4.1 {tab_info} — Telek Engine"),
+            Some(t) => format!("{t} {tab_info} — Anka Browser v0.4.2"),
+            None => format!("Anka Browser v0.4.2 {tab_info} — Telek Engine"),
         }
     }
 
@@ -1102,8 +1117,16 @@ impl BrowserState {
     }
 
     pub fn close_active_tab(&mut self) {
+        let _ = self.close_tab_at(self.active_tab);
+    }
+
+    /// Belirtilen indeksteki sekmeyi kapatır; tek sekme kaldıysa güvenli başlangıç sayfasına döner.
+    pub fn close_tab_at(&mut self, index: usize) -> bool {
+        if index >= self.tabs.len() {
+            return false;
+        }
         let kapatilan = {
-            let tab = self.active();
+            let tab = &self.tabs[index];
             if !tab.current_url.is_empty()
                 && (self.tabs.len() > 1 || tab.current_url != "http://anka.local/hosgeldiniz")
             {
@@ -1127,12 +1150,17 @@ impl BrowserState {
 
         if self.tabs.len() <= 1 {
             self.navigate("http://anka.local/hosgeldiniz", false);
-            return;
+            return true;
         }
-        self.tabs.remove(self.active_tab);
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
+        self.tabs.remove(index);
+        if self.active_tab == index {
+            if self.active_tab >= self.tabs.len() {
+                self.active_tab = self.tabs.len() - 1;
+            }
+        } else if self.active_tab > index {
+            self.active_tab -= 1;
         }
+        true
     }
 
     /// Kapatılan son sekmeyi geçmişi, kaydırma konumu ve yakınlaştırma oranıyla geri açar (`Ctrl+Shift+T`).
@@ -1723,6 +1751,21 @@ impl BrowserState {
         tab.scroll_y = (tab.scroll_y + delta_y).max(0);
     }
 
+    pub fn max_scroll_y(&self, visible_h: i32) -> i32 {
+        (self.content_height() - visible_h.max(200)).max(0)
+    }
+
+    pub fn clamp_scroll(&mut self, visible_h: i32) {
+        let max_y = self.max_scroll_y(visible_h);
+        let tab = self.active_mut();
+        tab.scroll_y = tab.scroll_y.clamp(0, max_y);
+    }
+
+    pub fn scroll_by_clamped(&mut self, delta_y: i32, visible_h: i32) {
+        self.scroll_by(delta_y);
+        self.clamp_scroll(visible_h);
+    }
+
     pub fn content_height(&self) -> i32 {
         self.active()
             .page
@@ -1739,13 +1782,12 @@ impl BrowserState {
     }
 
     pub fn scroll_end(&mut self, visible_h: i32) {
-        let max_s = (self.content_height() - visible_h.max(200)).max(0);
-        self.active_mut().scroll_y = max_s;
+        self.active_mut().scroll_y = self.max_scroll_y(visible_h);
     }
 
     pub fn scroll_page(&mut self, visible_h: i32, up: bool) {
         let step = ((visible_h.max(200) * 85) / 100).max(160);
-        self.scroll_by(if up { -step } else { step });
+        self.scroll_by_clamped(if up { -step } else { step }, visible_h);
     }
 
     /// Aktif ve arka plan sekmelerindeki asenkron JS zamanlayıcılarını (`setTimeout` / `fetch`)
@@ -1824,7 +1866,7 @@ impl BrowserState {
         for komut in tab.page.display_list.iter().rev() {
             let draw_x = komut.x as i32 + 4;
             let draw_right = draw_x + komut.width as i32;
-            let draw_y = komut.y as i32 - tab.scroll_y;
+            let draw_y = anka_paint::effective_draw_y(komut, tab.scroll_y);
             let draw_bottom = draw_y + komut.height as i32;
 
             if lx >= draw_x && lx <= draw_right && ly >= draw_y && ly <= draw_bottom {
@@ -2008,10 +2050,12 @@ impl BrowserState {
         let Some(cmd) = tab.page.display_list.get(cmd_idx) else {
             return;
         };
-        let match_y = cmd.y as i32;
-        let visible_h = (480 * 100) / tab.zoom_percent.max(50) as i32;
-        if match_y < tab.scroll_y || match_y + 24 > tab.scroll_y + visible_h {
-            tab.scroll_y = (match_y - visible_h / 4).max(0);
+        if !cmd.is_fixed {
+            let match_y = cmd.y as i32;
+            let visible_h = (480 * 100) / tab.zoom_percent.max(50) as i32;
+            if match_y < tab.scroll_y || match_y + 24 > tab.scroll_y + visible_h {
+                tab.scroll_y = (match_y - visible_h / 4).max(0);
+            }
         }
     }
 
@@ -2210,7 +2254,7 @@ impl BrowserState {
             }
             let draw_x = komut.x as i32 + 4;
             let draw_right = draw_x + komut.width as i32;
-            let draw_y = komut.y as i32 - tab.scroll_y;
+            let draw_y = anka_paint::effective_draw_y(komut, tab.scroll_y);
             let draw_bottom = draw_y + komut.height as i32;
             (lx >= draw_x && lx <= draw_right && ly >= draw_y && ly <= draw_bottom).then_some(idx)
         })
@@ -2311,7 +2355,7 @@ impl BrowserState {
         for (idx, komut) in tab.page.display_list.iter().enumerate().rev() {
             let draw_x = komut.x as i32 + 4;
             let draw_right = draw_x + komut.width as i32;
-            let draw_y = komut.y as i32 - tab.scroll_y;
+            let draw_y = anka_paint::effective_draw_y(komut, tab.scroll_y);
             let draw_bottom = draw_y + komut.height as i32;
 
             if lx >= draw_x && lx <= draw_right && ly >= draw_y && ly <= draw_bottom {
@@ -2756,7 +2800,7 @@ mod tests {
             state
                 .display_list()
                 .iter()
-                .any(|b| b.text.contains("Anka JS v0.4.1 baslatildi"))
+                .any(|b| b.text.contains("Anka JS v0.4.2 baslatildi"))
         );
 
         // view-source: sayfanin ham HTML kaynağını satır numaralarıyla göstermeli:
@@ -3296,15 +3340,15 @@ mod tests {
     #[test]
     fn test_v041_ozellik_vitrin_ve_svg_hover_kontrol() {
         let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 900);
-        assert!(state.window_title().contains("Anka Browser v0.4.1"));
+        assert!(state.window_title().contains("Anka Browser v0.4.2"));
 
         // `fetch("http://anka.local/durum-json")` + `JSON.parse` + `for` dongusu calismis olmali:
         assert!(state.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.4.1") && c.text.contains("CSS Tablo+SVG Path")
+            c.text.contains("Telek v0.4.2") && c.text.contains("CSS Tablo+SVG Path")
         }));
 
         // `[data-rol="rozet"]`, gradient, monospace ve `<svg>` bulunmali:
-        assert!(state.display_list().iter().any(|c| c.text == "v0.4.1"));
+        assert!(state.display_list().iter().any(|c| c.text == "v0.4.2"));
         assert!(state.display_list().iter().any(|c| c.bg_gradient.is_some()));
         assert!(
             state
@@ -3583,5 +3627,96 @@ mod tests {
         );
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn test_v042_sekme_kapatma_guvenlik_rozeti_fixed_sticky_ve_js_form() {
+        let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 860);
+        assert_eq!(state.security_badge(), ("⌂ Yerel", "local"));
+
+        state.new_tab("https://example.com");
+        state.new_tab("http://example.com");
+        assert_eq!(state.tabs.len(), 3);
+        assert_eq!(state.security_badge(), ("⚠ HTTP", "insecure"));
+
+        assert!(state.close_tab_at(0));
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.active_tab, 1);
+        assert!(state.switch_tab(0));
+        assert_eq!(state.security_badge(), ("🔒 HTTPS", "safe"));
+
+        // Sabit başlık (`position: fixed`) kaydırmadan sonra da aynı ekranda tıklanabilir kalmalı + canlı JS `.checked`/`.value`:
+        let html = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+            "<html><head><title>v042 Test</title><style>",
+            ".sabit { position: fixed; top: 0; left: 400px; z-index: 60; background: #0f172a; padding: 6px; }",
+            ".sabit a { color: #ffffff; }",
+            ".uzun { min-height: 600px; background: #f8fafc; }",
+            "</style></head><body>",
+            "<div class=\"uzun\"><p id=\"durum\">Bekliyor</p>",
+            "<input id=\"kutu\" type=\"checkbox\" checked>",
+            "<select id=\"secim\"><option value=\"a\" selected>A</option><option value=\"b\">B</option></select>",
+            "<button onclick=\"guncelle()\">Uygula</button>",
+            "</div>",
+            "<p>Sayfa Sonu</p>",
+            "<div class=\"sabit\"><a href=\"http://anka.local/gecmis\">SabitLink</a></div>",
+            "<script>",
+            "function guncelle() {",
+            "  let k = document.getElementById(\"kutu\");",
+            "  let s = document.getElementById(\"secim\");",
+            "  k.checked = false;",
+            "  s.value = \"b\";",
+            "  document.getElementById(\"durum\").innerText = k.checked + \"|\" + s.value;",
+            "}",
+            "</script></body></html>"
+        );
+        let loaded = state
+            .active_mut()
+            .worker
+            .load_html("http://anka.local/v042-test", html, 860, true);
+        state.active_mut().current_url = "http://anka.local/v042-test".to_string();
+        state.active_mut().page = loaded;
+
+        state.scroll_by_clamped(260, 200);
+        assert!(state.scroll_y() > 0);
+        assert!(state.scroll_y() <= state.max_scroll_y(200));
+
+        let fixed_link = state
+            .display_list()
+            .iter()
+            .find(|c| c.text == "SabitLink")
+            .unwrap()
+            .clone();
+        assert!(fixed_link.is_fixed);
+        let draw_y = anka_paint::effective_draw_y(&fixed_link, state.scroll_y());
+        match state.click_at(fixed_link.x as i32 + 12, draw_y + 8) {
+            ClickAction::Navigate(u) => assert_eq!(u, "http://anka.local/gecmis"),
+            other => panic!("Sabit link tiklanmaliydi, alinan: {other:?}"),
+        }
+
+        // Geri gelince JS buton tıklaması canlı `.checked`/`.value` güncellemeli:
+        let loaded2 = state
+            .active_mut()
+            .worker
+            .load_html("http://anka.local/v042-test", html, 860, true);
+        state.active_mut().current_url = "http://anka.local/v042-test".to_string();
+        state.active_mut().page = loaded2;
+        state.scroll_home();
+        let js_btn = state
+            .display_list()
+            .iter()
+            .find(|c| c.onclick.is_some())
+            .unwrap()
+            .clone();
+        assert_eq!(
+            state.click_at(js_btn.x as i32 + 10, js_btn.y as i32 + 8),
+            ClickAction::Redraw
+        );
+        assert!(
+            state
+                .display_list()
+                .iter()
+                .any(|c| c.text.contains("false|b"))
+        );
     }
 }

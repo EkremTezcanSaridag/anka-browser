@@ -248,7 +248,7 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             ("0".to_string(), String::new())
         };
         out.push_str(&format!(
-            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             cmd.x,
             cmd.y,
             cmd.width,
@@ -282,6 +282,8 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             encode_opt_grad(cmd.bg_gradient),
             u8::from(cmd.is_checked),
             encode_opt_str_hex(cmd.control_value.as_deref()),
+            u8::from(cmd.is_fixed),
+            cmd.sticky_top.map_or_else(|| "-".to_string(), |s| s.to_string()),
         ));
     }
     for cookie in &snap.set_cookies {
@@ -413,6 +415,8 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
             bg_gradient: p.get(31).and_then(|s| decode_opt_grad(s)),
             is_checked: p.get(32).is_some_and(|s| *s == "1"),
             control_value: p.get(33).and_then(|s| decode_opt_str_hex(s)),
+            is_fixed: p.get(34).is_some_and(|s| *s == "1"),
+            sticky_top: p.get(35).and_then(|s| (*s != "-").then(|| s.parse::<i32>().ok()).flatten()),
         });
     }
 
@@ -1287,7 +1291,7 @@ mod tests {
         let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
 
         assert!(dec.display_list.iter().any(|c| {
-            c.text.contains("Telek v0.4.1")
+            c.text.contains("Telek v0.4.2")
                 && c.text.contains("JS Dizi+Dongu+JSON")
                 && c.text.contains("CSS Tablo+SVG Path")
         }));
@@ -1310,5 +1314,37 @@ mod tests {
         let svg_img = svg_cmd.image.as_ref().expect("SVG pikselleri tasinmali");
         assert_eq!(svg_img.width, 36);
         assert_eq!(svg_img.height, 36);
+    }
+
+    #[test]
+    fn test_v042_ipc_fixed_ve_sticky_tasima() {
+        let mut worker = WorkerState::new();
+        let html = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+            "<html><head><style>",
+            ".sabit { position: fixed; top: 0; left: 8px; }",
+            ".yapiskan { position: sticky; top: 14px; }",
+            "</style></head><body>",
+            "<div class=\"sabit\"><p>SabitIPC</p></div>",
+            "<div class=\"yapiskan\"><p>YapiskanIPC</p></div>",
+            "</body></html>"
+        );
+        let load_req = format!(
+            "LOAD_HTML\t860\t1\t{}\t{}\n",
+            encode_hex(b"http://anka.local/ipc-v042"),
+            encode_hex(html.as_bytes())
+        );
+        let snap = worker.process_request_line(&load_req).unwrap();
+        let wire = serialize_snapshot(&snap);
+        let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
+
+        let fixed = dec.display_list.iter().find(|c| c.text == "SabitIPC").unwrap();
+        assert!(fixed.is_fixed);
+        let sticky = dec
+            .display_list
+            .iter()
+            .find(|c| c.text == "YapiskanIPC")
+            .unwrap();
+        assert_eq!(sticky.sticky_top, Some(14));
     }
 }
