@@ -526,12 +526,47 @@ impl JsRuntime {
             "value" => {
                 let val = self
                     .with_target_node_mut(dom, target_id, |n| {
+                        if matches!(&n.node_type, NodeType::Element(t) if t.eq_ignore_ascii_case("select"))
+                        {
+                            fn read_sel(node: &DomNode) -> Option<String> {
+                                if let NodeType::Element(t) = &node.node_type
+                                    && t.eq_ignore_ascii_case("option")
+                                    && node.get_attribute("selected").is_some()
+                                {
+                                    return Some(
+                                        node.get_attribute("value")
+                                            .map(str::to_string)
+                                            .unwrap_or_else(|| node.get_text().trim().to_string()),
+                                    );
+                                }
+                                node.children.iter().find_map(read_sel)
+                            }
+                            fn read_first(node: &DomNode) -> Option<String> {
+                                if let NodeType::Element(t) = &node.node_type
+                                    && t.eq_ignore_ascii_case("option")
+                                {
+                                    return Some(
+                                        node.get_attribute("value")
+                                            .map(str::to_string)
+                                            .unwrap_or_else(|| node.get_text().trim().to_string()),
+                                    );
+                                }
+                                node.children.iter().find_map(read_first)
+                            }
+                            return read_sel(n).or_else(|| read_first(n)).unwrap_or_default();
+                        }
                         n.get_attribute("value")
                             .map(str::to_string)
                             .unwrap_or_else(|| n.get_text())
                     })
                     .unwrap_or_default();
                 Some(JsValue::Str(val))
+            }
+            "checked" => {
+                let is_chk = self
+                    .with_target_node_mut(dom, target_id, |n| n.get_attribute("checked").is_some())
+                    .unwrap_or(false);
+                Some(JsValue::Bool(is_chk))
             }
             _ => None,
         }
@@ -873,7 +908,27 @@ impl JsRuntime {
                 return val;
             }
 
-            // `.value = ...` (`<input>` veya `<textarea>` değerini canlı güncelle)
+            // `.checked = ...` (`<input type="checkbox|radio">` işaretini canlı güncelle)
+            if let (Some(Token::Dot), Some(Token::Ident(prop)), Some(Token::Eq)) = (
+                tokens.get(*pos),
+                tokens.get(*pos + 1),
+                tokens.get(*pos + 2),
+            ) && prop == "checked"
+            {
+                *pos += 3;
+                let val = self.eval_expr(tokens, pos, dom, steps);
+                let is_chk = val.is_truthy();
+                self.with_target_node_mut(dom, &target_id, |node| {
+                    if is_chk {
+                        node.set_attribute("checked", "checked");
+                    } else {
+                        node.remove_attribute("checked");
+                    }
+                });
+                return JsValue::Bool(is_chk);
+            }
+
+            // `.value = ...` (`<input>`, `<textarea>` veya `<select>` değerini canlı güncelle)
             if let (Some(Token::Dot), Some(Token::Ident(prop)), Some(Token::Eq)) = (
                 tokens.get(*pos),
                 tokens.get(*pos + 1),
@@ -888,6 +943,28 @@ impl JsRuntime {
                     if matches!(&node.node_type, NodeType::Element(t) if t.eq_ignore_ascii_case("textarea"))
                     {
                         node.set_text(&val_text);
+                    } else if matches!(&node.node_type, NodeType::Element(t) if t.eq_ignore_ascii_case("select"))
+                    {
+                        fn set_selected(n: &mut DomNode, target: &str) {
+                            if let NodeType::Element(t) = &n.node_type
+                                && t.eq_ignore_ascii_case("option")
+                            {
+                                let opt_val = n
+                                    .get_attribute("value")
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| n.get_text().trim().to_string());
+                                if opt_val == target || n.get_text().trim() == target {
+                                    n.set_attribute("selected", "selected");
+                                } else {
+                                    n.remove_attribute("selected");
+                                }
+                                return;
+                            }
+                            for ch in &mut n.children {
+                                set_selected(ch, target);
+                            }
+                        }
+                        set_selected(node, &val_text);
                     }
                 });
                 return val;
@@ -2374,5 +2451,35 @@ mod tests {
             dom.find_by_id_mut("sonuc").unwrap().get_text(),
             "0|false|true|true|8"
         );
+    }
+
+    #[test]
+    fn test_v042_dom_checked_ve_select_value() {
+        let mut dom = parse_html(concat!(
+            "<body>",
+            "<input id=\"onay\" type=\"checkbox\" checked>",
+            "<select id=\"dil\"><option value=\"tr\" selected>Turkce</option><option value=\"en\">English</option></select>",
+            "<p id=\"cikti\"></p>",
+            "</body>"
+        ));
+        let mut js = JsRuntime::new();
+
+        js.eval(
+            r##"
+            let chk = document.getElementById("onay");
+            let sel = document.getElementById("dil");
+            let ilk = chk.checked + "|" + sel.value;
+            chk.checked = false;
+            sel.value = "en";
+            document.getElementById("cikti").innerText = ilk + "->" + chk.checked + "|" + sel.value;
+            "##,
+            &mut dom,
+        );
+
+        assert_eq!(
+            dom.find_by_id_mut("cikti").unwrap().get_text(),
+            "true|tr->false|en"
+        );
+        assert_eq!(dom.find_by_id_mut("onay").unwrap().get_attribute("checked"), None);
     }
 }

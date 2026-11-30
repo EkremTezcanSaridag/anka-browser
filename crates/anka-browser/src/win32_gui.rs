@@ -113,7 +113,9 @@ const ID_BTN_ZOOM_OUT: usize = 118;
 const ID_BTN_ZOOM_RESET: usize = 119;
 const ID_BTN_ZOOM_IN: usize = 120;
 const ID_BTN_MENU: usize = 121;
+const ID_BTN_SEC_BADGE: usize = 122;
 const ID_BTN_TAB_BASE: usize = 200;
+const ID_BTN_TAB_CLOSE_BASE: usize = 220;
 const MAX_TAB_SLOTS: usize = 5;
 
 const ID_CTX_OPEN_TAB: usize = 301;
@@ -481,8 +483,9 @@ fn win32_open_file_with_dialog(hwnd: HWND) {
 
 struct PencereDurumu {
     tab_buttons: [usize; MAX_TAB_SLOTS],
+    tab_close_buttons: [usize; MAX_TAB_SLOTS],
     btn_new_tab: usize,
-    btn_close_tab: usize,
+    btn_sec_badge: usize,
     btn_bookmark_toggle: usize,
     btn_shield: usize,
     btn_zoom_out: usize,
@@ -538,12 +541,15 @@ fn pencereyi_yenile(hwnd: HWND, st: &PencereDurumu) {
     let wide_shield = to_wide(&st.state.shield_button_label());
     let wide_zoom = to_wide(&format!("%{}", st.state.zoom_percent()));
     let wide_find_info = to_wide(&st.state.find_status_text());
+    let (sec_text, _) = st.state.security_badge();
+    let wide_sec = to_wide(sec_text);
     let find_show = if st.state.is_find_open() { 5 } else { 0 };
 
     unsafe {
         SetWindowTextW(url_edit, wide_url.as_ptr());
         SetWindowTextW(hwnd, wide_title.as_ptr());
         for &(btn_ptr, label_w) in &[
+            (st.btn_sec_badge, wide_sec.as_ptr()),
             (st.btn_bookmark_toggle, wide_bm.as_ptr()),
             (st.btn_shield, wide_shield.as_ptr()),
             (st.btn_zoom_reset, wide_zoom.as_ptr()),
@@ -576,26 +582,41 @@ fn pencereyi_yenile(hwnd: HWND, st: &PencereDurumu) {
             }
         }
         let tab_w = 148;
-        for (idx, &btn_ptr) in st.tab_buttons.iter().enumerate() {
+        let show_close_x = st.state.tabs.len() > 1;
+        for (idx, (&btn_ptr, &close_ptr)) in st
+            .tab_buttons
+            .iter()
+            .zip(st.tab_close_buttons.iter())
+            .enumerate()
+        {
+            let tab_x = 8 + (idx as i32 * (tab_w + 4));
+            let main_w = if show_close_x { tab_w - 22 } else { tab_w };
             if btn_ptr != 0 {
                 let btn_hwnd = btn_ptr as HWND;
                 if idx < st.state.tabs.len() {
                     let lbl = to_wide(&st.state.tab_label(idx));
                     SetWindowTextW(btn_hwnd, lbl.as_ptr());
-                    MoveWindow(btn_hwnd, 8 + (idx as i32 * (tab_w + 4)), 6, tab_w, 32, 1);
+                    MoveWindow(btn_hwnd, tab_x, 6, main_w, 32, 1);
                     ShowWindow(btn_hwnd, 5); // SW_SHOW
                     InvalidateRect(btn_hwnd, null(), 0);
                 } else {
                     ShowWindow(btn_hwnd, 0); // SW_HIDE
                 }
             }
+            if close_ptr != 0 {
+                let close_hwnd = close_ptr as HWND;
+                if idx < st.state.tabs.len() && show_close_x {
+                    MoveWindow(close_hwnd, tab_x + main_w, 6, 22, 32, 1);
+                    ShowWindow(close_hwnd, 5); // SW_SHOW
+                    InvalidateRect(close_hwnd, null(), 0);
+                } else {
+                    ShowWindow(close_hwnd, 0); // SW_HIDE
+                }
+            }
         }
         let next_tab_x = 8 + (st.state.tabs.len() as i32 * (tab_w + 4));
         if st.btn_new_tab != 0 {
             MoveWindow(st.btn_new_tab as HWND, next_tab_x + 2, 8, 28, 26, 1);
-        }
-        if st.btn_close_tab != 0 {
-            MoveWindow(st.btn_close_tab as HWND, next_tab_x + 34, 8, 28, 26, 1);
         }
         InvalidateRect(hwnd, null(), 1);
     }
@@ -669,7 +690,7 @@ fn win32_execute_menu_cmd(
 unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
     let ctl_id = dis.ctl_id as usize;
     let is_pressed = (dis.item_state & ODS_SELECTED) != 0;
-    let (active_tab_idx, bookmarked, shield_on) = DURUM
+    let (active_tab_idx, bookmarked, shield_on, sec_kind) = DURUM
         .lock()
         .ok()
         .and_then(|g| {
@@ -678,10 +699,11 @@ unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
                     st.state.active_tab,
                     st.state.is_current_bookmarked(),
                     st.state.shield_enabled,
+                    st.state.security_badge().1,
                 )
             })
         })
-        .unwrap_or((0, false, true));
+        .unwrap_or((0, false, true, "local"));
 
     let mut rc = dis.rc_item;
     let hdc = dis.h_dc;
@@ -689,15 +711,35 @@ unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
     let text_w = to_wide(&text_str);
 
     let is_tab = (ID_BTN_TAB_BASE..ID_BTN_TAB_BASE + MAX_TAB_SLOTS).contains(&ctl_id);
-    let is_active_tab = is_tab && (ctl_id - ID_BTN_TAB_BASE) == active_tab_idx;
-    let is_tab_action = ctl_id == ID_BTN_NEW_TAB || ctl_id == ID_BTN_CLOSE_TAB;
+    let is_tab_close =
+        (ID_BTN_TAB_CLOSE_BASE..ID_BTN_TAB_CLOSE_BASE + MAX_TAB_SLOTS).contains(&ctl_id);
+    let is_active_tab = (is_tab && (ctl_id - ID_BTN_TAB_BASE) == active_tab_idx)
+        || (is_tab_close && (ctl_id - ID_BTN_TAB_CLOSE_BASE) == active_tab_idx);
+    let is_tab_action = ctl_id == ID_BTN_NEW_TAB;
 
-    let backdrop_c = if is_tab || is_tab_action {
+    let backdrop_c = if is_tab || is_tab_close || is_tab_action {
         rgb(226, 232, 240)
     } else {
         rgb(255, 255, 255)
     };
-    let (fill_c, border_c, fg_c, rad) = if is_active_tab {
+    let (fill_c, border_c, fg_c, rad) = if is_tab_close {
+        (
+            if is_active_tab {
+                rgb(255, 255, 255)
+            } else if is_pressed {
+                rgb(254, 226, 226)
+            } else {
+                rgb(226, 232, 240)
+            },
+            None,
+            if is_pressed {
+                rgb(220, 38, 38)
+            } else {
+                rgb(100, 116, 139)
+            },
+            6,
+        )
+    } else if is_active_tab {
         (rgb(255, 255, 255), Some(rgb(203, 213, 225)), rgb(15, 23, 42), 10)
     } else if is_tab {
         (
@@ -713,6 +755,12 @@ unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
             rgb(51, 65, 85),
             14,
         )
+    } else if ctl_id == ID_BTN_SEC_BADGE {
+        match sec_kind {
+            "safe" => (rgb(236, 253, 245), Some(rgb(167, 243, 208)), rgb(6, 95, 70), 14),
+            "local" => (rgb(239, 246, 255), Some(rgb(191, 219, 254)), rgb(30, 64, 175), 14),
+            _ => (rgb(254, 243, 199), Some(rgb(253, 230, 138)), rgb(146, 64, 14), 14),
+        }
     } else if ctl_id == ID_BTN_SHIELD {
         if shield_on {
             (rgb(236, 253, 245), Some(rgb(167, 243, 208)), rgb(6, 95, 70), 14)
@@ -757,9 +805,9 @@ unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
 
         if is_active_tab {
             let accent = RECT {
-                left: rc.left + 6,
+                left: if is_tab_close { rc.left } else { rc.left + 6 },
                 top: rc.top + 1,
-                right: rc.right - 6,
+                right: if is_tab_close { rc.right - 4 } else { rc.right - 6 },
                 bottom: rc.top + 3,
             };
             let ac_br = CreateSolidBrush(rgb(37, 99, 235));
@@ -854,7 +902,8 @@ unsafe extern "system" fn wnd_proc(
 
                 // 1. SATIR: Modern Sekme Şeridi (Y = 6..38)
                 let mut tab_buttons = [0usize; MAX_TAB_SLOTS];
-                for (idx, slot) in tab_buttons.iter_mut().enumerate() {
+                let mut tab_close_buttons = [0usize; MAX_TAB_SLOTS];
+                for idx in 0..MAX_TAB_SLOTS {
                     let tab_btn = CreateWindowExW(
                         0,
                         to_wide("BUTTON").as_ptr(),
@@ -862,7 +911,7 @@ unsafe extern "system" fn wnd_proc(
                         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                         8 + (idx as i32 * 152),
                         6,
-                        148,
+                        126,
                         32,
                         hwnd,
                         (ID_BTN_TAB_BASE + idx) as HMENU,
@@ -870,7 +919,24 @@ unsafe extern "system" fn wnd_proc(
                         null_mut(),
                     );
                     SendMessageW(tab_btn, WM_SETFONT, ui_font as WPARAM, 1);
-                    *slot = tab_btn as usize;
+                    tab_buttons[idx] = tab_btn as usize;
+
+                    let close_btn = CreateWindowExW(
+                        0,
+                        to_wide("BUTTON").as_ptr(),
+                        to_wide("×").as_ptr(),
+                        WS_CHILD | BS_OWNERDRAW,
+                        8 + (idx as i32 * 152) + 126,
+                        6,
+                        22,
+                        32,
+                        hwnd,
+                        (ID_BTN_TAB_CLOSE_BASE + idx) as HMENU,
+                        hinst,
+                        null_mut(),
+                    );
+                    SendMessageW(close_btn, WM_SETFONT, ui_font as WPARAM, 1);
+                    tab_close_buttons[idx] = close_btn as usize;
                 }
 
                 let btn_new_tab = CreateWindowExW(
@@ -888,22 +954,6 @@ unsafe extern "system" fn wnd_proc(
                     null_mut(),
                 );
                 SendMessageW(btn_new_tab, WM_SETFONT, ui_font as WPARAM, 1);
-
-                let btn_close_tab = CreateWindowExW(
-                    0,
-                    to_wide("BUTTON").as_ptr(),
-                    to_wide("✕").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                    194,
-                    8,
-                    28,
-                    26,
-                    hwnd,
-                    ID_BTN_CLOSE_TAB as HMENU,
-                    hinst,
-                    null_mut(),
-                );
-                SendMessageW(btn_close_tab, WM_SETFONT, ui_font as WPARAM, 1);
 
                 // 2. SATIR: Modern Omnibox ve Gezinme Çubuğu (Y = 42..72)
                 let btn_back = CreateWindowExW(
@@ -970,15 +1020,31 @@ unsafe extern "system" fn wnd_proc(
                 );
                 SendMessageW(btn_home, WM_SETFONT, ui_font as WPARAM, 1);
 
+                let btn_sec_badge = CreateWindowExW(
+                    0,
+                    to_wide("BUTTON").as_ptr(),
+                    to_wide("⌂ Yerel").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                    154,
+                    42,
+                    74,
+                    28,
+                    hwnd,
+                    ID_BTN_SEC_BADGE as HMENU,
+                    hinst,
+                    null_mut(),
+                );
+                SendMessageW(btn_sec_badge, WM_SETFONT, ui_font as WPARAM, 1);
+
                 // Adres Çubuğu (Omnibox)
                 let url_edit = CreateWindowExW(
                     0,
                     to_wide("EDIT").as_ptr(),
                     to_wide("http://anka.local/hosgeldiniz").as_ptr(),
                     WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
-                    156,
+                    232,
                     42,
-                    520,
+                    444,
                     28,
                     hwnd,
                     ID_URL_EDIT as HMENU,
@@ -1200,8 +1266,9 @@ unsafe extern "system" fn wnd_proc(
                     && let Some(st) = guard.as_mut()
                 {
                     st.tab_buttons = tab_buttons;
+                    st.tab_close_buttons = tab_close_buttons;
                     st.btn_new_tab = btn_new_tab as usize;
-                    st.btn_close_tab = btn_close_tab as usize;
+                    st.btn_sec_badge = btn_sec_badge as usize;
                     st.btn_bookmark_toggle = btn_bookmark_toggle as usize;
                     st.btn_shield = btn_shield as usize;
                     st.btn_zoom_out = btn_zoom_out as usize;
@@ -1251,9 +1318,12 @@ unsafe extern "system" fn wnd_proc(
                     if width > 240 {
                         let _ = st.state.set_viewport_width(width as u32);
                     }
-                    let edit_w = (width - 156 - 308).max(120);
-                    MoveWindow(st.url_edit as HWND, 156, 42, edit_w, 28, 1);
-                    let rx = 156 + edit_w + 6;
+                    if st.btn_sec_badge != 0 {
+                        MoveWindow(st.btn_sec_badge as HWND, 154, 42, 74, 28, 1);
+                    }
+                    let edit_w = (width - 232 - 314).max(120);
+                    MoveWindow(st.url_edit as HWND, 232, 42, edit_w, 28, 1);
+                    let rx = 232 + edit_w + 6;
                     MoveWindow(st.btn_go as HWND, rx, 42, 32, 28, 1);
                     MoveWindow(st.btn_bookmark_toggle as HWND, rx + 36, 42, 32, 28, 1);
                     MoveWindow(st.btn_shield as HWND, rx + 72, 42, 94, 28, 1);
@@ -1421,6 +1491,15 @@ unsafe extern "system" fn wnd_proc(
                     if let Ok(mut guard) = DURUM.lock()
                         && let Some(st) = guard.as_mut()
                         && st.state.switch_tab(tab_idx)
+                    {
+                        pencereyi_yenile(hwnd, st);
+                    }
+                }
+                id if (ID_BTN_TAB_CLOSE_BASE..ID_BTN_TAB_CLOSE_BASE + MAX_TAB_SLOTS).contains(&id) => {
+                    let tab_idx = id - ID_BTN_TAB_CLOSE_BASE;
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                        && st.state.close_tab_at(tab_idx)
                     {
                         pencereyi_yenile(hwnd, st);
                     }
@@ -1729,10 +1808,21 @@ unsafe extern "system" fn wnd_proc(
                 }
                 return 0;
             }
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 900,
+                bottom: 600,
+            };
+            unsafe {
+                GetClientRect(hwnd, &mut rc);
+            }
             if let Ok(mut guard) = DURUM.lock()
                 && let Some(st) = guard.as_mut()
             {
-                st.state.scroll_by(-(delta / 3));
+                let visible_h = (rc.bottom - top_canvas_offset(&st.state) - STATUS_HEIGHT).max(200);
+                let zoom_vh = ((visible_h * 100) / st.state.zoom_percent().max(50) as i32).max(200);
+                st.state.scroll_by_clamped(-(delta / 3), zoom_vh);
             }
             unsafe {
                 InvalidateRect(hwnd, null(), 1);
@@ -1934,11 +2024,14 @@ unsafe extern "system" fn wnd_proc(
                         SetTextColor(hdc, rgb(eff_fg.r, eff_fg.g, eff_fg.b));
 
                         let draw_x = scale_px(komut.x as i32 + 8, zoom);
-                        let draw_y = canvas_top + scale_px(komut.y as i32 - scroll_y, zoom);
+                        let draw_y =
+                            canvas_top + scale_px(anka_paint::effective_draw_y(komut, scroll_y), zoom);
                         let scaled_w = scale_px(komut.width as i32, zoom).max(1);
                         let scaled_h = scale_px(komut.height as i32, zoom).max(1);
 
-                        if draw_y >= canvas_top && draw_y < client.bottom - STATUS_HEIGHT - 12 {
+                        if draw_y + scaled_h >= canvas_top
+                            && draw_y < client.bottom - STATUS_HEIGHT - 12
+                        {
                             let pad_x = scale_px(4, zoom).max(2);
                             let pad_y = scale_px(2, zoom).max(1);
                             let box_rect = RECT {
@@ -2100,6 +2193,35 @@ unsafe extern "system" fn wnd_proc(
                             // Eğer kutunun CSS çerçevesi (`border`) varsa veya odaklı `<input>` ise çiz!
                             let is_focused_input = komut.input_name.is_some()
                                 && st.state.focused_input() == komut.input_name.as_deref();
+                            if is_focused_input {
+                                let halo_rect = RECT {
+                                    left: box_rect.left - 2,
+                                    top: box_rect.top - 2,
+                                    right: box_rect.right + 2,
+                                    bottom: box_rect.bottom + 2,
+                                };
+                                if rad_dia > 0 {
+                                    let halo_pen = CreatePen(PS_SOLID, 2, rgb(147, 197, 253));
+                                    let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                                    let old_p = SelectObject(hdc, halo_pen);
+                                    RoundRect(
+                                        hdc,
+                                        halo_rect.left,
+                                        halo_rect.top,
+                                        halo_rect.right,
+                                        halo_rect.bottom,
+                                        rad_dia + 4,
+                                        rad_dia + 4,
+                                    );
+                                    SelectObject(hdc, old_p);
+                                    SelectObject(hdc, old_b);
+                                    DeleteObject(halo_pen);
+                                } else {
+                                    let halo_brush = CreateSolidBrush(rgb(147, 197, 253));
+                                    FrameRect(hdc, &halo_rect, halo_brush);
+                                    DeleteObject(halo_brush as HGDIOBJ);
+                                }
+                            }
                             if is_focused_input || komut.border_color.is_some() {
                                 let (border_c, pen_w) = if is_focused_input {
                                     (rgb(37, 99, 235), 2)
@@ -2318,8 +2440,9 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
     if let Ok(mut guard) = DURUM.lock() {
         *guard = Some(PencereDurumu {
             tab_buttons: [0usize; MAX_TAB_SLOTS],
+            tab_close_buttons: [0usize; MAX_TAB_SLOTS],
             btn_new_tab: 0,
-            btn_close_tab: 0,
+            btn_sec_badge: 0,
             btn_bookmark_toggle: 0,
             btn_shield: 0,
             btn_zoom_out: 0,
@@ -2555,13 +2678,15 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                     {
                         let visible_h = (rc.bottom - top_canvas_offset(&st.state) - STATUS_HEIGHT)
                             .max(200);
+                        let zoom_vh = ((visible_h * 100) / st.state.zoom_percent().max(50) as i32)
+                            .max(200);
                         match msg.wParam {
-                            VK_UP => st.state.scroll_by(-48),
-                            VK_DOWN => st.state.scroll_by(48),
-                            VK_PRIOR => st.state.scroll_page(visible_h, true),
-                            VK_NEXT => st.state.scroll_page(visible_h, false),
+                            VK_UP => st.state.scroll_by_clamped(-48, zoom_vh),
+                            VK_DOWN => st.state.scroll_by_clamped(48, zoom_vh),
+                            VK_PRIOR => st.state.scroll_page(zoom_vh, true),
+                            VK_NEXT => st.state.scroll_page(zoom_vh, false),
                             VK_HOME => st.state.scroll_home(),
-                            VK_END => st.state.scroll_end(visible_h),
+                            VK_END => st.state.scroll_end(zoom_vh),
                             _ => {}
                         }
                         InvalidateRect(hwnd, null(), 0);

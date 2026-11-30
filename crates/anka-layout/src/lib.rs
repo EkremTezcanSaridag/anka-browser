@@ -77,6 +77,8 @@ pub struct LayoutBox {
     pub font_family: Option<String>,
     pub hover_color: Option<String>,
     pub hover_bg_color: Option<String>,
+    pub is_fixed: bool,
+    pub sticky_top: Option<i32>,
 }
 
 /// CSS `line-height` ölçüsü (`px` veya yazı boyutuna göre çarpan x100):
@@ -172,6 +174,7 @@ struct ResolvedStyle {
     width: Option<SizeSpec>,
     max_width: Option<SizeSpec>,
     height: Option<SizeSpec>,
+    min_height: Option<SizeSpec>,
     max_height: Option<SizeSpec>,
     display: String,
     grid_template_columns: Option<String>,
@@ -216,6 +219,7 @@ impl Default for ResolvedStyle {
             width: None,
             max_width: None,
             height: None,
+            min_height: None,
             max_height: None,
             display: "block".to_string(),
             grid_template_columns: None,
@@ -239,6 +243,8 @@ struct AncestorInfo {
     id: Option<String>,
     classes: Vec<String>,
     attrs: Vec<(String, String)>,
+    child_pos: usize,
+    sibling_count: usize,
 }
 
 /// Ağaçta yukarıdan aşağıya inerken ebeveyn etiketlerden miras alınan bağlam bilgisi:
@@ -262,6 +268,9 @@ struct NodeContext {
     viewport_width: u32,
     current_style: ResolvedStyle,
     ancestors: Vec<AncestorInfo>,
+    /// Ebeveyn elementin doğrudan çocukları arasında 1-tabanlı öğe konumu ve toplam kardeş sayısı
+    current_child_pos: usize,
+    current_sibling_count: usize,
     /// Üst kapsayıcı (örn: `.kart` veya `#duyuru`) zaten arka plan/çerçeve çizdiyse çocuk metinler tekrar çerçeve çizmez!
     container_painted_bg: bool,
     /// Ebeveyn düğümün doğrudan çocukları arasında inline HTML öğesi (`<a>`, `<b>`, `<span>`...) var mı?
@@ -352,14 +361,54 @@ pub fn selector_part_specificity(part: &str) -> (u16, u16, u16) {
     (id_cnt, cls_cnt, tag_cnt)
 }
 
+fn nth_child_matches(spec: &str, pos: usize) -> bool {
+    let s = spec.trim().to_lowercase();
+    if s == "odd" {
+        return pos % 2 == 1;
+    }
+    if s == "even" {
+        return pos.is_multiple_of(2);
+    }
+    if let Ok(exact) = s.parse::<usize>() {
+        return exact > 0 && pos == exact;
+    }
+    let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Some((a_str, b_str)) = clean.split_once('n') {
+        let a: i32 = match a_str {
+            "" | "+" => 1,
+            "-" => -1,
+            v => match v.parse() {
+                Ok(n) => n,
+                Err(_) => return false,
+            },
+        };
+        let b: i32 = if b_str.is_empty() {
+            0
+        } else {
+            match b_str.parse() {
+                Ok(n) => n,
+                Err(_) => return false,
+            }
+        };
+        let diff = pos as i32 - b;
+        if a == 0 {
+            return diff == 0;
+        }
+        return diff % a == 0 && diff / a >= 0;
+    }
+    false
+}
+
 fn single_selector_matches_opts(
     token: &str,
     tag: &str,
     id: Option<&str>,
     classes: &[String],
     attrs: &[(String, String)],
+    sibling_pos: (usize, usize),
     allow_hover: bool,
 ) -> bool {
+    let (child_pos, sibling_count) = sibling_pos;
     // 1. Öznitelik seçicilerini (`[attr]`, `[attr="val"]`, `^=`, `$=`, `*=`) ayır:
     let mut base_buf = String::with_capacity(token.len());
     let mut attr_clauses: Vec<&str> = Vec::new();
@@ -375,16 +424,24 @@ fn single_selector_matches_opts(
     }
     base_buf.push_str(rest);
 
-    // 2. Sözde sınıf (`:link`, `:visited`, `:hover`) kontrolü:
-    let base = if let Some((b, pseudo)) = base_buf.split_once(':') {
-        match pseudo {
-            "link" | "visited" => b,
-            "hover" if allow_hover => b,
-            _ => return false,
+    // 2. Sözde sınıf (`:link`, `:visited`, `:hover`, `:first-child`, `:last-child`, `:nth-child(...)`) kontrolü:
+    let mut colon_parts = base_buf.split(':');
+    let base = colon_parts.next().unwrap_or("");
+    for pseudo in colon_parts {
+        let ok = match pseudo {
+            "link" | "visited" => true,
+            "hover" => allow_hover,
+            "first-child" => child_pos == 1,
+            "last-child" => sibling_count > 0 && child_pos == sibling_count,
+            p if p.starts_with("nth-child(") && p.ends_with(')') => {
+                nth_child_matches(&p["nth-child(".len()..p.len() - 1], child_pos)
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
         }
-    } else {
-        base_buf.as_str()
-    };
+    }
 
     if base.is_empty() && attr_clauses.is_empty() {
         return false;
@@ -438,12 +495,15 @@ fn attr_clause_matches(clause: &str, attrs: &[(String, String)]) -> bool {
     attrs.iter().any(|(k, _)| k == &key)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn selector_part_matches_with_attrs(
     part: &str,
     tag: &str,
     id: Option<&str>,
     classes: &[String],
     attrs: &[(String, String)],
+    child_pos: usize,
+    sibling_count: usize,
     ancestors: &[AncestorInfo],
     allow_hover: bool,
 ) -> bool {
@@ -453,7 +513,15 @@ fn selector_part_matches_with_attrs(
         return false;
     };
     if last == ">"
-        || !single_selector_matches_opts(last, tag, id, classes, attrs, allow_hover)
+        || !single_selector_matches_opts(
+            last,
+            tag,
+            id,
+            classes,
+            attrs,
+            (child_pos, sibling_count),
+            allow_hover,
+        )
     {
         return false;
     }
@@ -476,6 +544,7 @@ fn selector_part_matches_with_attrs(
                 parent.id.as_deref(),
                 &parent.classes,
                 &parent.attrs,
+                (parent.child_pos, parent.sibling_count),
                 allow_hover,
             ) {
                 return false;
@@ -491,6 +560,7 @@ fn selector_part_matches_with_attrs(
                     anc.id.as_deref(),
                     &anc.classes,
                     &anc.attrs,
+                    (anc.child_pos, anc.sibling_count),
                     allow_hover,
                 ) {
                     matched = true;
@@ -517,7 +587,9 @@ fn selector_matches_with_ancestors(
         .split(',')
         .map(str::trim)
         .filter(|part| !part.is_empty())
-        .any(|part| selector_part_matches_with_attrs(part, tag, id, classes, &[], ancestors, false))
+        .any(|part| {
+            selector_part_matches_with_attrs(part, tag, id, classes, &[], 1, 1, ancestors, false)
+        })
 }
 
 /// Bir CSS seçicisinin (`h1`, `.kart`, `#baslik`, `div.kart`, `h1, h2`)
@@ -731,8 +803,34 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             let clean = lower.strip_suffix("!important").unwrap_or(&lower).trim();
             if matches!(clean, "transparent" | "none" | "initial" | "unset") {
                 style.bg_color = None;
-            } else {
+            } else if clean.contains("linear-gradient(") {
                 style.bg_color = Some(trimmed.to_string());
+            } else {
+                let first_color = trimmed
+                    .split_whitespace()
+                    .find(|tok| {
+                        let t = tok.trim_end_matches(';');
+                        let tl = t.to_lowercase();
+                        !tl.starts_with("url(")
+                            && !matches!(
+                                tl.as_str(),
+                                "no-repeat"
+                                    | "repeat"
+                                    | "repeat-x"
+                                    | "repeat-y"
+                                    | "center"
+                                    | "top"
+                                    | "bottom"
+                                    | "left"
+                                    | "right"
+                                    | "cover"
+                                    | "contain"
+                                    | "fixed"
+                                    | "!important"
+                            )
+                    })
+                    .unwrap_or(trimmed);
+                style.bg_color = Some(first_color.to_string());
             }
         }
         "border" | "border-color" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
@@ -765,12 +863,8 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
         "position" => {
             let v = decl.value.trim().to_lowercase();
             let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
-            if matches!(clean, "static" | "relative" | "absolute" | "fixed") {
-                style.position = if clean == "fixed" {
-                    "absolute".to_string()
-                } else {
-                    clean.to_string()
-                };
+            if matches!(clean, "static" | "relative" | "absolute" | "fixed" | "sticky") {
+                style.position = clean.to_string();
             }
         }
         "top" => style.top = parse_signed_px(&decl.value),
@@ -851,6 +945,7 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
         "width" => style.width = SizeSpec::parse(&decl.value),
         "max-width" => style.max_width = SizeSpec::parse(&decl.value),
         "height" => style.height = SizeSpec::parse(&decl.value),
+        "min-height" => style.min_height = SizeSpec::parse(&decl.value),
         "max-height" => style.max_height = SizeSpec::parse(&decl.value),
         "display" => style.display = decl.value.trim().to_lowercase(),
         "grid-template-columns" => style.grid_template_columns = Some(decl.value.trim().to_string()),
@@ -1018,6 +1113,33 @@ fn resolve_element_style(
     rules: &[CssRule],
     viewport_width: u32,
 ) -> ResolvedStyle {
+    resolve_element_style_pos(
+        tag,
+        id,
+        classes,
+        attrs,
+        1,
+        1,
+        ancestors,
+        inline_decls,
+        rules,
+        viewport_width,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_element_style_pos(
+    tag: &str,
+    id: Option<&str>,
+    classes: &[String],
+    attrs: &[(String, String)],
+    child_pos: usize,
+    sibling_count: usize,
+    ancestors: &[AncestorInfo],
+    inline_decls: &[Declaration],
+    rules: &[CssRule],
+    viewport_width: u32,
+) -> ResolvedStyle {
     let mut style = ResolvedStyle {
         font_size: match tag {
             "h1" => 32,
@@ -1047,12 +1169,31 @@ fn resolve_element_style(
 
         for part in rule.selector.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             if part.contains(":hover") {
-                if selector_part_matches_with_attrs(part, tag, id, classes, attrs, ancestors, true) {
+                if selector_part_matches_with_attrs(
+                    part,
+                    tag,
+                    id,
+                    classes,
+                    attrs,
+                    child_pos,
+                    sibling_count,
+                    ancestors,
+                    true,
+                ) {
                     let spec = selector_part_specificity(part);
                     best_hover = Some(best_hover.map_or(spec, |prev| prev.max(spec)));
                 }
-            } else if selector_part_matches_with_attrs(part, tag, id, classes, attrs, ancestors, false)
-            {
+            } else if selector_part_matches_with_attrs(
+                part,
+                tag,
+                id,
+                classes,
+                attrs,
+                child_pos,
+                sibling_count,
+                ancestors,
+                false,
+            ) {
                 let spec = selector_part_specificity(part);
                 best_normal = Some(best_normal.map_or(spec, |prev| prev.max(spec)));
             }
@@ -1188,6 +1329,8 @@ pub fn resolve_body_background_for_viewport(
         id: None,
         classes: Vec::new(),
         attrs: Vec::new(),
+        child_pos: 1,
+        sibling_count: 1,
     }];
     if let Some(body) = find_body_node(root) {
         let own = extract_own_attrs(body);
@@ -1384,6 +1527,8 @@ fn layout_node(
                     font_family: None,
                     hover_color: None,
                     hover_bg_color: None,
+                    is_fixed: false,
+                    sticky_top: None,
                 });
 
                 *inline_x += box_w + 10;
@@ -1443,6 +1588,8 @@ fn layout_node(
                     font_family: None,
                     hover_color: None,
                     hover_bg_color: None,
+                    is_fixed: false,
+                    sticky_top: None,
                 });
                 *current_y += 18;
                 return;
@@ -1492,6 +1639,8 @@ fn layout_node(
                     font_family: None,
                     hover_color: None,
                     hover_bg_color: None,
+                    is_fixed: false,
+                    sticky_top: None,
                 });
                 *inline_x += svg_w + 10;
                 *last_inline_height = (*last_inline_height).max(svg_h);
@@ -1580,6 +1729,8 @@ fn layout_node(
                     font_family: None,
                     hover_color: None,
                     hover_bg_color: None,
+                    is_fixed: false,
+                    sticky_top: None,
                 });
 
                 *current_y += img_h + 14;
@@ -1656,6 +1807,8 @@ fn layout_node(
                         font_family: None,
                         hover_color: None,
                         hover_bg_color: None,
+                        is_fixed: false,
+                        sticky_top: None,
                     });
                     *inline_x += box_size + 8;
                     *last_inline_height = (*last_inline_height).max(box_size + 4);
@@ -1749,6 +1902,8 @@ fn layout_node(
                     font_family: None,
                     hover_color: None,
                     hover_bg_color: None,
+                    is_fixed: false,
+                    sticky_top: None,
                 });
 
                 *inline_x += box_w + 10;
@@ -1827,6 +1982,8 @@ fn layout_node(
                     font_family: None,
                     hover_color: None,
                     hover_bg_color: None,
+                    is_fixed: false,
+                    sticky_top: None,
                 });
 
                 *current_y += box_h + 12;
@@ -1834,12 +1991,16 @@ fn layout_node(
             }
 
             // Elementin kendi doğrudan CSS özelliklerini (`display`, `position`, `line-height`, `z-index`, `margin`) çöz:
+            let elem_pos = ctx.current_child_pos.max(1);
+            let sib_count = ctx.current_sibling_count.max(1);
             let own = extract_own_attrs(node);
-            let mut own_style = resolve_element_style(
+            let mut own_style = resolve_element_style_pos(
                 tag_name,
                 own.id.as_deref(),
                 &own.classes,
                 &own.attrs,
+                elem_pos,
+                sib_count,
                 &ctx.ancestors,
                 &own.inline_decls,
                 rules,
@@ -1849,7 +2010,10 @@ fn layout_node(
                 return;
             }
 
-            let is_abs = own_style.position == "absolute";
+            let is_fixed = own_style.position == "fixed";
+            let is_sticky = own_style.position == "sticky";
+            let sticky_base_top = is_sticky.then(|| own_style.top.unwrap_or(0));
+            let is_abs = own_style.position == "absolute" || is_fixed;
             let is_rel = own_style.position == "relative";
             let is_inline_tag = (is_inline_html_tag(tag_name) && own_style.display != "block")
                 || own_style.display == "inline-block"
@@ -1882,6 +2046,8 @@ fn layout_node(
                 id: own.id,
                 classes: own.classes,
                 attrs: own.attrs,
+                child_pos: elem_pos,
+                sibling_count: sib_count,
             });
             if let Some(href_val) = node.get_attribute("href") {
                 next_ctx.href = Some(href_val.to_string());
@@ -1940,6 +2106,10 @@ fn layout_node(
 
             let eff_z = if own_style.z_index != 0 {
                 own_style.z_index
+            } else if is_fixed {
+                50
+            } else if is_sticky {
+                40
             } else {
                 ctx.inherited_z_index
             };
@@ -1959,12 +2129,16 @@ fn layout_node(
             };
 
             let elem_box_start = boxes.len();
-            let anchor = ctx.containing_block.unwrap_or((16, 16, avail_width, 400));
+            let anchor = if is_fixed {
+                (0, 0, ctx.viewport_width.max(120), 600)
+            } else {
+                ctx.containing_block.unwrap_or((16, 16, avail_width, 400))
+            };
             let box_avail_w = effective_box_width(
                 if is_abs { anchor.2.max(60) } else { avail_width },
                 &own_style,
             );
-            let flow_base_x = if is_abs {
+            let flow_base_x = if is_fixed || is_abs {
                 anchor.0
             } else if !is_inline_tag && own_style.margin_auto_x && box_avail_w < avail_width {
                 base_x + (avail_width - box_avail_w) / 2
@@ -2039,6 +2213,8 @@ fn layout_node(
                 let mut row_start_y = *flow_y;
                 next_ctx.current_style = own_style.clone();
 
+                let grid_sibs = flex_items.len().max(1);
+                let mut grid_pos = 0usize;
                 for (row_idx, row_items) in flex_items.chunks(col_count).enumerate() {
                     if row_idx > 0 {
                         row_start_y += gap;
@@ -2046,13 +2222,17 @@ fn layout_node(
                     let mut col_x = flow_base_x;
                     let mut max_bottom_y = row_start_y;
                     for (col_idx, item) in row_items.iter().enumerate() {
+                        grid_pos += 1;
+                        let mut item_ctx = next_ctx.clone();
+                        item_ctx.current_child_pos = grid_pos;
+                        item_ctx.current_sibling_count = grid_sibs;
                         let cw = col_widths[col_idx];
                         let mut col_y = row_start_y;
                         let mut col_inline_x = col_x;
                         let mut col_inline_h = 0;
                         layout_node(
                             item,
-                            &next_ctx,
+                            &item_ctx,
                             rules,
                             image_sizes,
                             col_x,
@@ -2125,8 +2305,12 @@ fn layout_node(
                 let mut max_bottom_y = start_y;
                 next_ctx.current_style = own_style.clone();
 
+                let flex_sibs = flex_items.len().max(1);
                 let mut col_x = flow_base_x;
                 for (idx, item) in flex_items.iter().enumerate() {
+                    let mut item_ctx = next_ctx.clone();
+                    item_ctx.current_child_pos = idx + 1;
+                    item_ctx.current_sibling_count = flex_sibs;
                     let cw = if fixed_sum > 0 && flex_count > 0 && fixed_sum < usable_w {
                         child_explicit_w[idx].unwrap_or(flex_col_w)
                     } else {
@@ -2138,7 +2322,7 @@ fn layout_node(
 
                     layout_node(
                         item,
-                        &next_ctx,
+                        &item_ctx,
                         rules,
                         image_sizes,
                         col_x,
@@ -2206,6 +2390,8 @@ fn layout_node(
                     font_family: own_style.font_family.clone(),
                     hover_color: own_style.hover_color.clone(),
                     hover_bg_color: own_style.hover_bg_color.clone(),
+                    is_fixed: false,
+                    sticky_top: None,
                 });
 
                 next_ctx.container_painted_bg = true;
@@ -2216,10 +2402,23 @@ fn layout_node(
                 let mut inner_inline_x = inner_x;
                 let mut inner_inline_h = 0;
 
+                let child_sibs = node
+                    .children
+                    .iter()
+                    .filter(|c| matches!(c.node_type, NodeType::Element(_)))
+                    .count()
+                    .max(1);
+                let mut child_pos = 0usize;
                 for child in &node.children {
+                    let mut child_ctx = next_ctx.clone();
+                    if matches!(child.node_type, NodeType::Element(_)) {
+                        child_pos += 1;
+                        child_ctx.current_child_pos = child_pos;
+                        child_ctx.current_sibling_count = child_sibs;
+                    }
                     layout_node(
                         child,
-                        &next_ctx,
+                        &child_ctx,
                         rules,
                         image_sizes,
                         inner_x,
@@ -2240,6 +2439,9 @@ fn layout_node(
                     .saturating_sub(box_start_y)
                     .saturating_add(pad_b)
                     .max(pad_t + pad_b + 16);
+                if let Some(min_h_spec) = own_style.min_height {
+                    total_h = total_h.max(min_h_spec.resolve(anchor.3).max(pad_t + pad_b + 12));
+                }
                 if let Some(h_spec) = own_style.height {
                     total_h = h_spec.resolve(anchor.3).max(pad_t + pad_b + 12);
                 }
@@ -2253,11 +2455,25 @@ fn layout_node(
                 *flow_y = box_start_y + total_h + own_style.margin_bottom.max(12);
             } else {
                 // 3. Normal blok / inline element çocukları
+                let block_start_y = *flow_y;
                 next_ctx.current_style = own_style.clone();
+                let child_sibs = node
+                    .children
+                    .iter()
+                    .filter(|c| matches!(c.node_type, NodeType::Element(_)))
+                    .count()
+                    .max(1);
+                let mut child_pos = 0usize;
                 for child in &node.children {
+                    let mut child_ctx = next_ctx.clone();
+                    if matches!(child.node_type, NodeType::Element(_)) {
+                        child_pos += 1;
+                        child_ctx.current_child_pos = child_pos;
+                        child_ctx.current_sibling_count = child_sibs;
+                    }
                     layout_node(
                         child,
-                        &next_ctx,
+                        &child_ctx,
                         rules,
                         image_sizes,
                         flow_base_x,
@@ -2273,6 +2489,19 @@ fn layout_node(
                     *flow_y += *flow_inline_h + 12;
                     *flow_inline_x = flow_base_x;
                     *flow_inline_h = 0;
+                }
+                if !is_inline_tag
+                    && let Some(min_h_spec) = own_style.min_height
+                {
+                    let min_end = block_start_y + min_h_spec.resolve(anchor.3);
+                    if *flow_y < min_end {
+                        *flow_y = min_end;
+                    }
+                }
+                if !is_inline_tag
+                    && let Some(h_spec) = own_style.height
+                {
+                    *flow_y = block_start_y + h_spec.resolve(anchor.3);
                 }
                 if !is_inline_tag && !is_abs && own_style.margin_bottom > 0 {
                     *flow_y += own_style.margin_bottom;
@@ -2291,6 +2520,23 @@ fn layout_node(
                 shift_boxes_slice(&mut boxes[elem_box_start..], dx, dy);
             } else if is_abs {
                 finalize_absolute_slice(&mut boxes[elem_box_start..], anchor, &own_style);
+            }
+
+            if is_fixed {
+                for b in &mut boxes[elem_box_start..] {
+                    b.is_fixed = true;
+                    b.sticky_top = None;
+                }
+            } else if let Some(base_sticky) = sticky_base_top
+                && elem_box_start < boxes.len()
+            {
+                let origin_y = boxes[elem_box_start..].iter().map(|b| b.y).min().unwrap_or(0);
+                for b in &mut boxes[elem_box_start..] {
+                    if !b.is_fixed && b.sticky_top.is_none() {
+                        let offset = b.y.saturating_sub(origin_y) as i32;
+                        b.sticky_top = Some(base_sticky + offset);
+                    }
+                }
             }
         }
 
@@ -2412,6 +2658,8 @@ fn layout_node(
                         font_family: style.font_family.clone(),
                         hover_color: style.hover_color.clone(),
                         hover_bg_color: style.hover_bg_color.clone(),
+                        is_fixed: false,
+                        sticky_top: None,
                     });
 
                     *inline_x += item_w + row_gap;
@@ -2484,6 +2732,8 @@ fn layout_node(
                     font_family: style.font_family.clone(),
                     hover_color: None,
                     hover_bg_color: None,
+                    is_fixed: false,
+                    sticky_top: None,
                 });
                 *current_y += pad;
             }
@@ -2544,6 +2794,8 @@ fn layout_node(
                     } else {
                         style.hover_bg_color.clone()
                     },
+                    is_fixed: false,
+                    sticky_top: None,
                 });
 
                 if idx + 1 < line_count {
@@ -2595,6 +2847,45 @@ fn collect_svg_shapes(node: &DomNode, out: &mut Vec<String>) {
                 let stroke = sanitize_svg_token(node.get_attribute("stroke").unwrap_or("#0f172a"));
                 let sw = node.get_attribute("stroke-width").unwrap_or("2").trim();
                 out.push(format!("L:{x1}^{y1}^{x2}^{y2}^{stroke}^{sw}"));
+            }
+            "ellipse" => {
+                let cx = node.get_attribute("cx").unwrap_or("0").trim();
+                let cy = node.get_attribute("cy").unwrap_or("0").trim();
+                let rx = node.get_attribute("rx").unwrap_or("12").trim();
+                let ry = node.get_attribute("ry").unwrap_or("8").trim();
+                let fill = sanitize_svg_token(node.get_attribute("fill").unwrap_or("#1d4ed8"));
+                let stroke = sanitize_svg_token(node.get_attribute("stroke").unwrap_or("none"));
+                let sw = node.get_attribute("stroke-width").unwrap_or("0").trim();
+                out.push(format!("E:{cx}^{cy}^{rx}^{ry}^{fill}^{stroke}^{sw}"));
+            }
+            "polygon" | "polyline" => {
+                if let Some(pts_raw) = node.get_attribute("points") {
+                    let nums: Vec<&str> = pts_raw
+                        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let mut path_d = String::new();
+                    for pair in nums.as_chunks::<2>().0 {
+                        if path_d.is_empty() {
+                            path_d.push_str(&format!("M {} {}", pair[0], pair[1]));
+                        } else {
+                            path_d.push_str(&format!(" L {} {}", pair[0], pair[1]));
+                        }
+                    }
+                    if tag == "polygon" && !path_d.is_empty() {
+                        path_d.push_str(" Z");
+                    }
+                    if !path_d.is_empty() {
+                        let def_fill = if tag == "polyline" { "none" } else { "#0f172a" };
+                        let def_stroke = if tag == "polyline" { "#0f172a" } else { "none" };
+                        let fill =
+                            sanitize_svg_token(node.get_attribute("fill").unwrap_or(def_fill));
+                        let stroke =
+                            sanitize_svg_token(node.get_attribute("stroke").unwrap_or(def_stroke));
+                        let sw = node.get_attribute("stroke-width").unwrap_or("1.5").trim();
+                        out.push(format!("P:{path_d}^{fill}^{stroke}^{sw}"));
+                    }
+                }
             }
             "path" => {
                 if let Some(d_raw) = node.get_attribute("d") {
@@ -2668,13 +2959,25 @@ fn build_svg_spec(node: &DomNode, avail_width: u32) -> (u32, u32, String) {
     (w, h, spec)
 }
 
-fn collect_table_rows<'a>(node: &'a DomNode, out: &mut Vec<&'a DomNode>) {
+fn collect_table_rows<'a>(
+    node: &'a DomNode,
+    section_tag: Option<&'a str>,
+    out: &mut Vec<(&'a DomNode, Option<&'a str>, usize, usize)>,
+) {
+    let direct_trs: Vec<&'a DomNode> = node
+        .children
+        .iter()
+        .filter(|ch| matches!(&ch.node_type, NodeType::Element(t) if t == "tr"))
+        .collect();
+    let tr_sibs = direct_trs.len().max(1);
+    let mut tr_pos = 0usize;
     for ch in &node.children {
         if let NodeType::Element(tag) = &ch.node_type {
             if tag == "tr" {
-                out.push(ch);
+                tr_pos += 1;
+                out.push((ch, section_tag, tr_pos, tr_sibs));
             } else if matches!(tag.as_str(), "thead" | "tbody" | "tfoot") {
-                collect_table_rows(ch, out);
+                collect_table_rows(ch, Some(tag.as_str()), out);
             }
         }
     }
@@ -2801,14 +3104,14 @@ fn layout_table_element(
     }
 
     let mut row_nodes = Vec::new();
-    collect_table_rows(node, &mut row_nodes);
+    collect_table_rows(node, None, &mut row_nodes);
     if row_nodes.is_empty() {
         return;
     }
 
     let rows_cells: Vec<Vec<(&DomNode, usize)>> = row_nodes
         .iter()
-        .map(|tr| {
+        .map(|(tr, _, _, _)| {
             tr.children
                 .iter()
                 .filter_map(|ch| {
@@ -2857,32 +3160,50 @@ fn layout_table_element(
 
     let mut row_start_y = *flow_y;
     for (r_idx, row) in rows_cells.iter().enumerate() {
-        let tr_node = row_nodes[r_idx];
+        let (tr_node, section_opt, tr_pos, tr_sibs) = row_nodes[r_idx];
         let tr_own = extract_own_attrs(tr_node);
-        let tr_style = resolve_element_style(
+        let mut tr_ancestors = row_ctx.ancestors.clone();
+        if let Some(sec_tag) = section_opt {
+            tr_ancestors.push(AncestorInfo {
+                tag: sec_tag.to_string(),
+                id: None,
+                classes: Vec::new(),
+                attrs: Vec::new(),
+                child_pos: 1,
+                sibling_count: 1,
+            });
+        }
+        let tr_style = resolve_element_style_pos(
             "tr",
             tr_own.id.as_deref(),
             &tr_own.classes,
             &tr_own.attrs,
-            &row_ctx.ancestors,
+            tr_pos,
+            tr_sibs,
+            &tr_ancestors,
             &tr_own.inline_decls,
             rules,
             row_ctx.viewport_width,
         );
         let mut cell_parent_ctx = row_ctx.clone();
+        cell_parent_ctx.ancestors = tr_ancestors;
         cell_parent_ctx.ancestors.push(AncestorInfo {
             tag: "tr".to_string(),
             id: tr_own.id.clone(),
             classes: tr_own.classes.clone(),
             attrs: tr_own.attrs.clone(),
+            child_pos: tr_pos,
+            sibling_count: tr_sibs,
         });
 
         let mut col_idx = 0usize;
         let mut cell_x = flow_base_x;
         let mut max_bottom_y = row_start_y;
         let mut row_cell_box_indices: Vec<usize> = Vec::new();
+        let cell_sibs = row.len().max(1);
 
-        for &(cell, span) in row {
+        for (cell_idx, &(cell, span)) in row.iter().enumerate() {
+            let cell_pos = cell_idx + 1;
             if col_idx >= col_count {
                 break;
             }
@@ -2897,11 +3218,13 @@ fn layout_table_element(
                 _ => "td",
             };
             let cell_own = extract_own_attrs(cell);
-            let mut cell_style = resolve_element_style(
+            let mut cell_style = resolve_element_style_pos(
                 cell_tag,
                 cell_own.id.as_deref(),
                 &cell_own.classes,
                 &cell_own.attrs,
+                cell_pos,
+                cell_sibs,
                 &cell_parent_ctx.ancestors,
                 &cell_own.inline_decls,
                 rules,
@@ -2936,6 +3259,8 @@ fn layout_table_element(
                 id: cell_own.id.clone(),
                 classes: cell_own.classes.clone(),
                 attrs: cell_own.attrs.clone(),
+                child_pos: cell_pos,
+                sibling_count: cell_sibs,
             });
 
             if has_cell_frame {
@@ -2983,6 +3308,8 @@ fn layout_table_element(
                     font_family: cell_style.font_family.clone(),
                     hover_color: None,
                     hover_bg_color: None,
+                    is_fixed: false,
+                    sticky_top: None,
                 });
                 row_cell_box_indices.push(frame_idx);
                 inner_ctx.container_painted_bg = true;
@@ -3612,5 +3939,75 @@ mod tests {
         let svg = boxes.iter().find(|b| b.tag == "svg").unwrap();
         let spec = svg.image_src.as_deref().unwrap();
         assert!(spec.contains("P:M 2 2 L 30 16 L 2 30 Z^#1d4ed8^#ffffff^2"));
+    }
+
+    #[test]
+    fn test_v042_fixed_sticky_nth_child_min_height_ve_svg_sekilleri() {
+        let css = concat!(
+            ".nav { position: fixed; top: 0; background: #0f172a; color: #ffffff; }",
+            ".alt { min-height: 120px; border: 1px solid #cbd5e1; }",
+            ".bosluk { min-height: 80px; }",
+            ".yapiskan { position: sticky; top: 12px; background: #ffffff; padding: 6px; }",
+            "li:first-child { color: #16a34a; }",
+            "li:last-child { color: #dc2626; }",
+            "li:nth-child(even) { background: #e2e8f0; }"
+        );
+        let html = concat!(
+            "<body>",
+            "<div class=\"alt\">Kisa icerik</div>",
+            "<div class=\"bosluk\"><p>Ust satir</p></div>",
+            "<div class=\"nav\"><a href=\"/ana\">Sabit Baslik</a></div>",
+            "<div class=\"yapiskan\"><p>Yapiskan Satir</p></div>",
+            "<ul><li>Bir</li><li>Iki</li><li>Uc</li><li>Dort</li></ul>",
+            "<svg width=\"60\" height=\"40\" viewBox=\"0 0 60 40\">",
+            "<ellipse cx=\"20\" cy=\"20\" rx=\"12\" ry=\"6\" fill=\"#2563eb\" stroke=\"#ffffff\" stroke-width=\"1\"/>",
+            "<polygon points=\"40,5 55,30 30,30\" fill=\"#ef4444\"/>",
+            "<polyline points=\"2,36 30,36 58,36\" stroke=\"#0f172a\" stroke-width=\"2\"/>",
+            "</svg>",
+            "</body>"
+        );
+        let boxes = compute_layout(&parse_html(html), &parse_css(css), 800);
+
+        let nav = boxes
+            .iter()
+            .find(|b| b.tag == "a" && b.text == "Sabit Baslik")
+            .unwrap();
+        assert!(nav.is_fixed);
+        assert!(nav.z_index >= 50);
+        assert!(nav.y < 30);
+
+        let alt = boxes
+            .iter()
+            .find(|b| b.tag == "div" && b.height >= 120)
+            .unwrap();
+        assert!(alt.height >= 120);
+
+        let yap_box = boxes
+            .iter()
+            .find(|b| b.tag == "div" && b.sticky_top == Some(12) && b.text.is_empty())
+            .unwrap();
+        assert!(yap_box.y >= alt.y + alt.height + 80);
+        let yap = boxes
+            .iter()
+            .find(|b| b.tag == "p" && b.text == "Yapiskan Satir")
+            .unwrap();
+        assert!(yap.sticky_top.unwrap() > 12);
+        assert_eq!(yap.sticky_top.unwrap() - 12, (yap.y - yap_box.y) as i32);
+
+        let li1 = boxes.iter().find(|b| b.text.contains("Bir")).unwrap();
+        let li2 = boxes
+            .iter()
+            .find(|b| b.tag == "li" && b.bg_color.as_deref() == Some("#e2e8f0"))
+            .unwrap();
+        let li4 = boxes.iter().find(|b| b.text.contains("Dort")).unwrap();
+        assert_eq!(li1.color, "#16a34a");
+        assert_eq!(li4.color, "#dc2626");
+        assert_eq!(li2.bg_color.as_deref(), Some("#e2e8f0"));
+
+        let svg = boxes.iter().find(|b| b.tag == "svg").unwrap();
+        let spec = svg.image_src.as_deref().unwrap();
+        assert!(spec.contains("E:20^20^12^6^#2563eb^#ffffff^1"));
+        assert!(spec.contains("P:M 40 5 L 55 30 L 30 30 Z^#ef4444^none^1.5"));
+        assert!(spec.contains("P:M 2 36 L 30 36 L 58 36^none^#0f172a^2"));
     }
 }

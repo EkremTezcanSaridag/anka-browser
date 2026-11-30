@@ -231,27 +231,54 @@ const ANKA_CHROME_CSS: &str = r#"
     background-color: #e2e8f0;
     padding: 6px 10px 0px 10px;
 }
+#anka-tabbar .anka-tab-wrap {
+    background-color: transparent;
+    border-radius: 9px 9px 0px 0px;
+    margin-right: 3px;
+}
+#anka-tabbar .anka-tab-wrap:hover {
+    background-color: #cbd5e1;
+}
+#anka-tabbar .anka-tab-wrap-active {
+    background-color: #ffffff;
+    box-shadow: inset 0px 2px 0px #2563eb;
+}
 #anka-tabbar button.anka-tab {
     background-image: none;
     background-color: transparent;
     color: #475569;
     border: none;
-    border-radius: 9px 9px 0px 0px;
-    padding: 6px 14px;
-    margin-right: 2px;
+    border-radius: 9px 0px 0px 0px;
+    padding: 6px 6px 6px 12px;
+    margin: 0px;
     font-weight: 500;
     box-shadow: none;
 }
 #anka-tabbar button.anka-tab:hover {
-    background-color: #cbd5e1;
     color: #0f172a;
 }
 #anka-tabbar button.anka-tab-active {
     background-image: none;
-    background-color: #ffffff;
+    background-color: transparent;
     color: #0f172a;
     font-weight: 700;
-    box-shadow: inset 0px 2px 0px #2563eb;
+    box-shadow: none;
+}
+#anka-tabbar button.anka-tab-close {
+    background-image: none;
+    background-color: transparent;
+    color: #64748b;
+    border: none;
+    border-radius: 999px;
+    padding: 2px 6px;
+    margin: 3px 4px 3px 0px;
+    font-weight: 700;
+    font-size: 12px;
+    box-shadow: none;
+}
+#anka-tabbar button.anka-tab-close:hover {
+    background-color: #fee2e2;
+    color: #dc2626;
 }
 #anka-tabbar button.anka-tab-action {
     background-image: none;
@@ -266,6 +293,27 @@ const ANKA_CHROME_CSS: &str = r#"
 }
 #anka-tabbar button.anka-tab-action:hover {
     background-color: #cbd5e1;
+}
+#anka-sec-pill {
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 700;
+}
+#anka-sec-pill.anka-sec-safe {
+    background-color: #ecfdf5;
+    color: #065f46;
+    border: 1px solid #a7f3d0;
+}
+#anka-sec-pill.anka-sec-local {
+    background-color: #eff6ff;
+    color: #1e40af;
+    border: 1px solid #bfdbfe;
+}
+#anka-sec-pill.anka-sec-warn {
+    background-color: #fef3c7;
+    color: #92400e;
+    border: 1px solid #fde68a;
 }
 #anka-toolbar {
     background-color: #ffffff;
@@ -517,7 +565,10 @@ fn gtk_api() -> Option<&'static GtkCairoApi> {
 /// Linux penceresinin arayüz bileşenlerini ve ortak `BrowserState` durumunu tutan yapı:
 struct LinuxGuiApp {
     window: usize,
+    tab_wraps: [usize; MAX_TAB_SLOTS],
     tab_buttons: [usize; MAX_TAB_SLOTS],
+    tab_close_buttons: [usize; MAX_TAB_SLOTS],
+    sec_badge_label: usize,
     btn_bookmark_toggle: usize,
     btn_shield: usize,
     btn_zoom_reset: usize,
@@ -616,9 +667,16 @@ fn arayuzu_guncelle(api: &GtkCairoApi, app: &LinuxGuiApp) {
     let shield_c = to_cstr(&app.state.shield_button_label());
     let zoom_c = to_cstr(&format!("%{}", app.state.zoom_percent()));
     let find_info_c = to_cstr(&app.state.find_status_text());
+    let (sec_text, sec_kind) = app.state.security_badge();
+    let sec_c = to_cstr(sec_text);
 
     unsafe {
         (api.gtk_window_set_title)(app.window as *mut GtkWindow, title_c.as_ptr());
+        (api.gtk_label_set_text)(app.sec_badge_label as *mut GtkLabel, sec_c.as_ptr());
+        let sec_w = app.sec_badge_label as *mut GtkWidget;
+        set_widget_class(api, sec_w, "anka-sec-safe", sec_kind == "safe");
+        set_widget_class(api, sec_w, "anka-sec-local", sec_kind == "local");
+        set_widget_class(api, sec_w, "anka-sec-warn", sec_kind == "insecure");
         (api.gtk_entry_set_text)(app.url_entry as *mut GtkEntry, url_c.as_ptr());
         (api.gtk_label_set_text)(app.status_label as *mut GtkLabel, status_c.as_ptr());
         (api.gtk_button_set_label)(app.btn_bookmark_toggle as *mut GtkButton, bm_c.as_ptr());
@@ -665,16 +723,33 @@ fn arayuzu_guncelle(api: &GtkCairoApi, app: &LinuxGuiApp) {
             (api.gtk_widget_hide)(find_bar);
         }
 
-        for (idx, &btn_ptr) in app.tab_buttons.iter().enumerate() {
+        let show_close_x = app.state.tabs.len() > 1;
+        for (idx, (&wrap_ptr, (&btn_ptr, &close_ptr))) in app
+            .tab_wraps
+            .iter()
+            .zip(app.tab_buttons.iter().zip(app.tab_close_buttons.iter()))
+            .enumerate()
+        {
+            let wrap = wrap_ptr as *mut GtkWidget;
             let btn = btn_ptr as *mut GtkWidget;
+            let close_btn = close_ptr as *mut GtkWidget;
             if idx < app.state.tabs.len() {
+                let is_active = idx == app.state.active_tab;
                 let lbl_c = to_cstr(&app.state.tab_label(idx));
                 (api.gtk_button_set_label)(btn as *mut GtkButton, lbl_c.as_ptr());
-                set_widget_class(api, btn, "anka-tab-active", idx == app.state.active_tab);
+                set_widget_class(api, wrap, "anka-tab-wrap-active", is_active);
+                set_widget_class(api, btn, "anka-tab-active", is_active);
+                (api.gtk_widget_show)(wrap);
                 (api.gtk_widget_show)(btn);
+                if show_close_x {
+                    (api.gtk_widget_show)(close_btn);
+                } else {
+                    (api.gtk_widget_hide)(close_btn);
+                }
             } else {
+                set_widget_class(api, wrap, "anka-tab-wrap-active", false);
                 set_widget_class(api, btn, "anka-tab-active", false);
-                (api.gtk_widget_hide)(btn);
+                (api.gtk_widget_hide)(wrap);
             }
         }
 
@@ -746,12 +821,34 @@ unsafe extern "C" fn on_new_tab_clicked(_widget: *mut GtkWidget, _data: *mut c_v
     }
 }
 
-unsafe extern "C" fn on_close_tab_clicked(_widget: *mut GtkWidget, _data: *mut c_void) {
+unsafe extern "C" fn on_tab_button_press(
+    _widget: *mut GtkWidget,
+    event: *const GdkEvent,
+    data: *mut c_void,
+) -> c_int {
+    let Some(api) = gtk_api() else { return 0 };
+    let mut button: u32 = 1;
+    let _ = unsafe { (api.gdk_event_get_button)(event, &mut button) };
+    if button == 2 {
+        let tab_index = data as usize;
+        if let Ok(mut guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_mut()
+            && app.state.close_tab_at(tab_index)
+        {
+            arayuzu_guncelle(api, app);
+        }
+        return 1;
+    }
+    0
+}
+
+unsafe extern "C" fn on_close_specific_tab_clicked(_widget: *mut GtkWidget, data: *mut c_void) {
     let Some(api) = gtk_api() else { return };
+    let tab_index = data as usize;
     if let Ok(mut guard) = LINUX_APP.lock()
         && let Some(app) = guard.as_mut()
+        && app.state.close_tab_at(tab_index)
     {
-        app.state.close_active_tab();
         arayuzu_guncelle(api, app);
     }
 }
@@ -1381,21 +1478,22 @@ unsafe extern "C" fn on_canvas_key_press(
                 }
             }
         } else {
+            let zoom_vh = ((visible_h * 100) / app.state.zoom_percent().max(50) as i32).max(200);
             handled = match keyval {
                 GDK_KEY_UP => {
-                    app.state.scroll_by(-48);
+                    app.state.scroll_by_clamped(-48, zoom_vh);
                     true
                 }
                 GDK_KEY_DOWN => {
-                    app.state.scroll_by(48);
+                    app.state.scroll_by_clamped(48, zoom_vh);
                     true
                 }
                 GDK_KEY_PAGE_UP => {
-                    app.state.scroll_page(visible_h, true);
+                    app.state.scroll_page(zoom_vh, true);
                     true
                 }
                 GDK_KEY_PAGE_DOWN => {
-                    app.state.scroll_page(visible_h, false);
+                    app.state.scroll_page(zoom_vh, false);
                     true
                 }
                 GDK_KEY_HOME => {
@@ -1403,7 +1501,7 @@ unsafe extern "C" fn on_canvas_key_press(
                     true
                 }
                 GDK_KEY_END => {
-                    app.state.scroll_end(visible_h);
+                    app.state.scroll_end(zoom_vh);
                     true
                 }
                 _ => false,
@@ -1824,7 +1922,9 @@ unsafe extern "C" fn on_canvas_scroll(
         && let Ok(mut guard) = LINUX_APP.lock()
         && let Some(app) = guard.as_mut()
     {
-        app.state.scroll_by(scroll_step);
+        let alloc_h = unsafe { (api.gtk_widget_get_allocated_height)(widget) }.max(200);
+        let zoom_vh = ((alloc_h * 100) / app.state.zoom_percent().max(50) as i32).max(200);
+        app.state.scroll_by_clamped(scroll_step, zoom_vh);
         unsafe {
             (api.gtk_widget_queue_draw)(widget);
         }
@@ -1876,7 +1976,7 @@ unsafe extern "C" fn on_canvas_draw(
             (api.cairo_scale)(cr, zoom_scale, zoom_scale);
             for (cmd_idx, komut) in app.state.display_list().iter().enumerate() {
                 let draw_x = (komut.x as c_double) + 8.0;
-                let draw_y = (komut.y as i32 - scroll_y) as c_double;
+                let draw_y = anka_paint::effective_draw_y(komut, scroll_y) as c_double;
                 let box_w = (komut.width as c_double).min((visible_w - 24.0).max(100.0));
                 let box_h = komut.height as c_double;
 
@@ -2016,6 +2116,25 @@ unsafe extern "C" fn on_canvas_draw(
                 let is_focused_input = komut.input_name.is_some()
                     && app.state.focused_input() == komut.input_name.as_deref();
                 if is_focused_input {
+                    (api.cairo_set_source_rgba)(
+                        cr,
+                        59.0 / 255.0,
+                        130.0 / 255.0,
+                        246.0 / 255.0,
+                        0.28,
+                    );
+                    (api.cairo_set_line_width)(cr, 5.0);
+                    cairo_draw_box_path(
+                        api,
+                        cr,
+                        draw_x - 5.5,
+                        draw_y - 3.5,
+                        box_w + 3.0,
+                        box_h + 3.0,
+                        komut.border_radius.saturating_add(2),
+                    );
+                    (api.cairo_stroke)(cr);
+
                     (api.cairo_set_source_rgb)(cr, 37.0 / 255.0, 99.0 / 255.0, 235.0 / 255.0);
                     (api.cairo_set_line_width)(cr, 2.0);
                     cairo_draw_box_path(
@@ -2371,31 +2490,59 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         tag_chrome_widget(api, tab_bar, Some("anka-tabbar"), None, None);
         (api.gtk_box_pack_start)(vbox as *mut GtkBox, tab_bar, 0, 1, 0);
 
+        let mut tab_wraps = [0usize; MAX_TAB_SLOTS];
         let mut tab_buttons = [0usize; MAX_TAB_SLOTS];
-        for (idx, slot) in tab_buttons.iter_mut().enumerate() {
+        let mut tab_close_buttons = [0usize; MAX_TAB_SLOTS];
+        for idx in 0..MAX_TAB_SLOTS {
+            let wrap = (api.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 0);
+            tag_chrome_widget(api, wrap, None, Some("anka-tab-wrap"), None);
             let lbl = to_cstr(&state.tab_label(idx));
             let btn = (api.gtk_button_new_with_label)(lbl.as_ptr());
             tag_chrome_widget(api, btn, None, Some("anka-tab"), None);
-            (api.gtk_box_pack_start)(tab_bar as *mut GtkBox, btn, 0, 0, 0);
+            (api.gtk_widget_add_events)(btn, GDK_BUTTON_PRESS_MASK);
+            let btn_x = (api.gtk_button_new_with_label)(to_cstr("×").as_ptr());
+            tag_chrome_widget(
+                api,
+                btn_x,
+                None,
+                Some("anka-tab-close"),
+                Some("Sekmeyi Kapat"),
+            );
+            (api.gtk_box_pack_start)(wrap as *mut GtkBox, btn, 0, 0, 0);
+            (api.gtk_box_pack_start)(wrap as *mut GtkBox, btn_x, 0, 0, 0);
+            (api.gtk_box_pack_start)(tab_bar as *mut GtkBox, wrap, 0, 0, 0);
             connect_signal_with_data(api, btn, "clicked", on_tab_clicked as GCallback, idx);
-            *slot = btn as usize;
+            connect_signal_with_data(
+                api,
+                btn,
+                "button-press-event",
+                on_tab_button_press as GCallback,
+                idx,
+            );
+            connect_signal_with_data(
+                api,
+                btn_x,
+                "clicked",
+                on_close_specific_tab_clicked as GCallback,
+                idx,
+            );
+            tab_wraps[idx] = wrap as usize;
+            tab_buttons[idx] = btn as usize;
+            tab_close_buttons[idx] = btn_x as usize;
         }
 
         let btn_new_tab = (api.gtk_button_new_with_label)(to_cstr("+").as_ptr());
-        let btn_close_tab = (api.gtk_button_new_with_label)(to_cstr("✕").as_ptr());
-        tag_chrome_widget(api, btn_new_tab, None, Some("anka-tab-action"), Some("Yeni Sekme (Ctrl+T)"));
-        tag_chrome_widget(api, btn_close_tab, None, Some("anka-tab-action"), Some("Sekmeyi Kapat (Ctrl+W)"));
+        tag_chrome_widget(
+            api,
+            btn_new_tab,
+            None,
+            Some("anka-tab-action"),
+            Some("Yeni Sekme (Ctrl+T)"),
+        );
 
         (api.gtk_box_pack_start)(tab_bar as *mut GtkBox, btn_new_tab, 0, 0, 2);
-        (api.gtk_box_pack_start)(tab_bar as *mut GtkBox, btn_close_tab, 0, 0, 0);
 
         connect_signal(api, btn_new_tab, "clicked", on_new_tab_clicked as GCallback);
-        connect_signal(
-            api,
-            btn_close_tab,
-            "clicked",
-            on_close_tab_clicked as GCallback,
-        );
 
         // GEZİNME VE OMNIBOX ADRES ÇUBUĞU
         let toolbar = (api.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 4);
@@ -2406,6 +2553,8 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         let btn_forward = (api.gtk_button_new_with_label)(to_cstr("▶").as_ptr());
         let btn_reload = (api.gtk_button_new_with_label)(to_cstr("↻").as_ptr());
         let btn_home = (api.gtk_button_new_with_label)(to_cstr("⌂").as_ptr());
+        let (init_sec_text, init_sec_kind) = state.security_badge();
+        let sec_badge_label = (api.gtk_label_new)(to_cstr(init_sec_text).as_ptr());
         let url_entry = (api.gtk_entry_new)();
         let btn_go = (api.gtk_button_new_with_label)(to_cstr("→").as_ptr());
         let btn_bookmark_toggle = (api.gtk_button_new_with_label)(to_cstr("☆").as_ptr());
@@ -2421,6 +2570,17 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         tag_chrome_widget(api, btn_forward, None, Some("anka-nav"), Some("Ileri"));
         tag_chrome_widget(api, btn_reload, None, Some("anka-nav"), Some("Yenile (Ctrl+R)"));
         tag_chrome_widget(api, btn_home, None, Some("anka-nav"), Some("Ana Sayfa"));
+        tag_chrome_widget(
+            api,
+            sec_badge_label,
+            Some("anka-sec-pill"),
+            Some(match init_sec_kind {
+                "safe" => "anka-sec-safe",
+                "local" => "anka-sec-local",
+                _ => "anka-sec-warn",
+            }),
+            Some("Baglanti Guvenlik Durumu"),
+        );
         tag_chrome_widget(api, url_entry, Some("anka-omnibox"), None, Some("Web adresi girin (Ctrl+L)"));
         if let Some(st) = &api.chrome_style {
             (st.gtk_entry_set_placeholder_text)(
@@ -2445,7 +2605,8 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_forward, 0, 0, 0);
         (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_reload, 0, 0, 0);
         (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_home, 0, 0, 2);
-        (api.gtk_box_pack_start)(toolbar as *mut GtkBox, url_entry, 1, 1, 4);
+        (api.gtk_box_pack_start)(toolbar as *mut GtkBox, sec_badge_label, 0, 0, 2);
+        (api.gtk_box_pack_start)(toolbar as *mut GtkBox, url_entry, 1, 1, 2);
         (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_go, 0, 0, 0);
         (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_bookmark_toggle, 0, 0, 0);
         (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_shield, 0, 0, 4);
@@ -2587,7 +2748,10 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
 
         let app = LinuxGuiApp {
             window: window as usize,
+            tab_wraps,
             tab_buttons,
+            tab_close_buttons,
+            sec_badge_label: sec_badge_label as usize,
             btn_bookmark_toggle: btn_bookmark_toggle as usize,
             btn_shield: btn_shield as usize,
             btn_zoom_reset: btn_zoom_reset as usize,

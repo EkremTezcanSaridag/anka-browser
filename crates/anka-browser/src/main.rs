@@ -145,7 +145,7 @@ impl LoadedPage {
         };
 
         self.status_message = format!(
-            "{} {} | {} bayt | {} kutu | Telek Engine v0.4.1{}{}{}",
+            "{} {} | {} bayt | {} kutu | Telek Engine v0.4.2{}{}{}",
             protokol_etiketi,
             self.status_code,
             self.body_len,
@@ -1032,12 +1032,12 @@ fn dahili_anka_local_http_with_headers(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.4.1 (Epoch: {secs})"
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.4.2 (Epoch: {secs})"
         )
     } else if url.path == "/durum-json" {
         concat!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n",
-            "{\"motor\":\"Telek v0.4.1\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"HTTP ETag 304\",\"CSS Tablo+SVG Path\",\"Checkbox+Radio+Select\"]}"
+            "{\"motor\":\"Telek v0.4.2\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"HTTP ETag 304\",\"CSS Tablo+SVG Path\",\"Fixed+Sticky+NthChild\"]}"
         )
         .to_string()
     } else if url.path == "/onbellek" {
@@ -1132,10 +1132,11 @@ fn dahili_anka_local_http_with_headers(
             "[data-rol=\"rozet\"] { position: absolute; top: 8px; right: 10px; z-index: 20; color: #ffffff; background-color: #2563eb; border-radius: 6px; padding: 3px 7px; font-size: 11px; font-weight: bold; line-height: 16px; }",
             "[data-rol=\"rozet\"] p { color: #ffffff; font-size: 11px; font-weight: bold; line-height: 16px; margin: 0; }",
             "#duyuru { color: #334155; background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; box-shadow: 0 2px 8px rgba(15,23,42,0.06); font-style: italic; padding: 12px; font-size: 14px; line-height: 22px; }",
+            "tbody tr:nth-child(even) { background-color: #f8fafc; }",
             "</style></head><body>",
             "<div class=\"shell\">",
             "<div class=\"hero\">",
-            "<h1>Anka Browser v0.4.1</h1>",
+            "<h1>Anka Browser v0.4.2</h1>",
             "<p id=\"json_ozet\">Telek Engine durumu yukleniyor...</p>",
             "</div>",
             "<div class=\"card\">",
@@ -1175,24 +1176,25 @@ fn dahili_anka_local_http_with_headers(
             "</div>",
             "<div class=\"satir\">",
             "<div class=\"kart\">",
-            "<div data-rol=\"rozet\"><p>v0.4.1</p></div>",
+            "<div data-rol=\"rozet\"><p>v0.4.2</p></div>",
             "<p id=\"js_sayac\">Yukleniyor...</p>",
             "<button class=\"jsbtn\" onclick=\"artir()\">+1 Artir (JS)</button>",
             "<button class=\"jsbtn\" onclick=\"not_ekle()\">+ DOM Ekle</button>",
             "<button class=\"jsreset\">Sifirla</button>",
             "<ul id=\"dom_liste\"></ul>",
             "</div>",
-            "<div id=\"duyuru\"><p>Telek v0.4.1: Paralel Harici CSS+HttpCache, Tablo Sutun Hizalama, SVG &lt;path&gt;, Canli Form Kontrolleri ve Klavye/Hover URL aktif.</p></div>",
+            "<div id=\"duyuru\"><p>Telek v0.4.2: Fixed/Sticky Konumlandirma, :nth-child Tablo Stili, SVG Ellipse/Polygon, Canli JS Form .checked/.value ve Sekme/HTTPS Rozeti aktif.</p></div>",
             "</div>",
             "<div class=\"card\">",
-            "<h2>v0.4.1 Motor Yetenek Tablosu &amp; SVG Path Vitrini</h2>",
-            "<svg width=\"40\" height=\"40\" viewBox=\"0 0 40 40\" aria-label=\"Anka Vector Yildiz\">",
-            "<path d=\"M 20 4 L 36 32 L 20 24 L 4 32 Z\" fill=\"#2563eb\" stroke=\"#0f172a\" stroke-width=\"1.5\"/>",
+            "<h2>v0.4.2 Motor Yetenek Tablosu &amp; SVG Vektor Vitrini</h2>",
+            "<svg width=\"48\" height=\"40\" viewBox=\"0 0 48 40\" aria-label=\"Anka Vector Vitrin\">",
+            "<ellipse cx=\"24\" cy=\"34\" rx=\"14\" ry=\"4\" fill=\"#cbd5e1\"/>",
+            "<polygon points=\"24,4 38,28 10,28\" fill=\"#2563eb\" stroke=\"#0f172a\" stroke-width=\"1.5\"/>",
             "</svg>",
             "<table border=\"1\">",
             "<thead><tr><th>Alt Sistem</th><th>Yetenek</th><th>Durum</th></tr></thead>",
-            "<tbody><tr><td>Stil &amp; Tablo</td><td>Harici CSS + HttpCache + Colspan</td><td>Aktif</td></tr>",
-            "<tr><td>Form &amp; Vektor</td><td>Checkbox, Radio, Select, SVG Path</td><td>Aktif</td></tr></tbody>",
+            "<tbody><tr><td>Stil &amp; Tablo</td><td>Fixed/Sticky + :nth-child + Harici CSS</td><td>Aktif</td></tr>",
+            "<tr><td>Form &amp; Vektor</td><td>Canli JS .checked/.value + SVG Ellipse/Polygon</td><td>Aktif</td></tr></tbody>",
             "</table>",
             "</div>",
             "<div class=\"card\"><img src=\"http://anka.local/anka-logo.bmp\" alt=\"Anka Telek Engine Piksel Amblemi\" width=\"380\" height=\"110\"></div>",
@@ -1200,7 +1202,7 @@ fn dahili_anka_local_http_with_headers(
             "<script>",
             "let tiklama = 0;",
             "document.getElementById(\"js_sayac\").innerText = \"Anka JS Hazir! Tiklama Sayisi: 0\";",
-            "console.log(\"Anka JS v0.4.1 baslatildi!\");",
+            "console.log(\"Anka JS v0.4.2 baslatildi!\");",
             "let onceki = localStorage.getItem(\"anka_ziyaret\");",
             "let ziyaret = 1;",
             "if (onceki != null) { ziyaret = (onceki - 0) + 1; }",
@@ -1563,7 +1565,7 @@ fn main() {
     // Ekransız (Headless / `--headless` / CI) ortamda terminal önizlemesi çalışır
     let sayfa = motoru_calistir(&baslangic_adresi, 860);
     println!(
-        "Anka Browser v0.4.1 ({}) [{}] | page_bg={:?} -> {}",
+        "Anka Browser v0.4.2 ({}) [{}] | page_bg={:?} -> {}",
         baslangic_adresi,
         sayfa.page_title.as_deref().unwrap_or("Adsız"),
         sayfa.page_bg,
