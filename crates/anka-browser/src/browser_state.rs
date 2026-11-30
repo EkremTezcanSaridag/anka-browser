@@ -62,6 +62,8 @@ pub struct TabState {
     pub find_active: usize,
     /// Fare imlecinin üzerinde bulunduğu `:hover` stilli `PaintCommand` indeksi
     pub hovered_cmd: Option<usize>,
+    /// Fare imlecinin üzerinde bulunduğu bağlantı (`<a href="...">`) tam hedef URL'si
+    pub hovered_href: Option<String>,
 }
 
 /// Kullanıcının kaydettiği tek bir Yer İmi (Bookmark) kaydı:
@@ -565,6 +567,7 @@ impl BrowserState {
                 find_matches: Vec::new(),
                 find_active: 0,
                 hovered_cmd: None,
+                hovered_href: None,
             }],
             active_tab: 0,
             bookmarks,
@@ -927,6 +930,11 @@ impl BrowserState {
         } else {
             format!("PID:{}", active.page.pid)
         };
+        let tail = if let Some(href) = self.hovered_href() {
+            format!("Baglanti -> {href}")
+        } else {
+            active.page.status_message.clone()
+        };
         format!(
             "[Sekme {}/{} | {} | %{} | {}] {}",
             self.active_tab + 1,
@@ -934,7 +942,7 @@ impl BrowserState {
             pid_tag,
             active.zoom_percent,
             yildiz,
-            active.page.status_message
+            tail
         )
     }
 
@@ -949,8 +957,8 @@ impl BrowserState {
     pub fn window_title(&self) -> String {
         let tab_info = format!("[Sekme {}/{}]", self.active_tab + 1, self.tabs.len());
         match &self.active().page.page_title {
-            Some(t) => format!("{t} {tab_info} — Anka Browser v0.4.0"),
-            None => format!("Anka Browser v0.4.0 {tab_info} — Telek Engine"),
+            Some(t) => format!("{t} {tab_info} — Anka Browser v0.4.1"),
+            None => format!("Anka Browser v0.4.1 {tab_info} — Telek Engine"),
         }
     }
 
@@ -974,20 +982,50 @@ impl BrowserState {
         self.shield_enabled
     }
 
+    pub fn tab_has_favicon(&self, index: usize) -> bool {
+        self.tabs
+            .get(index)
+            .is_some_and(|tab| tab.page.favicon_href.is_some())
+    }
+
+    pub fn tab_favicon_badge(&self, index: usize) -> String {
+        if self.tab_has_favicon(index) {
+            return "◈".to_string();
+        }
+        let Some(tab) = self.tabs.get(index) else {
+            return String::new();
+        };
+        if let Ok(parsed) = Url::parse(&tab.current_url) {
+            if parsed.scheme == "file" {
+                return "[F]".to_string();
+            }
+            if let Some(ch) = parsed
+                .host
+                .trim_start_matches("www.")
+                .chars()
+                .find(|c| c.is_ascii_alphanumeric())
+            {
+                return format!("[{}]", ch.to_ascii_uppercase());
+            }
+        }
+        "•".to_string()
+    }
+
     pub fn tab_label(&self, index: usize) -> String {
         let Some(tab) = self.tabs.get(index) else {
             return format!("Sekme {}", index + 1);
         };
+        let badge = self.tab_favicon_badge(index);
         let ham_baslik = tab
             .page
             .page_title
             .as_deref()
             .unwrap_or(tab.current_url.as_str());
-        let kisa: String = ham_baslik.chars().take(18).collect();
+        let kisa: String = ham_baslik.chars().take(15).collect();
         if kisa.is_empty() {
-            format!("Sekme {}", index + 1)
+            format!("{badge} Sekme {}", index + 1)
         } else {
-            kisa
+            format!("{badge} {kisa}")
         }
     }
 
@@ -1026,6 +1064,7 @@ impl BrowserState {
             find_matches: Vec::new(),
             find_active: 0,
             hovered_cmd: None,
+            hovered_href: None,
         });
         self.active_tab = self.tabs.len() - 1;
         self.open_request(initial_address, None, false);
@@ -1615,6 +1654,7 @@ impl BrowserState {
             tab.find_matches.clear();
             tab.find_active = 0;
             tab.hovered_cmd = None;
+            tab.hovered_href = None;
         }
 
         if !loaded_crashed {
@@ -1681,6 +1721,31 @@ impl BrowserState {
     pub fn scroll_by(&mut self, delta_y: i32) {
         let tab = self.active_mut();
         tab.scroll_y = (tab.scroll_y + delta_y).max(0);
+    }
+
+    pub fn content_height(&self) -> i32 {
+        self.active()
+            .page
+            .display_list
+            .iter()
+            .map(|c| c.y.saturating_add(c.height) as i32)
+            .max()
+            .unwrap_or(0)
+            + 24
+    }
+
+    pub fn scroll_home(&mut self) {
+        self.active_mut().scroll_y = 0;
+    }
+
+    pub fn scroll_end(&mut self, visible_h: i32) {
+        let max_s = (self.content_height() - visible_h.max(200)).max(0);
+        self.active_mut().scroll_y = max_s;
+    }
+
+    pub fn scroll_page(&mut self, visible_h: i32, up: bool) {
+        let step = ((visible_h.max(200) * 85) / 100).max(160);
+        self.scroll_by(if up { -step } else { step });
     }
 
     /// Aktif ve arka plan sekmelerindeki asenkron JS zamanlayıcılarını (`setTimeout` / `fetch`)
@@ -1978,6 +2043,7 @@ impl BrowserState {
             .page
             .display_list
             .iter()
+            .filter(|k| matches!(k.tag.as_str(), "input" | "textarea"))
             .filter_map(|k| k.input_name.clone())
             .collect();
         if names.is_empty() {
@@ -2026,6 +2092,26 @@ impl BrowserState {
             if let Some(name) = &komut.input_name
                 && komut.form_action.as_deref() == Some(action)
             {
+                if matches!(komut.tag.as_str(), "checkbox" | "radio") {
+                    if komut.is_checked {
+                        let val = komut.control_value.as_deref().unwrap_or("on");
+                        params.push(format!(
+                            "{}={}",
+                            percent_encode_query(name),
+                            percent_encode_query(val)
+                        ));
+                    }
+                    continue;
+                }
+                if komut.tag == "select" {
+                    let val = komut.control_value.as_deref().unwrap_or("");
+                    params.push(format!(
+                        "{}={}",
+                        percent_encode_query(name),
+                        percent_encode_query(val)
+                    ));
+                    continue;
+                }
                 let val = tab
                     .input_values
                     .get(name)
@@ -2137,19 +2223,30 @@ impl BrowserState {
                 || komut.onclick.is_some()
                 || komut.input_name.is_some()
                 || komut.is_submit
+                || matches!(komut.tag.as_str(), "checkbox" | "radio" | "select")
         })
         .is_some()
     }
 
-    /// Fare konumuna (`canvas_x`, `canvas_y`) göre CSS `:hover` eşleşmesini günceller;
-    /// vurgulanan kutu değiştiyse `true` (yeniden çizim gerekli) döndürür.
+    pub fn hovered_href(&self) -> Option<&str> {
+        self.active().hovered_href.as_deref()
+    }
+
+    /// Fare konumuna (`canvas_x`, `canvas_y`) göre CSS `:hover` eşleşmesini ve bağlantı URL önizlemesini günceller;
+    /// vurgulanan kutu veya hedef bağlantı değiştiyse `true` (yeniden çizim / durum çubuğu güncellemesi gerekli) döndürür.
     pub fn update_hover(&mut self, canvas_x: i32, canvas_y: i32) -> bool {
-        let next = self.find_top_cmd_at(canvas_x, canvas_y, |komut| {
+        let next_cmd = self.find_top_cmd_at(canvas_x, canvas_y, |komut| {
             komut.hover_color.is_some() || komut.hover_bg_color.is_some()
         });
+        let next_href = self
+            .find_top_cmd_at(canvas_x, canvas_y, |komut| komut.href.is_some())
+            .and_then(|idx| self.active().page.display_list.get(idx)?.href.clone())
+            .and_then(|raw| self.resolve_target_url(&raw));
+
         let tab = self.active_mut();
-        if tab.hovered_cmd != next {
-            tab.hovered_cmd = next;
+        if tab.hovered_cmd != next_cmd || tab.hovered_href != next_href {
+            tab.hovered_cmd = next_cmd;
+            tab.hovered_href = next_href;
             true
         } else {
             false
@@ -2160,26 +2257,72 @@ impl BrowserState {
         self.active().hovered_cmd == Some(idx)
     }
 
+    #[allow(dead_code)]
+    pub fn select_menu_at(&self, canvas_x: i32, canvas_y: i32) -> Option<(usize, Vec<(String, bool)>)> {
+        let idx = self.find_top_cmd_at(canvas_x, canvas_y, |k| k.tag == "select")?;
+        let ord = self.active().page.display_list[..idx]
+            .iter()
+            .filter(|k| k.tag == "select")
+            .count();
+        let (_, opts, active_idx) = self
+            .active()
+            .page
+            .select_menus
+            .iter()
+            .find(|(o, _, _)| *o == ord)?;
+        let items = opts
+            .iter()
+            .enumerate()
+            .map(|(i, label)| (label.clone(), i == *active_idx))
+            .collect();
+        Some((ord, items))
+    }
+
+    #[allow(dead_code)]
+    pub fn choose_select_option(&mut self, ord: usize, opt_idx: usize) {
+        let vw = self.viewport_width;
+        let snap = {
+            let tab = self.active_mut();
+            let s = tab.worker.interact_control(vw, "select", ord, opt_idx as i32);
+            tab.page = s.clone();
+            s
+        };
+        self.sync_snapshot_storage(&snap);
+        if self.active().find_open && !self.active().find_query.is_empty() {
+            self.recompute_find_matches();
+        }
+    }
+
     /// Tuval üzerindeki `(canvas_x, canvas_y)` tıklamasını işler:
-    /// 1. `<input>` kutusu -> Odaklar (`focused_input = Some(name)`) ve `ClickAction::Redraw` döner.
-    /// 2. `<input type="submit">` / `<form><button>` -> Formu GET sorgusuyla gönderir (`ClickAction::Navigate`).
-    /// 3. `<button onclick="...">` -> Canlı `anka-js` çalıştırır (`ClickAction::Redraw`).
-    /// 4. `<a href="...">` -> Yeni adrese gider (`ClickAction::Navigate`).
+    /// 1. `<input type="checkbox|radio">` / `<select>` -> DOM durumunu günceller (`ClickAction::Redraw`).
+    /// 2. `<input>` metin kutusu -> Odaklar (`focused_input = Some(name)`) ve `ClickAction::Redraw` döner.
+    /// 3. `<input type="submit">` / `<form><button>` -> Formu GET/POST ile gönderir (`ClickAction::Navigate`/`SubmitPost`).
+    /// 4. `<button onclick="...">` -> Canlı `anka-js` çalıştırır (`ClickAction::Redraw`).
+    /// 5. `<a href="...">` -> Yeni adrese gider (`ClickAction::Navigate`).
     pub fn click_at(&mut self, canvas_x: i32, canvas_y: i32) -> ClickAction {
         let (lx, ly) = self.canvas_to_layout(canvas_x, canvas_y);
         let tab = self.active();
+        let mut found_control: Option<(String, usize)> = None;
         let mut found_input: Option<String> = None;
         let mut found_submit: Option<(String, bool)> = None;
         let mut found_onclick: Option<String> = None;
         let mut found_href: Option<String> = None;
 
-        for komut in tab.page.display_list.iter().rev() {
+        for (idx, komut) in tab.page.display_list.iter().enumerate().rev() {
             let draw_x = komut.x as i32 + 4;
             let draw_right = draw_x + komut.width as i32;
             let draw_y = komut.y as i32 - tab.scroll_y;
             let draw_bottom = draw_y + komut.height as i32;
 
             if lx >= draw_x && lx <= draw_right && ly >= draw_y && ly <= draw_bottom {
+                if matches!(komut.tag.as_str(), "checkbox" | "radio" | "select") {
+                    let ord = tab.page.display_list[..idx]
+                        .iter()
+                        .filter(|c| c.tag == komut.tag)
+                        .count();
+                    found_control = Some((komut.tag.clone(), ord));
+                    break;
+                }
                 if let Some(name) = &komut.input_name {
                     found_input = Some(name.clone());
                     break;
@@ -2200,6 +2343,22 @@ impl BrowserState {
                     break;
                 }
             }
+        }
+
+        if let Some((ctrl_tag, ord)) = found_control {
+            self.active_mut().focused_input = None;
+            let vw = self.viewport_width;
+            let snap = {
+                let tab = self.active_mut();
+                let s = tab.worker.interact_control(vw, &ctrl_tag, ord, -1);
+                tab.page = s.clone();
+                s
+            };
+            self.sync_snapshot_storage(&snap);
+            if self.active().find_open && !self.active().find_query.is_empty() {
+                self.recompute_find_matches();
+            }
+            return ClickAction::Redraw;
         }
 
         if let Some(input_name) = found_input {
@@ -2597,7 +2756,7 @@ mod tests {
             state
                 .display_list()
                 .iter()
-                .any(|b| b.text.contains("Anka JS v0.4.0 baslatildi"))
+                .any(|b| b.text.contains("Anka JS v0.4.1 baslatildi"))
         );
 
         // view-source: sayfanin ham HTML kaynağını satır numaralarıyla göstermeli:
@@ -3135,17 +3294,17 @@ mod tests {
     }
 
     #[test]
-    fn test_v040_zengin_js_hover_durumu_svg_ve_gradient() {
+    fn test_v041_ozellik_vitrin_ve_svg_hover_kontrol() {
         let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 900);
-        assert!(state.window_title().contains("Anka Browser v0.4.0"));
+        assert!(state.window_title().contains("Anka Browser v0.4.1"));
 
         // `fetch("http://anka.local/durum-json")` + `JSON.parse` + `for` dongusu calismis olmali:
         assert!(state.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.4.0") && c.text.contains("CSS Specificity+InlineFlow")
+            c.text.contains("Telek v0.4.1") && c.text.contains("CSS Tablo+SVG Path")
         }));
 
         // `[data-rol="rozet"]`, gradient, monospace ve `<svg>` bulunmali:
-        assert!(state.display_list().iter().any(|c| c.text == "v0.4.0"));
+        assert!(state.display_list().iter().any(|c| c.text == "v0.4.1"));
         assert!(state.display_list().iter().any(|c| c.bg_gradient.is_some()));
         assert!(
             state
@@ -3249,5 +3408,180 @@ mod tests {
                 .iter()
                 .any(|c| c.tag == "a" && c.hover_bg_color.is_some())
         );
+    }
+
+    #[test]
+    fn test_v041_harici_css_onbellek_tablo_svg_path_form_ve_gezinim() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("GET /stil.css") {
+                    if req.contains("If-None-Match: \"v041-css\"") {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 304 Not Modified\r\nETag: \"v041-css\"\r\n\r\n",
+                        );
+                    } else {
+                        let css = "h1.ozel { color: #059669; }";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nETag: \"v041-css\"\r\n\r\n{css}"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                } else {
+                    let html = concat!(
+                        "<html><head><title>v0.4.1 Canli Sayfa</title>",
+                        "<link rel=\"icon\" href=\"/anka.png\">",
+                        "<link rel=\"stylesheet\" href=\"/stil.css\">",
+                        "</head><body>",
+                        "<h1 class=\"ozel\">Harici CSS Baslik</h1>",
+                        "<svg width=\"32\" height=\"32\" viewBox=\"0 0 32 32\"><path d=\"M 4 4 L 28 16 L 4 28 Z\" fill=\"#2563eb\"/></svg>",
+                        "<table border=\"1\"><tr><th>Alan</th><th>Deger</th></tr><tr><td>A</td><td>B</td></tr></table>",
+                        "<form action=\"/kaydet\">",
+                        "<input type=\"checkbox\" name=\"onay\" value=\"evet\">",
+                        "<input type=\"radio\" name=\"mod\" value=\"hizli\" checked>",
+                        "<input type=\"radio\" name=\"mod\" value=\"guvenli\">",
+                        "<select name=\"renk\"><option value=\"mavi\" selected>Mavi</option><option value=\"yesil\">Yesil</option></select>",
+                        "<input type=\"submit\" value=\"Kaydet\">",
+                        "</form>",
+                        "<p><a href=\"/sonraki\">Sonraki Sayfa</a></p>",
+                        "</body></html>"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n{html}"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/index.html");
+        let mut state = BrowserState::new(&url, 900);
+
+        // 1. Favicon tespiti & rozetli sekme etiketi:
+        assert!(state.tab_has_favicon(0));
+        assert!(state.tab_label(0).starts_with("◈ "));
+
+        // 2. Harici `<link rel="stylesheet">` uygulanmış olmalı (#059669 -> (5, 150, 105)):
+        let h1 = state
+            .display_list()
+            .iter()
+            .find(|c| c.text == "Harici CSS Baslik")
+            .unwrap();
+        assert_eq!((h1.color.r, h1.color.g, h1.color.b), (5, 150, 105));
+
+        // 3. `<svg><path d="...">` rasterleştirilmiş olmalı:
+        assert!(
+            state
+                .display_list()
+                .iter()
+                .any(|c| c.tag == "svg" && c.image.is_some())
+        );
+
+        // 4. Checkbox, Radio & Select etkileşimi ve Form gönderimi:
+        let cb = state
+            .display_list()
+            .iter()
+            .find(|c| c.tag == "checkbox")
+            .unwrap()
+            .clone();
+        assert!(!cb.is_checked);
+        assert_eq!(
+            state.click_at(cb.x as i32 + 10, cb.y as i32 + 10),
+            ClickAction::Redraw
+        );
+        let cb_after = state
+            .display_list()
+            .iter()
+            .find(|c| c.tag == "checkbox")
+            .unwrap();
+        assert!(cb_after.is_checked);
+
+        let radios: Vec<_> = state
+            .display_list()
+            .iter()
+            .filter(|c| c.tag == "radio")
+            .cloned()
+            .collect();
+        assert_eq!(
+            state.click_at(radios[1].x as i32 + 10, radios[1].y as i32 + 10),
+            ClickAction::Redraw
+        );
+        let radios_after: Vec<_> = state
+            .display_list()
+            .iter()
+            .filter(|c| c.tag == "radio")
+            .collect();
+        assert!(!radios_after[0].is_checked);
+        assert!(radios_after[1].is_checked);
+
+        let sel = state
+            .display_list()
+            .iter()
+            .find(|c| c.tag == "select")
+            .unwrap()
+            .clone();
+        let (sel_ord, sel_opts) = state
+            .select_menu_at(sel.x as i32 + 12, sel.y as i32 + 10)
+            .expect("Select menusu okunmali");
+        assert_eq!(sel_opts.len(), 2);
+        assert!(sel_opts[0].1);
+        state.choose_select_option(sel_ord, 1);
+
+        let submit_btn = state
+            .display_list()
+            .iter()
+            .find(|c| c.is_submit)
+            .unwrap()
+            .clone();
+        let action = state.click_at(submit_btn.x as i32 + 10, submit_btn.y as i32 + 10);
+        match action {
+            ClickAction::Navigate(target) => {
+                assert!(target.contains("onay=evet"), "target: {target}");
+                assert!(target.contains("mod=guvenli"), "target: {target}");
+                assert!(target.contains("renk=yesil"), "target: {target}");
+                assert!(!target.contains("mod=hizli"), "target: {target}");
+            }
+            other => panic!("Beklenen Navigate, alinan: {other:?}"),
+        }
+
+        // 5. Hover link URL önizlemesi & klavye/sayfa kaydırma yardımcıları:
+        let link = state
+            .display_list()
+            .iter()
+            .find(|c| c.href.as_deref() == Some("/sonraki"))
+            .unwrap()
+            .clone();
+        assert!(state.update_hover(link.x as i32 + 10, link.y as i32 + 8));
+        assert_eq!(
+            state.hovered_href(),
+            Some(format!("http://127.0.0.1:{port}/sonraki").as_str())
+        );
+        assert!(state.status_message().contains("Baglanti -> http://127.0.0.1"));
+
+        state.scroll_page(200, false);
+        assert!(state.scroll_y() > 0);
+        state.scroll_home();
+        assert_eq!(state.scroll_y(), 0);
+        state.scroll_end(200);
+        assert!(state.scroll_y() >= 0);
+
+        // 6. Tekrar yüklemede harici CSS HttpCache (`304 Not Modified`) vurmalı:
+        state.reload();
+        assert!(
+            state.status_message().contains("Cache Hits: 1"),
+            "status: {}",
+            state.status_message()
+        );
+
+        server.join().unwrap();
     }
 }

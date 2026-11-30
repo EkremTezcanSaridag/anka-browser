@@ -35,6 +35,8 @@ pub struct RenderSnapshot {
     pub storage_origin: String,
     pub local_storage: Vec<(String, String)>,
     pub local_storage_dirty: bool,
+    pub favicon_href: Option<String>,
+    pub select_menus: Vec<(usize, Vec<String>, usize)>,
 }
 
 impl RenderSnapshot {
@@ -55,6 +57,8 @@ impl RenderSnapshot {
             storage_origin: String::new(),
             local_storage: Vec::new(),
             local_storage_dirty: false,
+            favicon_href: None,
+            select_menus: Vec::new(),
         }
     }
 
@@ -90,6 +94,8 @@ impl RenderSnapshot {
             storage_origin,
             local_storage,
             local_storage_dirty: dirty,
+            favicon_href: page.favicon_href.clone(),
+            select_menus: page.collect_select_menus(),
         }
     }
 
@@ -242,7 +248,7 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             ("0".to_string(), String::new())
         };
         out.push_str(&format!(
-            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             cmd.x,
             cmd.y,
             cmd.width,
@@ -274,6 +280,8 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             encode_opt_rgb(cmd.hover_color),
             encode_opt_rgb(cmd.hover_bg_color),
             encode_opt_grad(cmd.bg_gradient),
+            u8::from(cmd.is_checked),
+            encode_opt_str_hex(cmd.control_value.as_deref()),
         ));
     }
     for cookie in &snap.set_cookies {
@@ -283,6 +291,17 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
         out.push_str(&format!("LOG\t{}\n", encode_hex(log_line.as_bytes())));
     }
     out.push_str(&format!("ASYNC\t{}\n", u8::from(snap.has_pending_async)));
+    if let Some(fav) = &snap.favicon_href {
+        out.push_str(&format!("FAV\t{}\n", encode_hex(fav.as_bytes())));
+    }
+    for (ord, opts, active) in &snap.select_menus {
+        let joined: String = opts
+            .iter()
+            .map(|o| encode_hex(o.as_bytes()))
+            .collect::<Vec<_>>()
+            .join(",");
+        out.push_str(&format!("SELMENU\t{ord}\t{active}\t{joined}\n"));
+    }
     if snap.local_storage_dirty {
         out.push_str(&format!(
             "LSYNC\t{}\t{}\n",
@@ -392,6 +411,8 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
             hover_color: p.get(29).and_then(|s| decode_opt_rgb(s)),
             hover_bg_color: p.get(30).and_then(|s| decode_opt_rgb(s)),
             bg_gradient: p.get(31).and_then(|s| decode_opt_grad(s)),
+            is_checked: p.get(32).is_some_and(|s| *s == "1"),
+            control_value: p.get(33).and_then(|s| decode_opt_str_hex(s)),
         });
     }
 
@@ -435,6 +456,8 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
     let mut storage_origin = String::new();
     let mut local_storage = Vec::new();
     let mut local_storage_dirty = false;
+    let mut favicon_href = None;
+    let mut select_menus = Vec::new();
 
     loop {
         let mut line = String::new();
@@ -450,6 +473,20 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
         }
         if let Some(async_flag) = tr.strip_prefix("ASYNC\t") {
             has_pending_async = async_flag == "1";
+        } else if let Some(fav_hex) = tr.strip_prefix("FAV\t") {
+            favicon_href = decode_hex_string(fav_hex);
+        } else if let Some(sel_rest) = tr.strip_prefix("SELMENU\t") {
+            let mut it = sel_rest.split('\t');
+            let ord = it.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+            let active = it.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+            let opts: Vec<String> = it
+                .next()
+                .unwrap_or("")
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .filter_map(decode_hex_string)
+                .collect();
+            select_menus.push((ord, opts, active));
         } else if let Some(lsync_rest) = tr.strip_prefix("LSYNC\t") {
             let mut it = lsync_rest.split('\t');
             let orig_hex = it.next().unwrap_or("");
@@ -496,6 +533,8 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
         storage_origin,
         local_storage,
         local_storage_dirty,
+        favicon_href,
+        select_menus,
     })
 }
 
@@ -674,6 +713,20 @@ impl WorkerState {
                 let js_code = decode_hex_string(js_hex).unwrap_or_default();
                 let page = self.current_page.as_mut()?;
                 page.run_inline_js(&js_code, vw);
+                Some(Self::sync_and_snapshot(
+                    page,
+                    &mut self.local_storage_by_origin,
+                    &mut self.session_storage_by_origin,
+                    pid,
+                ))
+            }
+            ["CTL", vw_s, tag_hex, ord_s, opt_s] => {
+                let vw = vw_s.parse::<u32>().unwrap_or(860);
+                let tag = decode_hex_string(tag_hex).unwrap_or_default();
+                let ord = ord_s.parse::<usize>().unwrap_or(0);
+                let opt_idx = opt_s.parse::<i32>().unwrap_or(-1);
+                let page = self.current_page.as_mut()?;
+                let _ = page.interact_control(vw, &tag, ord, opt_idx);
                 Some(Self::sync_and_snapshot(
                     page,
                     &mut self.local_storage_by_origin,
@@ -996,6 +1049,23 @@ impl TabWorkerClient {
         let cmd = format!("TICK\t{viewport_width}\t{elapsed_ms}\n");
         self.send_command_line(&cmd, false)
     }
+
+    pub fn interact_control(
+        &mut self,
+        viewport_width: u32,
+        tag: &str,
+        ord: usize,
+        opt_idx: i32,
+    ) -> RenderSnapshot {
+        let cmd = format!(
+            "CTL\t{}\t{}\t{}\t{}\n",
+            viewport_width,
+            encode_hex(tag.as_bytes()),
+            ord,
+            opt_idx
+        );
+        self.send_command_line(&cmd, false)
+    }
 }
 
 impl Drop for TabWorkerClient {
@@ -1217,9 +1287,9 @@ mod tests {
         let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
 
         assert!(dec.display_list.iter().any(|c| {
-            c.text.contains("Telek v0.4.0")
+            c.text.contains("Telek v0.4.1")
                 && c.text.contains("JS Dizi+Dongu+JSON")
-                && c.text.contains("CSS Specificity+InlineFlow")
+                && c.text.contains("CSS Tablo+SVG Path")
         }));
         assert!(dec.display_list.iter().any(|c| c.bg_gradient.is_some()));
         assert!(

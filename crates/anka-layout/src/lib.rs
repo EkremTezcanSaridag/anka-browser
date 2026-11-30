@@ -66,6 +66,8 @@ pub struct LayoutBox {
     pub is_password: bool,
     pub is_post_form: bool,
     pub is_multiline: bool,
+    pub is_checked: bool,
+    pub control_value: Option<String>,
     pub border_radius: u32,
     pub has_shadow: bool,
     pub is_bold: bool,
@@ -1279,18 +1281,23 @@ pub fn compute_layout_with_images(
     boxes
 }
 
-fn find_option_label(node: &DomNode, selected_only: bool) -> Option<String> {
+fn find_option_info(node: &DomNode, selected_only: bool) -> Option<(String, String)> {
     if let NodeType::Element(tag) = &node.node_type
         && tag == "option"
     {
         let text = node.get_text().trim().to_string();
         if !text.is_empty() && (!selected_only || node.get_attribute("selected").is_some()) {
-            return Some(text);
+            let val = node
+                .get_attribute("value")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| text.clone());
+            return Some((text, val));
         }
         return None;
     }
     for child in &node.children {
-        if let Some(found) = find_option_label(child, selected_only) {
+        if let Some(found) = find_option_info(child, selected_only) {
             return Some(found);
         }
     }
@@ -1324,13 +1331,17 @@ fn layout_node(
 
             // `<select>` açılır kutusu: Yüzlerce `<option>`'ı sayfaya dökmek yerine tek satırlık seçim kutusu çiz!
             if tag_name == "select" {
-                let raw_label = find_option_label(node, true)
-                    .or_else(|| find_option_label(node, false))
-                    .unwrap_or_else(|| "Sec".to_string());
+                let (raw_label, opt_val) = find_option_info(node, true)
+                    .or_else(|| find_option_info(node, false))
+                    .unwrap_or_else(|| ("Sec".to_string(), String::new()));
                 let short: String = raw_label.chars().take(16).collect();
                 let label = format!("{short} ▾");
                 let box_h = 30u32;
                 let box_w = ((label.chars().count() as u32) * 9 + 22).clamp(68, 190);
+                let select_name = node
+                    .get_attribute("name")
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty());
 
                 if *inline_x + box_w > base_x + avail_width && *inline_x > base_x {
                     *current_y += (*last_inline_height).max(box_h) + 10;
@@ -1352,13 +1363,18 @@ fn layout_node(
                     text_align: "left".to_string(),
                     href: None,
                     image_src: None,
-                    onclick: None,
-                    input_name: None,
-                    form_action: None,
+                    onclick: node
+                        .get_attribute("onclick")
+                        .or_else(|| node.get_attribute("onchange"))
+                        .map(str::to_string),
+                    input_name: select_name,
+                    form_action: ctx.form_action.clone(),
                     is_submit: false,
                     is_password: false,
-                    is_post_form: false,
+                    is_post_form: ctx.form_method_post,
                     is_multiline: false,
+                    is_checked: false,
+                    control_value: Some(opt_val),
                     border_radius: 4,
                     has_shadow: false,
                     is_bold: false,
@@ -1416,6 +1432,8 @@ fn layout_node(
                     is_password: false,
                     is_post_form: false,
                     is_multiline: false,
+                    is_checked: false,
+                    control_value: None,
                     border_radius: 0,
                     has_shadow: false,
                     is_bold: false,
@@ -1463,6 +1481,8 @@ fn layout_node(
                     is_password: false,
                     is_post_form: false,
                     is_multiline: false,
+                    is_checked: false,
+                    control_value: None,
                     border_radius: 0,
                     has_shadow: false,
                     is_bold: false,
@@ -1549,6 +1569,8 @@ fn layout_node(
                     is_password: false,
                     is_post_form: false,
                     is_multiline: false,
+                    is_checked: false,
+                    control_value: None,
                     border_radius: 0,
                     has_shadow: false,
                     is_bold: false,
@@ -1572,6 +1594,71 @@ fn layout_node(
                     .trim()
                     .to_lowercase();
                 if input_type == "hidden" {
+                    return;
+                }
+
+                if input_type == "checkbox" || input_type == "radio" {
+                    let is_radio = input_type == "radio";
+                    let is_checked = node.get_attribute("checked").is_some();
+                    let val_attr = node
+                        .get_attribute("value")
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| "on".to_string());
+                    let cb_name = node
+                        .get_attribute("name")
+                        .map(|n| n.trim().to_string())
+                        .filter(|n| !n.is_empty());
+                    let box_size = 20u32;
+                    if *inline_x + box_size > base_x + avail_width && *inline_x > base_x {
+                        *current_y += (*last_inline_height).max(box_size) + 10;
+                        *inline_x = base_x;
+                    }
+                    boxes.push(LayoutBox {
+                        tag: input_type,
+                        text: if is_checked {
+                            if is_radio { "●".to_string() } else { "✓".to_string() }
+                        } else {
+                            String::new()
+                        },
+                        x: *inline_x,
+                        y: *current_y + 4,
+                        width: box_size,
+                        height: box_size,
+                        color: if is_checked { "#ffffff" } else { "#64748b" }.to_string(),
+                        bg_color: Some(if is_checked { "#2563eb" } else { "#ffffff" }.to_string()),
+                        border_color: Some(
+                            if is_checked { "#1d4ed8" } else { "#94a3b8" }.to_string(),
+                        ),
+                        font_size: 13,
+                        padding: 0,
+                        text_align: "center".to_string(),
+                        href: None,
+                        image_src: None,
+                        onclick: node
+                            .get_attribute("onclick")
+                            .or_else(|| node.get_attribute("onchange"))
+                            .map(str::to_string),
+                        input_name: cb_name,
+                        form_action: ctx.form_action.clone(),
+                        is_submit: false,
+                        is_password: false,
+                        is_post_form: ctx.form_method_post,
+                        is_multiline: false,
+                        is_checked,
+                        control_value: Some(val_attr),
+                        border_radius: if is_radio { 10 } else { 4 },
+                        has_shadow: false,
+                        is_bold: true,
+                        is_italic: false,
+                        z_index: ctx.inherited_z_index,
+                        opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
+                        font_family: None,
+                        hover_color: None,
+                        hover_bg_color: None,
+                    });
+                    *inline_x += box_size + 8;
+                    *last_inline_height = (*last_inline_height).max(box_size + 4);
                     return;
                 }
 
@@ -1651,6 +1738,8 @@ fn layout_node(
                     is_password,
                     is_post_form: ctx.form_method_post,
                     is_multiline: false,
+                    is_checked: false,
+                    control_value: None,
                     border_radius: 5,
                     has_shadow: is_submit,
                     is_bold: is_submit,
@@ -1727,6 +1816,8 @@ fn layout_node(
                     is_password: false,
                     is_post_form: ctx.form_method_post,
                     is_multiline: true,
+                    is_checked: false,
+                    control_value: None,
                     border_radius: 6,
                     has_shadow: false,
                     is_bold: false,
@@ -1904,6 +1995,7 @@ fn layout_node(
                 matches!(&ch.node_type, NodeType::Element(t) if is_inline_html_tag(t))
             });
 
+            let is_table = tag_name == "table";
             let is_table_row = tag_name == "tr";
             let is_grid = own_style.display == "grid";
             let flex_items: Vec<&DomNode> = if own_style.display == "flex" || is_grid || is_table_row {
@@ -1921,7 +2013,21 @@ fn layout_node(
             ) && (own_style.bg_color.is_some()
                 || own_style.border_color.is_some());
 
-            if is_grid && !flex_items.is_empty() {
+            if is_table {
+                layout_table_element(
+                    node,
+                    &own_style,
+                    &next_ctx,
+                    rules,
+                    image_sizes,
+                    flow_base_x,
+                    box_avail_w,
+                    flow_y,
+                    flow_inline_x,
+                    flow_inline_h,
+                    boxes,
+                );
+            } else if is_grid && !flex_items.is_empty() {
                 // 0.5. CSS GRID (`display: grid` + `grid-template-columns`)
                 let gap = own_style.gap;
                 let col_widths = parse_grid_column_widths(
@@ -2089,6 +2195,8 @@ fn layout_node(
                     is_password: false,
                     is_post_form: false,
                     is_multiline: false,
+                    is_checked: false,
+                    control_value: None,
                     border_radius: own_style.border_radius,
                     has_shadow: own_style.has_shadow,
                     is_bold: own_style.font_bold.unwrap_or(false),
@@ -2196,7 +2304,9 @@ fn layout_node(
 
             // Ebeveyn `.kart` / `<div>` zaten kart arka planını çizdiyse, içindeki düz metin
             // satırlarının her birine tekrar tekrar çerçeve/arka plan basma!
-            if ctx.container_painted_bg && matches!(current_tag, "p" | "li" | "div" | "span") {
+            if ctx.container_painted_bg
+                && matches!(current_tag, "p" | "li" | "div" | "span" | "td" | "th")
+            {
                 style.bg_color = None;
                 style.border_color = None;
                 style.hover_bg_color = None;
@@ -2204,7 +2314,7 @@ fn layout_node(
             }
             let text_is_bold = style
                 .font_bold
-                .unwrap_or(matches!(current_tag, "h1" | "h2" | "h3" | "strong" | "b"));
+                .unwrap_or(matches!(current_tag, "h1" | "h2" | "h3" | "strong" | "b" | "th"));
             let text_is_italic = style
                 .font_italic
                 .unwrap_or(matches!(current_tag, "em" | "i"));
@@ -2291,6 +2401,8 @@ fn layout_node(
                         is_password: false,
                         is_post_form: ctx.form_method_post,
                         is_multiline: false,
+                        is_checked: false,
+                        control_value: None,
                         border_radius: style.border_radius,
                         has_shadow: style.has_shadow,
                         is_bold: text_is_bold,
@@ -2361,6 +2473,8 @@ fn layout_node(
                     is_password: false,
                     is_post_form: false,
                     is_multiline: false,
+                    is_checked: false,
+                    control_value: None,
                     border_radius: style.border_radius,
                     has_shadow: style.has_shadow,
                     is_bold: text_is_bold,
@@ -2411,6 +2525,8 @@ fn layout_node(
                     is_password: false,
                     is_post_form: false,
                     is_multiline: false,
+                    is_checked: false,
+                    control_value: None,
                     border_radius: if has_own_frame { 0 } else { style.border_radius },
                     has_shadow: if has_own_frame { false } else { style.has_shadow },
                     is_bold: text_is_bold,
@@ -2480,6 +2596,27 @@ fn collect_svg_shapes(node: &DomNode, out: &mut Vec<String>) {
                 let sw = node.get_attribute("stroke-width").unwrap_or("2").trim();
                 out.push(format!("L:{x1}^{y1}^{x2}^{y2}^{stroke}^{sw}"));
             }
+            "path" => {
+                if let Some(d_raw) = node.get_attribute("d") {
+                    let d_clean = d_raw
+                        .chars()
+                        .map(|c| match c {
+                            ',' | '\t' | '\r' | '\n' | '|' | ';' | '^' => ' ',
+                            _ => c,
+                        })
+                        .collect::<String>()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !d_clean.is_empty() {
+                        let fill = sanitize_svg_token(node.get_attribute("fill").unwrap_or("#0f172a"));
+                        let stroke =
+                            sanitize_svg_token(node.get_attribute("stroke").unwrap_or("none"));
+                        let sw = node.get_attribute("stroke-width").unwrap_or("1.5").trim();
+                        out.push(format!("P:{d_clean}^{fill}^{stroke}^{sw}"));
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2529,6 +2666,373 @@ fn build_svg_spec(node: &DomNode, avail_width: u32) -> (u32, u32, String) {
         shapes.join(";")
     );
     (w, h, spec)
+}
+
+fn collect_table_rows<'a>(node: &'a DomNode, out: &mut Vec<&'a DomNode>) {
+    for ch in &node.children {
+        if let NodeType::Element(tag) = &ch.node_type {
+            if tag == "tr" {
+                out.push(ch);
+            } else if matches!(tag.as_str(), "thead" | "tbody" | "tfoot") {
+                collect_table_rows(ch, out);
+            }
+        }
+    }
+}
+
+fn collect_plain_text(node: &DomNode, out: &mut String) {
+    match &node.node_type {
+        NodeType::Text(t) => {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(t.trim());
+        }
+        NodeType::Element(_) => {
+            for c in &node.children {
+                collect_plain_text(c, out);
+            }
+        }
+    }
+}
+
+fn compute_table_column_widths(
+    rows: &[Vec<(&DomNode, usize)>],
+    col_count: usize,
+    avail_w: u32,
+    gap: u32,
+    parent_ctx: &NodeContext,
+    rules: &[CssRule],
+) -> Vec<u32> {
+    let total_gaps = gap.saturating_mul((col_count as u32).saturating_sub(1));
+    let usable_w = avail_w.saturating_sub(total_gaps).max(col_count as u32 * 40);
+    let mut fixed_w: Vec<Option<u32>> = vec![None; col_count];
+    let mut text_weights: Vec<u32> = vec![4; col_count];
+
+    for row in rows {
+        let mut ci = 0usize;
+        for (cell, span) in row {
+            if ci >= col_count {
+                break;
+            }
+            if *span == 1 {
+                let c_own = extract_own_attrs(cell);
+                let tag = match &cell.node_type {
+                    NodeType::Element(t) => t.as_str(),
+                    _ => "td",
+                };
+                let c_style = resolve_element_style(
+                    tag,
+                    c_own.id.as_deref(),
+                    &c_own.classes,
+                    &c_own.attrs,
+                    &parent_ctx.ancestors,
+                    &c_own.inline_decls,
+                    rules,
+                    parent_ctx.viewport_width,
+                );
+                if let Some(w_spec) = c_style.width {
+                    fixed_w[ci] = Some(w_spec.resolve(usable_w).clamp(40, usable_w));
+                } else if let Some(attr_w) = cell
+                    .get_attribute("width")
+                    .and_then(|s| s.trim().trim_end_matches("px").parse::<u32>().ok())
+                {
+                    fixed_w[ci] = Some(attr_w.clamp(40, usable_w));
+                }
+                let mut txt = String::new();
+                collect_plain_text(cell, &mut txt);
+                let len = (txt.chars().count() as u32).clamp(4, 36);
+                text_weights[ci] = text_weights[ci].max(len);
+            }
+            ci += *span;
+        }
+    }
+
+    let fixed_sum: u32 = fixed_w.iter().flatten().sum();
+    let flex_indices: Vec<usize> = fixed_w
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| v.is_none().then_some(i))
+        .collect();
+
+    if flex_indices.is_empty() || fixed_sum >= usable_w {
+        let eq = (usable_w / col_count as u32).max(40);
+        return vec![eq; col_count];
+    }
+
+    let rem_w = usable_w - fixed_sum;
+    let total_weight: u32 = flex_indices.iter().map(|&i| text_weights[i]).sum::<u32>().max(1);
+    let min_col = (rem_w / flex_indices.len() as u32).min(48);
+    let mut widths = vec![0u32; col_count];
+    for i in 0..col_count {
+        widths[i] = match fixed_w[i] {
+            Some(fw) => fw,
+            None => ((rem_w * text_weights[i]) / total_weight).max(min_col),
+        };
+    }
+    let sum_now: u32 = widths.iter().sum();
+    if sum_now > usable_w {
+        let scale = usable_w as f32 / sum_now as f32;
+        for w in &mut widths {
+            *w = ((*w as f32 * scale) as u32).max(40);
+        }
+    }
+    widths
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_table_element(
+    node: &DomNode,
+    table_style: &ResolvedStyle,
+    table_ctx: &NodeContext,
+    rules: &[CssRule],
+    image_sizes: &HashMap<String, (u32, u32)>,
+    flow_base_x: u32,
+    box_avail_w: u32,
+    flow_y: &mut u32,
+    flow_inline_x: &mut u32,
+    flow_inline_h: &mut u32,
+    boxes: &mut Vec<LayoutBox>,
+) {
+    if *flow_inline_x > flow_base_x {
+        *flow_y += *flow_inline_h + 10;
+        *flow_inline_x = flow_base_x;
+        *flow_inline_h = 0;
+    }
+
+    let mut row_nodes = Vec::new();
+    collect_table_rows(node, &mut row_nodes);
+    if row_nodes.is_empty() {
+        return;
+    }
+
+    let rows_cells: Vec<Vec<(&DomNode, usize)>> = row_nodes
+        .iter()
+        .map(|tr| {
+            tr.children
+                .iter()
+                .filter_map(|ch| {
+                    if let NodeType::Element(t) = &ch.node_type
+                        && matches!(t.as_str(), "td" | "th")
+                    {
+                        let span = ch
+                            .get_attribute("colspan")
+                            .and_then(|s| s.trim().parse::<usize>().ok())
+                            .unwrap_or(1)
+                            .clamp(1, 16);
+                        Some((ch, span))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .collect();
+
+    let col_count = rows_cells
+        .iter()
+        .map(|r| r.iter().map(|(_, s)| *s).sum::<usize>())
+        .max()
+        .unwrap_or(0);
+    if col_count == 0 {
+        return;
+    }
+
+    let attr_border = node
+        .get_attribute("border")
+        .is_some_and(|b| b.trim() != "0" && !b.trim().is_empty());
+    let table_has_border = attr_border || table_style.border_color.is_some();
+    let gap = if table_has_border { 2u32 } else { 8u32 };
+
+    let mut row_ctx = table_ctx.clone();
+    row_ctx.current_style = table_style.clone();
+    let col_widths = compute_table_column_widths(
+        &rows_cells,
+        col_count,
+        box_avail_w,
+        gap,
+        &row_ctx,
+        rules,
+    );
+
+    let mut row_start_y = *flow_y;
+    for (r_idx, row) in rows_cells.iter().enumerate() {
+        let tr_node = row_nodes[r_idx];
+        let tr_own = extract_own_attrs(tr_node);
+        let tr_style = resolve_element_style(
+            "tr",
+            tr_own.id.as_deref(),
+            &tr_own.classes,
+            &tr_own.attrs,
+            &row_ctx.ancestors,
+            &tr_own.inline_decls,
+            rules,
+            row_ctx.viewport_width,
+        );
+        let mut cell_parent_ctx = row_ctx.clone();
+        cell_parent_ctx.ancestors.push(AncestorInfo {
+            tag: "tr".to_string(),
+            id: tr_own.id.clone(),
+            classes: tr_own.classes.clone(),
+            attrs: tr_own.attrs.clone(),
+        });
+
+        let mut col_idx = 0usize;
+        let mut cell_x = flow_base_x;
+        let mut max_bottom_y = row_start_y;
+        let mut row_cell_box_indices: Vec<usize> = Vec::new();
+
+        for &(cell, span) in row {
+            if col_idx >= col_count {
+                break;
+            }
+            let take_cols = span.min(col_count - col_idx);
+            let cell_w: u32 = col_widths[col_idx..(col_idx + take_cols)]
+                .iter()
+                .sum::<u32>()
+                + gap.saturating_mul((take_cols as u32).saturating_sub(1));
+
+            let cell_tag = match &cell.node_type {
+                NodeType::Element(t) => t.as_str(),
+                _ => "td",
+            };
+            let cell_own = extract_own_attrs(cell);
+            let mut cell_style = resolve_element_style(
+                cell_tag,
+                cell_own.id.as_deref(),
+                &cell_own.classes,
+                &cell_own.attrs,
+                &cell_parent_ctx.ancestors,
+                &cell_own.inline_decls,
+                rules,
+                cell_parent_ctx.viewport_width,
+            );
+            if tr_style.bg_color.is_some() && cell_style.bg_color.is_none() {
+                cell_style.bg_color = tr_style.bg_color.clone();
+            }
+            let default_th_bg = cell_tag == "th" && (table_has_border || rows_cells.len() > 1);
+            let cell_bg = cell_style
+                .bg_color
+                .clone()
+                .or_else(|| default_th_bg.then(|| "#f1f5f9".to_string()));
+            let cell_border = cell_style.border_color.clone().or_else(|| {
+                table_has_border.then(|| {
+                    table_style
+                        .border_color
+                        .clone()
+                        .unwrap_or_else(|| "#cbd5e1".to_string())
+                })
+            });
+
+            let has_cell_frame = cell_bg.is_some() || cell_border.is_some();
+            let mut cell_y = row_start_y;
+            let mut inner_x = cell_x;
+            let mut inner_w = cell_w.max(40);
+            let mut inner_ctx = cell_parent_ctx.clone();
+            inner_ctx.tag = cell_tag.to_string();
+            inner_ctx.current_style = cell_style.clone();
+            inner_ctx.ancestors.push(AncestorInfo {
+                tag: cell_tag.to_string(),
+                id: cell_own.id.clone(),
+                classes: cell_own.classes.clone(),
+                attrs: cell_own.attrs.clone(),
+            });
+
+            if has_cell_frame {
+                let pad_x = if cell_style.has_explicit_padding {
+                    cell_style.padding_left.max(4)
+                } else {
+                    8
+                };
+                let pad_y = if cell_style.has_explicit_padding {
+                    cell_style.padding_top.max(4)
+                } else {
+                    6
+                };
+                let frame_idx = boxes.len();
+                boxes.push(LayoutBox {
+                    tag: cell_tag.to_string(),
+                    text: String::new(),
+                    x: cell_x,
+                    y: row_start_y,
+                    width: cell_w,
+                    height: 0,
+                    color: cell_style.color.clone(),
+                    bg_color: cell_bg,
+                    border_color: cell_border,
+                    font_size: cell_style.font_size,
+                    padding: pad_x,
+                    text_align: cell_style.text_align.clone(),
+                    href: None,
+                    image_src: None,
+                    onclick: None,
+                    input_name: None,
+                    form_action: None,
+                    is_submit: false,
+                    is_password: false,
+                    is_post_form: false,
+                    is_multiline: false,
+                    is_checked: false,
+                    control_value: None,
+                    border_radius: cell_style.border_radius,
+                    has_shadow: false,
+                    is_bold: cell_tag == "th" || cell_style.font_bold.unwrap_or(false),
+                    is_italic: cell_style.font_italic.unwrap_or(false),
+                    z_index: cell_style.z_index,
+                    opacity_pct: cell_style.opacity_pct.unwrap_or(100),
+                    font_family: cell_style.font_family.clone(),
+                    hover_color: None,
+                    hover_bg_color: None,
+                });
+                row_cell_box_indices.push(frame_idx);
+                inner_ctx.container_painted_bg = true;
+                inner_x = cell_x + pad_x;
+                inner_w = cell_w.saturating_sub(pad_x * 2).max(24);
+                cell_y += pad_y;
+            }
+
+            let mut cell_inline_x = inner_x;
+            let mut cell_inline_h = 0u32;
+            for child in &cell.children {
+                layout_node(
+                    child,
+                    &inner_ctx,
+                    rules,
+                    image_sizes,
+                    inner_x,
+                    inner_w,
+                    &mut cell_y,
+                    &mut cell_inline_x,
+                    &mut cell_inline_h,
+                    boxes,
+                );
+            }
+            if cell_inline_x > inner_x {
+                cell_y += cell_inline_h + 6;
+            }
+            if has_cell_frame {
+                let pad_b = if cell_style.has_explicit_padding {
+                    cell_style.padding_bottom.max(4)
+                } else {
+                    4
+                };
+                cell_y += pad_b;
+            }
+            if cell_y > max_bottom_y {
+                max_bottom_y = cell_y;
+            }
+            cell_x += cell_w + gap;
+            col_idx += take_cols;
+        }
+
+        let row_h = max_bottom_y.saturating_sub(row_start_y).max(28);
+        for bi in row_cell_box_indices {
+            boxes[bi].height = row_h;
+        }
+        row_start_y = row_start_y + row_h + gap;
+    }
+
+    *flow_y = row_start_y + table_style.margin_bottom;
 }
 
 #[cfg(test)]
@@ -3036,5 +3540,77 @@ mod tests {
 
         // Inline akis: <b> ve <a> tek satir icinde 28 karakter siniri olmadan duzgun akmali:
         assert!(kutular.iter().any(|b| b.tag == "a" && b.text == "uzun link"));
+    }
+
+    #[test]
+    fn test_tablo_cok_satir_hizalama_th_ve_colspan() {
+        let html = concat!(
+            "<body><table border=\"1\">",
+            "<thead><tr><th>Mod</th><th>Motor</th><th>Durum</th></tr></thead>",
+            "<tbody>",
+            "<tr><td>Telek</td><td>Saf Rust</td><td>100</td></tr>",
+            "<tr><td colspan=\"2\">Genis Hucre</td><td>OK</td></tr>",
+            "</tbody></table></body>"
+        );
+        let dom = parse_html(html);
+        let boxes = compute_layout(&dom, &[], 800);
+
+        let mod_h = boxes.iter().find(|b| b.text == "Mod").unwrap();
+        let telek = boxes.iter().find(|b| b.text == "Telek").unwrap();
+        let genis = boxes.iter().find(|b| b.text == "Genis Hucre").unwrap();
+        let durum_h = boxes.iter().find(|b| b.text == "Durum").unwrap();
+        let n100 = boxes.iter().find(|b| b.text == "100").unwrap();
+        let ok = boxes.iter().find(|b| b.text == "OK").unwrap();
+
+        // Aynı sütundaki hücreler aynı X başlangıcına hizalanmalı:
+        assert_eq!(mod_h.x, telek.x);
+        assert_eq!(telek.x, genis.x);
+        assert_eq!(durum_h.x, n100.x);
+        assert_eq!(n100.x, ok.x);
+        assert!(mod_h.is_bold);
+
+        // `colspan="2"` kapsayıcı hücresi iki sütun toplamına denk genişlikte olmalı:
+        let genis_frame = boxes
+            .iter()
+            .find(|b| b.tag == "td" && b.text.is_empty() && b.y == genis.y - 6)
+            .unwrap();
+        let telek_frame = boxes
+            .iter()
+            .find(|b| b.tag == "td" && b.text.is_empty() && b.y == telek.y - 6 && b.x == telek.x - 8)
+            .unwrap();
+        assert!(genis_frame.width > telek_frame.width);
+    }
+
+    #[test]
+    fn test_v041_checkbox_radio_ve_svg_path() {
+        let html = concat!(
+            "<body><form action=\"/gonder\">",
+            "<input type=\"checkbox\" name=\"kabul\" value=\"evet\" checked>",
+            "<input type=\"radio\" name=\"sec\" value=\"tr\" checked>",
+            "<input type=\"radio\" name=\"sec\" value=\"en\">",
+            "<select name=\"dil\"><option value=\"tr\">Turkce</option><option value=\"en\" selected>English</option></select>",
+            "</form>",
+            "<svg width=\"32\" height=\"32\" viewBox=\"0 0 32 32\"><path d=\"M 2 2 L 30 16 L 2 30 Z\" fill=\"#1d4ed8\" stroke=\"#ffffff\" stroke-width=\"2\"/></svg>",
+            "</body>"
+        );
+        let boxes = compute_layout(&parse_html(html), &[], 800);
+
+        let cb = boxes.iter().find(|b| b.tag == "checkbox").unwrap();
+        assert!(cb.is_checked);
+        assert_eq!(cb.control_value.as_deref(), Some("evet"));
+        assert_eq!(cb.width, 20);
+
+        let radios: Vec<_> = boxes.iter().filter(|b| b.tag == "radio").collect();
+        assert_eq!(radios.len(), 2);
+        assert!(radios[0].is_checked);
+        assert!(!radios[1].is_checked);
+
+        let sel = boxes.iter().find(|b| b.tag == "select").unwrap();
+        assert_eq!(sel.input_name.as_deref(), Some("dil"));
+        assert_eq!(sel.control_value.as_deref(), Some("en"));
+
+        let svg = boxes.iter().find(|b| b.tag == "svg").unwrap();
+        let spec = svg.image_src.as_deref().unwrap();
+        assert!(spec.contains("P:M 2 2 L 30 16 L 2 30 Z^#1d4ed8^#ffffff^2"));
     }
 }

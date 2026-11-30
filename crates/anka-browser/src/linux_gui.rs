@@ -54,6 +54,12 @@ const GDK_KEY_BACKSPACE: u32 = 0xff08;
 const GDK_KEY_TAB: u32 = 0xff09;
 const GDK_KEY_RETURN: u32 = 0xff0d;
 const GDK_KEY_ESCAPE: u32 = 0xff1b;
+const GDK_KEY_HOME: u32 = 0xff50;
+const GDK_KEY_UP: u32 = 0xff52;
+const GDK_KEY_DOWN: u32 = 0xff54;
+const GDK_KEY_PAGE_UP: u32 = 0xff55;
+const GDK_KEY_PAGE_DOWN: u32 = 0xff56;
+const GDK_KEY_END: u32 = 0xff57;
 const GDK_KEY_KP_ENTER: u32 = 0xff8d;
 const GDK_KEY_F5: u32 = 0xffc2;
 const GDK_KEY_KP_ADD: u32 = 0xffab;
@@ -526,6 +532,7 @@ struct LinuxGuiApp {
 
 static LINUX_APP: Mutex<Option<LinuxGuiApp>> = Mutex::new(None);
 static CONTEXT_MENU_TARGET: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
+static ACTIVE_SELECT_ORD: Mutex<Option<usize>> = Mutex::new(None);
 
 fn to_cstr(s: &str) -> CString {
     CString::new(s).unwrap_or_else(|_| CString::new("").unwrap())
@@ -1179,6 +1186,43 @@ unsafe fn show_canvas_context_menu(
     }
 }
 
+unsafe extern "C" fn on_select_option_chosen(_widget: *mut GtkWidget, data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    let opt_idx = data as usize;
+    let ord_opt = ACTIVE_SELECT_ORD.lock().ok().and_then(|mut s| s.take());
+    if let Some(ord) = ord_opt
+        && let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        app.state.choose_select_option(ord, opt_idx);
+        arayuzu_guncelle(api, app);
+    }
+}
+
+unsafe fn show_select_popup_menu(
+    api: &GtkCairoApi,
+    event: *const GdkEvent,
+    ord: usize,
+    opts: &[(String, bool)],
+) {
+    if let Ok(mut slot) = ACTIVE_SELECT_ORD.lock() {
+        *slot = Some(ord);
+    }
+    unsafe {
+        let menu = (api.gtk_menu_new)();
+        for (i, (label, active)) in opts.iter().enumerate() {
+            let text = if *active {
+                format!("✓ {label}")
+            } else {
+                format!("   {label}")
+            };
+            append_context_item(api, menu, &text, on_select_option_chosen as GCallback, i);
+        }
+        (api.gtk_widget_show_all)(menu);
+        (api.gtk_menu_popup_at_pointer)(menu, event);
+    }
+}
+
 unsafe extern "C" fn on_async_timer_tick(_data: *mut c_void) -> c_int {
     let Some(api) = gtk_api() else { return 0 };
     if let Ok(mut guard) = LINUX_APP.lock()
@@ -1201,12 +1245,22 @@ unsafe extern "C" fn on_canvas_motion_notify(
     if unsafe { (api.gdk_event_get_coords)(event, &mut x, &mut y) } == 0 {
         return 0;
     }
-    let redraw = LINUX_APP
-        .lock()
-        .ok()
-        .and_then(|mut g| g.as_mut().map(|app| app.state.update_hover(x as i32, y as i32)))
-        .unwrap_or(false);
-    if redraw {
+    let update_res = LINUX_APP.lock().ok().and_then(|mut g| {
+        g.as_mut().and_then(|app| {
+            app.state
+                .update_hover(x as i32, y as i32)
+                .then(|| app.state.status_message())
+        })
+    });
+    if let Some(status_text) = update_res {
+        let status_c = to_cstr(&status_text);
+        if let Ok(guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_ref()
+        {
+            unsafe {
+                (api.gtk_label_set_text)(app.status_label as *mut GtkLabel, status_c.as_ptr());
+            }
+        }
         unsafe {
             (api.gtk_widget_queue_draw)(widget);
         }
@@ -1243,15 +1297,28 @@ unsafe extern "C" fn on_canvas_button_press(
         return 0;
     }
 
+    unsafe {
+        (api.gtk_widget_grab_focus)(widget);
+    }
+
+    let select_popup = LINUX_APP.lock().ok().and_then(|g| {
+        g.as_ref().and_then(|app| {
+            app.state
+                .select_menu_at(x as i32, y as i32)
+                .filter(|(_, opts)| opts.len() > 1)
+        })
+    });
+    if let Some((ord, opts)) = select_popup {
+        unsafe {
+            show_select_popup_menu(api, event, ord, &opts);
+        }
+        return 1;
+    }
+
     let action = if let Ok(mut guard) = LINUX_APP.lock()
         && let Some(app) = guard.as_mut()
     {
         let act = app.state.click_at(x as i32, y as i32);
-        if app.state.focused_input().is_some() {
-            unsafe {
-                (api.gtk_widget_grab_focus)(widget);
-            }
-        }
         if act == ClickAction::Redraw {
             arayuzu_guncelle(api, app);
         }
@@ -1265,8 +1332,7 @@ unsafe extern "C" fn on_canvas_button_press(
     0
 }
 
-/// Tuval üzerindeki odaklı bir HTML `<input>` kutusuna klavyeden harf yazıldığında,
-/// `Tab`/`Shift+Tab` ile alan değiştiğinde, `Escape` ile çıkıldığında veya `Enter` basıldığında çalışır!
+/// Tuval üzerindeki klavye olaylarını (form girişi, `Tab`/`Shift+Tab` veya ok tuşlarıyla sayfa kaydırma) işler!
 unsafe extern "C" fn on_canvas_key_press(
     widget: *mut GtkWidget,
     event: *const GdkEvent,
@@ -1286,32 +1352,62 @@ unsafe extern "C" fn on_canvas_key_press(
 
     let mut submit_action = ClickAction::None;
     let mut handled = false;
+    let visible_h = unsafe { (api.gtk_widget_get_allocated_height)(widget) }.max(200);
 
     if let Ok(mut guard) = LINUX_APP.lock()
         && let Some(app) = guard.as_mut()
-        && app.state.focused_input().is_some()
     {
-        if keyval == GDK_KEY_TAB || keyval == GDK_KEY_ISO_LEFT_TAB {
-            let reverse = keyval == GDK_KEY_ISO_LEFT_TAB || (mod_state & GDK_SHIFT_MASK) != 0;
-            handled = app.state.focus_next_input(reverse);
-        } else if keyval == GDK_KEY_ESCAPE {
-            handled = app.state.blur_input();
-        } else if keyval == GDK_KEY_BACKSPACE {
-            handled = app.state.backspace_input();
-        } else if keyval == GDK_KEY_RETURN || keyval == GDK_KEY_KP_ENTER {
-            if app.state.focused_is_multiline() {
-                handled = app.state.type_char('\n');
+        if app.state.focused_input().is_some() {
+            if keyval == GDK_KEY_TAB || keyval == GDK_KEY_ISO_LEFT_TAB {
+                let reverse = keyval == GDK_KEY_ISO_LEFT_TAB || (mod_state & GDK_SHIFT_MASK) != 0;
+                handled = app.state.focus_next_input(reverse);
+            } else if keyval == GDK_KEY_ESCAPE {
+                handled = app.state.blur_input();
+            } else if keyval == GDK_KEY_BACKSPACE {
+                handled = app.state.backspace_input();
+            } else if keyval == GDK_KEY_RETURN || keyval == GDK_KEY_KP_ENTER {
+                if app.state.focused_is_multiline() {
+                    handled = app.state.type_char('\n');
+                } else {
+                    submit_action = app.state.submit_focused_form();
+                    handled = true;
+                }
             } else {
-                submit_action = app.state.submit_focused_form();
-                handled = true;
+                let uni = unsafe { (api.gdk_keyval_to_unicode)(keyval) };
+                if let Some(ch) = char::from_u32(uni)
+                    && !ch.is_control()
+                {
+                    handled = app.state.type_char(ch);
+                }
             }
         } else {
-            let uni = unsafe { (api.gdk_keyval_to_unicode)(keyval) };
-            if let Some(ch) = char::from_u32(uni)
-                && !ch.is_control()
-            {
-                handled = app.state.type_char(ch);
-            }
+            handled = match keyval {
+                GDK_KEY_UP => {
+                    app.state.scroll_by(-48);
+                    true
+                }
+                GDK_KEY_DOWN => {
+                    app.state.scroll_by(48);
+                    true
+                }
+                GDK_KEY_PAGE_UP => {
+                    app.state.scroll_page(visible_h, true);
+                    true
+                }
+                GDK_KEY_PAGE_DOWN => {
+                    app.state.scroll_page(visible_h, false);
+                    true
+                }
+                GDK_KEY_HOME => {
+                    app.state.scroll_home();
+                    true
+                }
+                GDK_KEY_END => {
+                    app.state.scroll_end(visible_h);
+                    true
+                }
+                _ => false,
+            };
         }
         if handled {
             unsafe {

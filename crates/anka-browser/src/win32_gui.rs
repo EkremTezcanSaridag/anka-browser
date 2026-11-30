@@ -56,6 +56,7 @@ const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_TIMER: u32 = 0x0113;
 
 const MF_STRING: u32 = 0x0000;
+const MF_CHECKED: u32 = 0x0008;
 const TPM_RIGHTBUTTON: u32 = 0x0002;
 const TPM_RETURNCMD: u32 = 0x0100;
 const ID_TIMER_ASYNC: usize = 1;
@@ -66,6 +67,12 @@ const VK_RETURN: usize = 0x0D;
 const VK_SHIFT: i32 = 0x10;
 const VK_CONTROL: i32 = 0x11;
 const VK_ESCAPE: usize = 0x1B;
+const VK_PRIOR: usize = 0x21;
+const VK_NEXT: usize = 0x22;
+const VK_END: usize = 0x23;
+const VK_HOME: usize = 0x24;
+const VK_UP: usize = 0x26;
+const VK_DOWN: usize = 0x28;
 const VK_NUMPAD0: usize = 0x60;
 const VK_ADD: usize = 0x6B;
 const VK_SUBTRACT: usize = 0x6D;
@@ -118,6 +125,7 @@ const ID_CTX_VIEW_SOURCE: usize = 306;
 const ID_CTX_DEVTOOLS: usize = 307;
 const ID_CTX_OPEN_FILE: usize = 308;
 const ID_CTX_HISTORY: usize = 309;
+const ID_SELECT_OPT_BASE: usize = 400;
 
 const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
 const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
@@ -1526,20 +1534,72 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let click_x = (lparam & 0xFFFF) as i16 as i32;
             let click_y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let select_popup = DURUM.lock().ok().and_then(|g| {
+                g.as_ref().and_then(|st| {
+                    let top_y = top_canvas_offset(&st.state);
+                    if click_y >= top_y {
+                        st.state
+                            .select_menu_at(click_x, click_y - top_y)
+                            .filter(|(_, opts)| opts.len() > 1)
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some((ord, opts)) = select_popup {
+                let mut pt = POINT {
+                    x: click_x,
+                    y: click_y,
+                };
+                let chosen = unsafe {
+                    SetFocus(hwnd);
+                    ClientToScreen(hwnd, &mut pt);
+                    let menu = CreatePopupMenu();
+                    for (i, (lbl, is_active)) in opts.iter().enumerate() {
+                        let flag = if *is_active {
+                            MF_STRING | MF_CHECKED
+                        } else {
+                            MF_STRING
+                        };
+                        let w_lbl = to_wide(lbl);
+                        AppendMenuW(menu, flag, ID_SELECT_OPT_BASE + i, w_lbl.as_ptr());
+                    }
+                    let sel = TrackPopupMenu(
+                        menu,
+                        TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                        pt.x,
+                        pt.y,
+                        0,
+                        hwnd,
+                        null(),
+                    );
+                    DestroyMenu(menu);
+                    sel as usize
+                };
+                if chosen >= ID_SELECT_OPT_BASE {
+                    let opt_idx = chosen - ID_SELECT_OPT_BASE;
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        st.state.choose_select_option(ord, opt_idx);
+                        pencereyi_yenile(hwnd, st);
+                    }
+                }
+                return 0;
+            }
+
             let action = {
                 let mut guard = DURUM.lock().ok();
                 if let Some(st) = guard.as_mut().and_then(|g| g.as_mut()) {
                     let top_y = top_canvas_offset(&st.state);
                     let act = if click_y >= top_y {
+                        unsafe {
+                            SetFocus(hwnd);
+                        }
                         st.state.click_at(click_x, click_y - top_y)
                     } else {
                         ClickAction::None
                     };
-                    if st.state.focused_input().is_some() {
-                        unsafe {
-                            SetFocus(hwnd);
-                        }
-                    }
                     if act == ClickAction::Redraw {
                         pencereyi_yenile(hwnd, st);
                     }
@@ -2330,7 +2390,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
             if msg.message == WM_KEYDOWN {
                 let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
                 let shift = (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
-                let (input_focused, find_open, find_edit_hwnd) = DURUM
+                let (input_focused, find_open, find_edit_hwnd, url_edit_hwnd) = DURUM
                     .lock()
                     .ok()
                     .and_then(|g| {
@@ -2339,10 +2399,11 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                                 s.state.focused_input().is_some(),
                                 s.state.is_find_open(),
                                 s.find_edit as HWND,
+                                s.url_edit as HWND,
                             )
                         })
                     })
-                    .unwrap_or((false, false, null_mut()));
+                    .unwrap_or((false, false, null_mut(), null_mut()));
 
                 if input_focused && msg.wParam == VK_TAB {
                     if let Ok(mut guard) = DURUM.lock()
@@ -2472,6 +2533,38 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                         .unwrap_or_default();
                     if !cur.is_empty() && !cur.starts_with("view-source:") {
                         sayfayi_yukle_ve_yenile(hwnd, &format!("view-source:{cur}"), true);
+                    }
+                    continue;
+                } else if !input_focused
+                    && msg.hwnd != url_edit_hwnd
+                    && msg.hwnd != find_edit_hwnd
+                    && matches!(
+                        msg.wParam,
+                        VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END
+                    )
+                {
+                    let mut rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 900,
+                        bottom: 600,
+                    };
+                    GetClientRect(hwnd, &mut rc);
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        let visible_h = (rc.bottom - top_canvas_offset(&st.state) - STATUS_HEIGHT)
+                            .max(200);
+                        match msg.wParam {
+                            VK_UP => st.state.scroll_by(-48),
+                            VK_DOWN => st.state.scroll_by(48),
+                            VK_PRIOR => st.state.scroll_page(visible_h, true),
+                            VK_NEXT => st.state.scroll_page(visible_h, false),
+                            VK_HOME => st.state.scroll_home(),
+                            VK_END => st.state.scroll_end(visible_h),
+                            _ => {}
+                        }
+                        InvalidateRect(hwnd, null(), 0);
                     }
                     continue;
                 } else if !input_focused && msg.wParam == VK_RETURN {

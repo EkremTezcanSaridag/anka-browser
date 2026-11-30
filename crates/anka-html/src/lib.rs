@@ -74,6 +74,11 @@ impl DomNode {
         }
     }
 
+    /// Etiketten belirtilen özelliği kaldırır (`checked`, `selected` vb.).
+    pub fn remove_attribute(&mut self, name: &str) {
+        self.attributes.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+    }
+
     /// Bu düğümün tüm çocuklarını temizleyip içine tek bir düz yazı (`NodeType::Text`) yerleştirir.
     /// JavaScript'teki `element.innerText = "..."` / `textContent = "..."` işleminin karşılığıdır!
     pub fn set_text(&mut self, new_text: &str) {
@@ -571,6 +576,29 @@ fn collect_stylesheet_links(node: &DomNode, out: &mut Vec<String>) {
     }
 }
 
+/// DOM ağacındaki `<link rel="icon" href="...">` veya `<link rel="shortcut icon" href="...">` adresini bulur.
+pub fn extract_favicon_href(node: &DomNode) -> Option<String> {
+    if let NodeType::Element(tag) = &node.node_type
+        && tag == "link"
+        && let Some(rel) = node.get_attribute("rel")
+        && rel
+            .split_ascii_whitespace()
+            .any(|tok| tok.eq_ignore_ascii_case("icon"))
+        && let Some(href) = node.get_attribute("href")
+    {
+        let trimmed = href.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    for child in &node.children {
+        if let Some(found) = extract_favicon_href(child) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn collect_styles(node: &DomNode, out: &mut String) {
     if let NodeType::Element(tag) = &node.node_type
         && tag == "style"
@@ -669,6 +697,16 @@ mod tests {
 
         let links = extract_stylesheet_links(&kok);
         assert_eq!(links, vec!["/css/main.css".to_string()]);
+    }
+
+    #[test]
+    fn test_favicon_link_cikarma() {
+        let html = "<html><head><link rel=\"shortcut icon\" href=\"/assets/anka.png\"></head><body></body></html>";
+        let kok = parse_html(html);
+        assert_eq!(extract_favicon_href(&kok).as_deref(), Some("/assets/anka.png"));
+
+        let html_no = "<html><head><link rel=\"stylesheet\" href=\"/main.css\"></head><body></body></html>";
+        assert_eq!(extract_favicon_href(&parse_html(html_no)), None);
     }
 
     #[test]
