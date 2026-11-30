@@ -70,6 +70,7 @@ pub struct LayoutBox {
     pub control_value: Option<String>,
     pub border_radius: u32,
     pub has_shadow: bool,
+    pub shadow_layers: u8,
     pub is_bold: bool,
     pub is_italic: bool,
     pub z_index: i32,
@@ -77,8 +78,11 @@ pub struct LayoutBox {
     pub font_family: Option<String>,
     pub hover_color: Option<String>,
     pub hover_bg_color: Option<String>,
+    pub focus_border_color: Option<String>,
+    pub focus_bg_color: Option<String>,
     pub is_fixed: bool,
     pub sticky_top: Option<i32>,
+    pub has_oninput: bool,
 }
 
 /// CSS `line-height` ölçüsü (`px` veya yazı boyutuna göre çarpan x100):
@@ -152,12 +156,15 @@ struct ResolvedStyle {
     border_color: Option<String>,
     border_radius: u32,
     has_shadow: bool,
+    shadow_layers: u8,
     font_bold: Option<bool>,
     font_italic: Option<bool>,
     font_family: Option<String>,
     font_size: u32,
     hover_color: Option<String>,
     hover_bg_color: Option<String>,
+    focus_border_color: Option<String>,
+    focus_bg_color: Option<String>,
     line_height: Option<LineHeightSpec>,
     box_sizing_border_box: bool,
     padding: u32,
@@ -197,12 +204,15 @@ impl Default for ResolvedStyle {
             border_color: None,
             border_radius: 0,
             has_shadow: false,
+            shadow_layers: 0,
             font_bold: None,
             font_italic: None,
             font_family: None,
             font_size: 16,
             hover_color: None,
             hover_bg_color: None,
+            focus_border_color: None,
+            focus_bg_color: None,
             line_height: None,
             box_sizing_border_box: false,
             padding: 0,
@@ -317,48 +327,219 @@ fn parse_compound_base(base: &str) -> (Option<&str>, Vec<&str>, Vec<&str>) {
     (tag_part, ids, classes)
 }
 
-/// Bir CSS seçici parçasının `(id_sayisi, class_attr_pseudo_sayisi, tag_sayisi)` özgüllüğünü hesaplar.
-pub fn selector_part_specificity(part: &str) -> (u16, u16, u16) {
-    let normalized = part.replace('>', " > ");
-    let mut id_cnt = 0u16;
-    let mut cls_cnt = 0u16;
-    let mut tag_cnt = 0u16;
+#[derive(Clone, Copy, Default)]
+struct PseudoFlags {
+    hover: bool,
+    focus: bool,
+}
 
-    for tok in normalized.split_whitespace() {
-        if tok == ">" || tok == "*" {
+fn split_top_level(s: &str, delim: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut pdepth = 0usize;
+    let mut bdepth = 0usize;
+    let mut quote: Option<char> = None;
+
+    for (idx, ch) in s.char_indices() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
             continue;
         }
-        let mut base_buf = String::with_capacity(tok.len());
-        let mut rest = tok;
-        while let Some(open) = rest.find('[') {
-            base_buf.push_str(&rest[..open]);
-            let after_open = &rest[open + 1..];
-            let Some(close) = after_open.find(']') else {
-                break;
-            };
-            cls_cnt = cls_cnt.saturating_add(1);
-            rest = &after_open[close + 1..];
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => pdepth += 1,
+            ')' => pdepth = pdepth.saturating_sub(1),
+            '[' => bdepth += 1,
+            ']' => bdepth = bdepth.saturating_sub(1),
+            c if c == delim && pdepth == 0 && bdepth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + c.len_utf8();
+            }
+            _ => {}
         }
-        base_buf.push_str(rest);
+    }
+    parts.push(&s[start..]);
+    parts
+}
 
-        let base = if let Some((b, _pseudo)) = base_buf.split_once(':') {
-            cls_cnt = cls_cnt.saturating_add(1);
-            b
-        } else {
-            base_buf.as_str()
-        };
+fn split_combinator_tokens(part: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut pdepth = 0usize;
+    let mut bdepth = 0usize;
+    let mut quote: Option<char> = None;
 
-        let (tag_opt, ids, classes) = parse_compound_base(base);
-        if let Some(t) = tag_opt
-            && t != "*"
-        {
-            tag_cnt = tag_cnt.saturating_add(1);
+    for ch in part.chars() {
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            continue;
         }
-        id_cnt = id_cnt.saturating_add(ids.len() as u16);
-        cls_cnt = cls_cnt.saturating_add(classes.len() as u16);
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            '(' => {
+                pdepth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                pdepth = pdepth.saturating_sub(1);
+                cur.push(ch);
+            }
+            '[' => {
+                bdepth += 1;
+                cur.push(ch);
+            }
+            ']' => {
+                bdepth = bdepth.saturating_sub(1);
+                cur.push(ch);
+            }
+            '>' if pdepth == 0 && bdepth == 0 => {
+                if !cur.trim().is_empty() {
+                    tokens.push(cur.trim().to_string());
+                }
+                cur.clear();
+                tokens.push(">".to_string());
+            }
+            c if c.is_ascii_whitespace() && pdepth == 0 && bdepth == 0 => {
+                if !cur.trim().is_empty() {
+                    tokens.push(cur.trim().to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        tokens.push(cur.trim().to_string());
+    }
+    tokens
+}
+
+fn split_top_level_attr_clauses(token: &str) -> (String, Vec<&str>) {
+    let mut base_buf = String::with_capacity(token.len());
+    let mut attrs = Vec::new();
+    let mut pdepth = 0usize;
+    let mut bstart: Option<usize> = None;
+    let mut bdepth = 0usize;
+    let mut copy_from = 0usize;
+
+    for (idx, ch) in token.char_indices() {
+        if let Some(st) = bstart {
+            match ch {
+                '[' => bdepth += 1,
+                ']' => {
+                    bdepth = bdepth.saturating_sub(1);
+                    if bdepth == 0 {
+                        attrs.push(&token[st + 1..idx]);
+                        bstart = None;
+                        copy_from = idx + 1;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '(' => pdepth += 1,
+            ')' => pdepth = pdepth.saturating_sub(1),
+            '[' if pdepth == 0 => {
+                base_buf.push_str(&token[copy_from..idx]);
+                bstart = Some(idx);
+                bdepth = 1;
+            }
+            _ => {}
+        }
+    }
+    if bstart.is_none() {
+        base_buf.push_str(&token[copy_from..]);
+    }
+    (base_buf, attrs)
+}
+
+fn split_top_level_pseudos(s: &str) -> (&str, Vec<&str>) {
+    let mut pdepth = 0usize;
+    let mut bdepth = 0usize;
+    let mut colons = Vec::new();
+
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => pdepth += 1,
+            ')' => pdepth = pdepth.saturating_sub(1),
+            '[' => bdepth += 1,
+            ']' => bdepth = bdepth.saturating_sub(1),
+            ':' if pdepth == 0 && bdepth == 0 => colons.push(idx),
+            _ => {}
+        }
+    }
+    if colons.is_empty() {
+        return (s, Vec::new());
+    }
+    let base = &s[..colons[0]];
+    let mut pseudos = Vec::with_capacity(colons.len());
+    for i in 0..colons.len() {
+        let start = colons[i] + 1;
+        let end = colons.get(i + 1).copied().unwrap_or(s.len());
+        pseudos.push(&s[start..end]);
+    }
+    (base, pseudos)
+}
+
+/// Bir CSS seçici parçasının `(id_sayisi, class_attr_pseudo_sayisi, tag_sayisi)` özgüllüğünü hesaplar.
+pub fn selector_part_specificity(part: &str) -> (u16, u16, u16) {
+    fn spec_inner(part: &str, depth: u8) -> (u16, u16, u16) {
+        if depth > 4 {
+            return (0, 0, 0);
+        }
+        let mut id_cnt = 0u16;
+        let mut cls_cnt = 0u16;
+        let mut tag_cnt = 0u16;
+
+        for tok in split_combinator_tokens(part) {
+            if tok == ">" || tok == "*" {
+                continue;
+            }
+            let (base_buf, attrs) = split_top_level_attr_clauses(&tok);
+            cls_cnt = cls_cnt.saturating_add(attrs.len() as u16);
+
+            let (base, pseudos) = split_top_level_pseudos(&base_buf);
+            for p in pseudos {
+                if let Some(inner) = p.strip_prefix("not(").and_then(|s| s.strip_suffix(')')) {
+                    let mut best = (0u16, 0u16, 0u16);
+                    for sub in split_top_level(inner, ',') {
+                        let s = spec_inner(sub.trim(), depth + 1);
+                        if s > best {
+                            best = s;
+                        }
+                    }
+                    id_cnt = id_cnt.saturating_add(best.0);
+                    cls_cnt = cls_cnt.saturating_add(best.1);
+                    tag_cnt = tag_cnt.saturating_add(best.2);
+                } else {
+                    cls_cnt = cls_cnt.saturating_add(1);
+                }
+            }
+
+            let (tag_opt, ids, classes) = parse_compound_base(base);
+            if let Some(t) = tag_opt
+                && t != "*"
+            {
+                tag_cnt = tag_cnt.saturating_add(1);
+            }
+            id_cnt = id_cnt.saturating_add(ids.len() as u16);
+            cls_cnt = cls_cnt.saturating_add(classes.len() as u16);
+        }
+
+        (id_cnt, cls_cnt, tag_cnt)
     }
 
-    (id_cnt, cls_cnt, tag_cnt)
+    spec_inner(part, 0)
 }
 
 fn nth_child_matches(spec: &str, pos: usize) -> bool {
@@ -399,6 +580,7 @@ fn nth_child_matches(spec: &str, pos: usize) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn single_selector_matches_opts(
     token: &str,
     tag: &str,
@@ -406,69 +588,86 @@ fn single_selector_matches_opts(
     classes: &[String],
     attrs: &[(String, String)],
     sibling_pos: (usize, usize),
-    allow_hover: bool,
+    flags: PseudoFlags,
 ) -> bool {
-    let (child_pos, sibling_count) = sibling_pos;
-    // 1. Öznitelik seçicilerini (`[attr]`, `[attr="val"]`, `^=`, `$=`, `*=`) ayır:
-    let mut base_buf = String::with_capacity(token.len());
-    let mut attr_clauses: Vec<&str> = Vec::new();
-    let mut rest = token;
-    while let Some(open) = rest.find('[') {
-        base_buf.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        let Some(close) = after_open.find(']') else {
-            return false;
-        };
-        attr_clauses.push(&after_open[..close]);
-        rest = &after_open[close + 1..];
-    }
-    base_buf.push_str(rest);
-
-    // 2. Sözde sınıf (`:link`, `:visited`, `:hover`, `:first-child`, `:last-child`, `:nth-child(...)`) kontrolü:
-    let mut colon_parts = base_buf.split(':');
-    let base = colon_parts.next().unwrap_or("");
-    for pseudo in colon_parts {
-        let ok = match pseudo {
-            "link" | "visited" => true,
-            "hover" => allow_hover,
-            "first-child" => child_pos == 1,
-            "last-child" => sibling_count > 0 && child_pos == sibling_count,
-            p if p.starts_with("nth-child(") && p.ends_with(')') => {
-                nth_child_matches(&p["nth-child(".len()..p.len() - 1], child_pos)
-            }
-            _ => false,
-        };
-        if !ok {
+    fn inner_match(
+        token: &str,
+        tag: &str,
+        id: Option<&str>,
+        classes: &[String],
+        attrs: &[(String, String)],
+        sibling_pos: (usize, usize),
+        flags: PseudoFlags,
+        depth: u8,
+    ) -> bool {
+        if depth > 4 {
             return false;
         }
+        let (child_pos, sibling_count) = sibling_pos;
+        // 1. Öznitelik seçicilerini (`[attr]`, `[attr="val"]`, `^=`, `$=`, `*=`) ayır (`:not(...)` dışı):
+        let (base_buf, attr_clauses) = split_top_level_attr_clauses(token);
+        if token.contains('[') && attr_clauses.is_empty() && !base_buf.contains(':') {
+            return false;
+        }
+
+        // 2. Sözde sınıflar (`:link`, `:visited`, `:hover`, `:focus`, `:first-child`, `:last-child`, `:nth-child(...)`, `:not(...)`):
+        let (base, pseudos) = split_top_level_pseudos(&base_buf);
+        for pseudo in pseudos {
+            let ok = match pseudo {
+                "link" | "visited" => true,
+                "hover" => flags.hover,
+                "focus" | "focus-visible" => flags.focus,
+                "first-child" => child_pos == 1,
+                "last-child" => sibling_count > 0 && child_pos == sibling_count,
+                p if p.starts_with("nth-child(") && p.ends_with(')') => {
+                    nth_child_matches(&p["nth-child(".len()..p.len() - 1], child_pos)
+                }
+                p if p.starts_with("not(") && p.ends_with(')') => {
+                    let inner_list = &p["not(".len()..p.len() - 1];
+                    !split_top_level(inner_list, ',')
+                        .into_iter()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .any(|neg| {
+                            inner_match(neg, tag, id, classes, attrs, sibling_pos, flags, depth + 1)
+                        })
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+
+        if base.is_empty() && attr_clauses.is_empty() && token.trim() == base_buf.trim() {
+            return false;
+        }
+
+        // 3. Bileşik seçici (`*`, `tag`, `.cls`, `#id`, `div.card.soluk`, `#main.kart`) kontrolü:
+        let (tag_opt, req_ids, req_classes) = parse_compound_base(base);
+        if let Some(t) = tag_opt
+            && t != "*"
+            && t != tag
+        {
+            return false;
+        }
+        if req_ids.iter().any(|rid| id != Some(*rid)) {
+            return false;
+        }
+        if req_classes
+            .iter()
+            .any(|rcls| !classes.iter().any(|c| c == rcls))
+        {
+            return false;
+        }
+
+        // 4. Öznitelik koşullarının tamamını doğrula:
+        attr_clauses
+            .into_iter()
+            .all(|clause| attr_clause_matches(clause, attrs))
     }
 
-    if base.is_empty() && attr_clauses.is_empty() {
-        return false;
-    }
-
-    // 3. Bileşik seçici (`*`, `tag`, `.cls`, `#id`, `div.card.soluk`, `#main.kart`) kontrolü:
-    let (tag_opt, req_ids, req_classes) = parse_compound_base(base);
-    if let Some(t) = tag_opt
-        && t != "*"
-        && t != tag
-    {
-        return false;
-    }
-    if req_ids.iter().any(|rid| id != Some(*rid)) {
-        return false;
-    }
-    if req_classes
-        .iter()
-        .any(|rcls| !classes.iter().any(|c| c == rcls))
-    {
-        return false;
-    }
-
-    // 4. Öznitelik koşullarının tamamını doğrula:
-    attr_clauses
-        .into_iter()
-        .all(|clause| attr_clause_matches(clause, attrs))
+    inner_match(token, tag, id, classes, attrs, sibling_pos, flags, 0)
 }
 
 fn attr_clause_matches(clause: &str, attrs: &[(String, String)]) -> bool {
@@ -505,11 +704,10 @@ fn selector_part_matches_with_attrs(
     child_pos: usize,
     sibling_count: usize,
     ancestors: &[AncestorInfo],
-    allow_hover: bool,
+    flags: PseudoFlags,
 ) -> bool {
-    let normalized = part.replace('>', " > ");
-    let tokens: Vec<&str> = normalized.split_whitespace().collect();
-    let Some(&last) = tokens.last() else {
+    let tokens = split_combinator_tokens(part);
+    let Some(last) = tokens.last() else {
         return false;
     };
     if last == ">"
@@ -520,7 +718,7 @@ fn selector_part_matches_with_attrs(
             classes,
             attrs,
             (child_pos, sibling_count),
-            allow_hover,
+            flags,
         )
     {
         return false;
@@ -539,13 +737,13 @@ fn selector_part_matches_with_attrs(
             a_idx -= 1;
             let parent = &ancestors[a_idx];
             if !single_selector_matches_opts(
-                tokens[t_idx],
+                &tokens[t_idx],
                 &parent.tag,
                 parent.id.as_deref(),
                 &parent.classes,
                 &parent.attrs,
                 (parent.child_pos, parent.sibling_count),
-                allow_hover,
+                flags,
             ) {
                 return false;
             }
@@ -555,13 +753,13 @@ fn selector_part_matches_with_attrs(
                 a_idx -= 1;
                 let anc = &ancestors[a_idx];
                 if single_selector_matches_opts(
-                    tokens[t_idx],
+                    &tokens[t_idx],
                     &anc.tag,
                     anc.id.as_deref(),
                     &anc.classes,
                     &anc.attrs,
                     (anc.child_pos, anc.sibling_count),
-                    allow_hover,
+                    flags,
                 ) {
                     matched = true;
                     break;
@@ -583,12 +781,22 @@ fn selector_matches_with_ancestors(
     classes: &[String],
     ancestors: &[AncestorInfo],
 ) -> bool {
-    selector
-        .split(',')
+    split_top_level(selector, ',')
+        .into_iter()
         .map(str::trim)
         .filter(|part| !part.is_empty())
         .any(|part| {
-            selector_part_matches_with_attrs(part, tag, id, classes, &[], 1, 1, ancestors, false)
+            selector_part_matches_with_attrs(
+                part,
+                tag,
+                id,
+                classes,
+                &[],
+                1,
+                1,
+                ancestors,
+                PseudoFlags::default(),
+            )
         })
 }
 
@@ -715,6 +923,7 @@ fn parse_grid_column_widths(spec: Option<&str>, avail_w: u32, gap: u32) -> Vec<u
     let c = tokens.len() as u32;
     let total_gaps = gap.saturating_mul(c.saturating_sub(1));
     let usable = avail_w.saturating_sub(total_gaps);
+    let floor_col = (usable / c.max(1)).clamp(20, 40);
 
     let mut fixed_sum = 0u32;
     let mut fr_sum = 0.0f32;
@@ -724,8 +933,9 @@ fn parse_grid_column_widths(spec: Option<&str>, avail_w: u32, gap: u32) -> Vec<u
         if let Some(px_s) = tok.strip_suffix("px")
             && let Ok(px) = px_s.trim().parse::<u32>()
         {
-            fixed_sum += px;
-            parsed.push((Some(px), 0.0));
+            let clamped = px.min(usable.max(floor_col));
+            fixed_sum += clamped;
+            parsed.push((Some(clamped), 0.0));
         } else if let Some(fr_s) = tok.strip_suffix("fr")
             && let Ok(fr) = fr_s.trim().parse::<f32>()
         {
@@ -748,14 +958,14 @@ fn parse_grid_column_widths(spec: Option<&str>, avail_w: u32, gap: u32) -> Vec<u
     parsed
         .into_iter()
         .map(|(px_opt, fr)| match px_opt {
-            Some(px) => px.max(40),
+            Some(px) => px.max(floor_col),
             None => {
                 if fr_sum > 0.0 {
                     ((rem as f32) * (fr / fr_sum)).round() as u32
                 } else {
                     rem
                 }
-                .max(40)
+                .max(floor_col)
             }
         })
         .collect()
@@ -970,8 +1180,15 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
         }
         "text-align" => style.text_align = decl.value.trim().to_lowercase(),
         "box-shadow" => {
-            let v = decl.value.trim().to_lowercase();
-            style.has_shadow = !v.is_empty() && !matches!(v.as_str(), "none" | "initial" | "unset");
+            let layers = split_top_level(&decl.value, ',')
+                .into_iter()
+                .filter(|part| {
+                    let lc = part.trim().to_ascii_lowercase();
+                    !lc.is_empty() && !matches!(lc.as_str(), "none" | "initial" | "unset")
+                })
+                .count();
+            style.shadow_layers = layers.min(3) as u8;
+            style.has_shadow = style.shadow_layers > 0;
         }
         "font-weight" => {
             let v = decl.value.trim().to_lowercase();
@@ -1159,6 +1376,7 @@ fn resolve_element_style_pos(
 
     let mut normal_matches: Vec<((u16, u16, u16), usize, &CssRule)> = Vec::new();
     let mut hover_matches: Vec<((u16, u16, u16), usize, &CssRule)> = Vec::new();
+    let mut focus_matches: Vec<((u16, u16, u16), usize, &CssRule)> = Vec::new();
 
     for (rule_idx, rule) in rules.iter().enumerate() {
         if !rule.matches_viewport(viewport_width) {
@@ -1166,9 +1384,14 @@ fn resolve_element_style_pos(
         }
         let mut best_normal: Option<(u16, u16, u16)> = None;
         let mut best_hover: Option<(u16, u16, u16)> = None;
+        let mut best_focus: Option<(u16, u16, u16)> = None;
 
-        for part in rule.selector.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-            if part.contains(":hover") {
+        for part in split_top_level(&rule.selector, ',')
+            .into_iter()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            if part.contains(":focus") {
                 if selector_part_matches_with_attrs(
                     part,
                     tag,
@@ -1178,7 +1401,28 @@ fn resolve_element_style_pos(
                     child_pos,
                     sibling_count,
                     ancestors,
-                    true,
+                    PseudoFlags {
+                        hover: part.contains(":hover"),
+                        focus: true,
+                    },
+                ) {
+                    let spec = selector_part_specificity(part);
+                    best_focus = Some(best_focus.map_or(spec, |prev| prev.max(spec)));
+                }
+            } else if part.contains(":hover") {
+                if selector_part_matches_with_attrs(
+                    part,
+                    tag,
+                    id,
+                    classes,
+                    attrs,
+                    child_pos,
+                    sibling_count,
+                    ancestors,
+                    PseudoFlags {
+                        hover: true,
+                        focus: false,
+                    },
                 ) {
                     let spec = selector_part_specificity(part);
                     best_hover = Some(best_hover.map_or(spec, |prev| prev.max(spec)));
@@ -1192,7 +1436,7 @@ fn resolve_element_style_pos(
                 child_pos,
                 sibling_count,
                 ancestors,
-                false,
+                PseudoFlags::default(),
             ) {
                 let spec = selector_part_specificity(part);
                 best_normal = Some(best_normal.map_or(spec, |prev| prev.max(spec)));
@@ -1204,6 +1448,9 @@ fn resolve_element_style_pos(
         }
         if let Some(spec) = best_hover {
             hover_matches.push((spec, rule_idx, rule));
+        }
+        if let Some(spec) = best_focus {
+            focus_matches.push((spec, rule_idx, rule));
         }
     }
 
@@ -1230,6 +1477,27 @@ fn resolve_element_style_pos(
                 apply_declaration(decl, &mut hover_tmp);
                 if let Some(hbg) = hover_tmp.bg_color.clone() {
                     style.hover_bg_color = Some(hbg);
+                }
+            }
+        }
+    }
+
+    focus_matches.sort_by_key(|&(spec, idx, _)| (spec, idx));
+    for (_, _, rule) in focus_matches {
+        let mut focus_tmp = style.clone();
+        for decl in &rule.declarations {
+            if matches!(
+                decl.property.as_str(),
+                "border" | "border-color" | "outline-color" | "outline"
+            ) {
+                if let Some(col) = extract_border_color(&decl.value) {
+                    style.focus_border_color = Some(col);
+                }
+            } else if matches!(decl.property.as_str(), "background-color" | "background") {
+                focus_tmp.bg_color = None;
+                apply_declaration(decl, &mut focus_tmp);
+                if let Some(fbg) = focus_tmp.bg_color.clone() {
+                    style.focus_bg_color = Some(fbg);
                 }
             }
         }
@@ -1520,6 +1788,7 @@ fn layout_node(
                     control_value: Some(opt_val),
                     border_radius: 4,
                     has_shadow: false,
+                    shadow_layers: 0,
                     is_bold: false,
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
@@ -1527,8 +1796,11 @@ fn layout_node(
                     font_family: None,
                     hover_color: None,
                     hover_bg_color: None,
+                    focus_border_color: None,
+                    focus_bg_color: None,
                     is_fixed: false,
                     sticky_top: None,
+                    has_oninput: false,
                 });
 
                 *inline_x += box_w + 10;
@@ -1581,6 +1853,7 @@ fn layout_node(
                     control_value: None,
                     border_radius: 0,
                     has_shadow: false,
+                    shadow_layers: 0,
                     is_bold: false,
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
@@ -1588,8 +1861,11 @@ fn layout_node(
                     font_family: None,
                     hover_color: None,
                     hover_bg_color: None,
+                    focus_border_color: None,
+                    focus_bg_color: None,
                     is_fixed: false,
                     sticky_top: None,
+                    has_oninput: false,
                 });
                 *current_y += 18;
                 return;
@@ -1632,6 +1908,7 @@ fn layout_node(
                     control_value: None,
                     border_radius: 0,
                     has_shadow: false,
+                    shadow_layers: 0,
                     is_bold: false,
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
@@ -1639,8 +1916,11 @@ fn layout_node(
                     font_family: None,
                     hover_color: None,
                     hover_bg_color: None,
+                    focus_border_color: None,
+                    focus_bg_color: None,
                     is_fixed: false,
                     sticky_top: None,
+                    has_oninput: false,
                 });
                 *inline_x += svg_w + 10;
                 *last_inline_height = (*last_inline_height).max(svg_h);
@@ -1722,6 +2002,7 @@ fn layout_node(
                     control_value: None,
                     border_radius: 0,
                     has_shadow: false,
+                    shadow_layers: 0,
                     is_bold: false,
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
@@ -1729,8 +2010,11 @@ fn layout_node(
                     font_family: None,
                     hover_color: None,
                     hover_bg_color: None,
+                    focus_border_color: None,
+                    focus_bg_color: None,
                     is_fixed: false,
                     sticky_top: None,
+                    has_oninput: false,
                 });
 
                 *current_y += img_h + 14;
@@ -1800,6 +2084,7 @@ fn layout_node(
                         control_value: Some(val_attr),
                         border_radius: if is_radio { 10 } else { 4 },
                         has_shadow: false,
+                        shadow_layers: 0,
                         is_bold: true,
                         is_italic: false,
                         z_index: ctx.inherited_z_index,
@@ -1807,8 +2092,11 @@ fn layout_node(
                         font_family: None,
                         hover_color: None,
                         hover_bg_color: None,
+                        focus_border_color: None,
+                        focus_bg_color: None,
                         is_fixed: false,
                         sticky_top: None,
+                        has_oninput: false,
                     });
                     *inline_x += box_size + 8;
                     *last_inline_height = (*last_inline_height).max(box_size + 4);
@@ -1824,6 +2112,19 @@ fn layout_node(
                     .map(|n| n.trim().to_string())
                     .filter(|n| !n.is_empty())
                     .or_else(|| Some("q".to_string()));
+                let ctrl_own = extract_own_attrs(node);
+                let ctrl_style = resolve_element_style_pos(
+                    tag_name,
+                    ctrl_own.id.as_deref(),
+                    &ctrl_own.classes,
+                    &ctrl_own.attrs,
+                    ctx.current_child_pos.max(1),
+                    ctx.current_sibling_count.max(1),
+                    &ctx.ancestors,
+                    &ctrl_own.inline_decls,
+                    rules,
+                    ctx.viewport_width,
+                );
 
                 let display_text = if !value_attr.is_empty() {
                     value_attr.to_string()
@@ -1836,10 +2137,15 @@ fn layout_node(
                 };
 
                 let box_h = 30u32;
+                let max_ctrl_w = avail_width.max(48);
                 let box_w = if is_submit {
-                    ((display_text.chars().count() as u32) * 10 + 28).clamp(72, 220)
+                    ((display_text.chars().count() as u32) * 10 + 28)
+                        .clamp(48, 220)
+                        .min(max_ctrl_w)
                 } else {
-                    (avail_width.saturating_sub(110)).clamp(160, 380)
+                    (avail_width.saturating_sub(110))
+                        .clamp(avail_width.min(160), 380)
+                        .min(max_ctrl_w)
                 };
 
                 if *inline_x + box_w > base_x + avail_width && *inline_x > base_x {
@@ -1847,6 +2153,11 @@ fn layout_node(
                     *inline_x = base_x;
                 }
 
+                let shadow_layers = if is_submit {
+                    ctrl_style.shadow_layers.max(1)
+                } else {
+                    ctrl_style.shadow_layers
+                };
                 boxes.push(LayoutBox {
                     tag: if is_submit {
                         "button".to_string()
@@ -1865,15 +2176,19 @@ fn layout_node(
                     } else {
                         "#0f172a".to_string()
                     },
-                    bg_color: Some(if is_submit {
-                        "#2563eb".to_string()
-                    } else {
-                        "#ffffff".to_string()
+                    bg_color: ctrl_style.bg_color.or_else(|| {
+                        Some(if is_submit {
+                            "#2563eb".to_string()
+                        } else {
+                            "#ffffff".to_string()
+                        })
                     }),
-                    border_color: Some(if is_submit {
-                        "#1d4ed8".to_string()
-                    } else {
-                        "#94a3b8".to_string()
+                    border_color: ctrl_style.border_color.or_else(|| {
+                        Some(if is_submit {
+                            "#1d4ed8".to_string()
+                        } else {
+                            "#94a3b8".to_string()
+                        })
                     }),
                     font_size: 15,
                     padding: 4,
@@ -1893,17 +2208,21 @@ fn layout_node(
                     is_multiline: false,
                     is_checked: false,
                     control_value: None,
-                    border_radius: 5,
-                    has_shadow: is_submit,
+                    border_radius: ctrl_style.border_radius.max(5),
+                    has_shadow: shadow_layers > 0,
+                    shadow_layers,
                     is_bold: is_submit,
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
                     opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
                     font_family: None,
-                    hover_color: None,
-                    hover_bg_color: None,
+                    hover_color: ctrl_style.hover_color,
+                    hover_bg_color: ctrl_style.hover_bg_color,
+                    focus_border_color: ctrl_style.focus_border_color,
+                    focus_bg_color: ctrl_style.focus_bg_color,
                     is_fixed: false,
                     sticky_top: None,
+                    has_oninput: node.get_attribute("oninput").is_some(),
                 });
 
                 *inline_x += box_w + 10;
@@ -1946,8 +2265,24 @@ fn layout_node(
                     "Cok satirli metin yazmak icin tiklayin...".to_string()
                 };
 
+                let ctrl_own = extract_own_attrs(node);
+                let ctrl_style = resolve_element_style_pos(
+                    tag_name,
+                    ctrl_own.id.as_deref(),
+                    &ctrl_own.classes,
+                    &ctrl_own.attrs,
+                    ctx.current_child_pos.max(1),
+                    ctx.current_sibling_count.max(1),
+                    &ctx.ancestors,
+                    &ctrl_own.inline_decls,
+                    rules,
+                    ctx.viewport_width,
+                );
                 let box_h = rows * 20 + 14;
-                let box_w = (avail_width.saturating_sub(60)).clamp(200, 460);
+                let max_ta_w = avail_width.max(48);
+                let box_w = (avail_width.saturating_sub(60))
+                    .clamp(avail_width.min(200), 460)
+                    .min(max_ta_w);
 
                 boxes.push(LayoutBox {
                     tag: "textarea".to_string(),
@@ -1957,8 +2292,10 @@ fn layout_node(
                     width: box_w,
                     height: box_h,
                     color: "#64748b".to_string(),
-                    bg_color: Some("#ffffff".to_string()),
-                    border_color: Some("#94a3b8".to_string()),
+                    bg_color: ctrl_style.bg_color.or_else(|| Some("#ffffff".to_string())),
+                    border_color: ctrl_style
+                        .border_color
+                        .or_else(|| Some("#94a3b8".to_string())),
                     font_size: 15,
                     padding: 6,
                     text_align: "left".to_string(),
@@ -1973,17 +2310,21 @@ fn layout_node(
                     is_multiline: true,
                     is_checked: false,
                     control_value: None,
-                    border_radius: 6,
-                    has_shadow: false,
+                    border_radius: ctrl_style.border_radius.max(6),
+                    has_shadow: ctrl_style.shadow_layers > 0,
+                    shadow_layers: ctrl_style.shadow_layers,
                     is_bold: false,
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
                     opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
                     font_family: None,
-                    hover_color: None,
-                    hover_bg_color: None,
+                    hover_color: ctrl_style.hover_color,
+                    hover_bg_color: ctrl_style.hover_bg_color,
+                    focus_border_color: ctrl_style.focus_border_color,
+                    focus_bg_color: ctrl_style.focus_bg_color,
                     is_fixed: false,
                     sticky_top: None,
+                    has_oninput: node.get_attribute("oninput").is_some(),
                 });
 
                 *current_y += box_h + 12;
@@ -2016,8 +2357,10 @@ fn layout_node(
             let is_abs = own_style.position == "absolute" || is_fixed;
             let is_rel = own_style.position == "relative";
             let is_inline_tag = (is_inline_html_tag(tag_name) && own_style.display != "block")
-                || own_style.display == "inline-block"
-                || own_style.display == "inline";
+                || matches!(
+                    own_style.display.as_str(),
+                    "inline-block" | "inline" | "inline-flex"
+                );
             // Akış dışı (`position: absolute`) değilse ve blok etikete geçiyorsak açık inline satırı kapat:
             if !is_inline_tag && !is_abs && *inline_x > base_x {
                 *current_y += *last_inline_height + 12;
@@ -2172,7 +2515,9 @@ fn layout_node(
             let is_table = tag_name == "table";
             let is_table_row = tag_name == "tr";
             let is_grid = own_style.display == "grid";
-            let flex_items: Vec<&DomNode> = if own_style.display == "flex" || is_grid || is_table_row {
+            let is_inline_flex = own_style.display == "inline-flex";
+            let is_flex_like = own_style.display == "flex" || is_inline_flex;
+            let flex_items: Vec<&DomNode> = if is_flex_like || is_grid || is_table_row {
                 node.children
                     .iter()
                     .filter(|ch| matches!(ch.node_type, NodeType::Element(_)))
@@ -2181,11 +2526,14 @@ fn layout_node(
                 Vec::new()
             };
 
-            let is_box_container = matches!(
-                tag_name.as_str(),
-                "div" | "section" | "article" | "header" | "footer" | "main"
-            ) && (own_style.bg_color.is_some()
-                || own_style.border_color.is_some());
+            let is_box_container = (!is_inline_tag || is_inline_flex)
+                && matches!(
+                    tag_name.as_str(),
+                    "div" | "section" | "article" | "header" | "footer" | "main" | "nav" | "span"
+                )
+                && (own_style.bg_color.is_some()
+                    || own_style.border_color.is_some()
+                    || own_style.shadow_layers > 0);
 
             if is_table {
                 layout_table_element(
@@ -2201,16 +2549,233 @@ fn layout_node(
                     flow_inline_h,
                     boxes,
                 );
+            } else if is_inline_flex && !flex_items.is_empty() {
+                // 0.25. `display: inline-flex`: içerik genişliğine sıkışan yatay satır içi esnek düzen!
+                let (pad_t, pad_r, pad_b, pad_l) = if own_style.has_explicit_padding {
+                    (
+                        own_style.padding_top,
+                        own_style.padding_right,
+                        own_style.padding_bottom,
+                        own_style.padding_left,
+                    )
+                } else if is_box_container {
+                    (6, 8, 6, 8)
+                } else {
+                    (0, 0, 0, 0)
+                };
+                let gap = own_style.gap.min(24);
+                let item_widths: Vec<u32> = flex_items
+                    .iter()
+                    .map(|item| {
+                        let c_own = extract_own_attrs(item);
+                        let c_style = resolve_element_style(
+                            match &item.node_type {
+                                NodeType::Element(t) => t.as_str(),
+                                _ => "div",
+                            },
+                            c_own.id.as_deref(),
+                            &c_own.classes,
+                            &c_own.attrs,
+                            &next_ctx.ancestors,
+                            &c_own.inline_decls,
+                            rules,
+                            ctx.viewport_width,
+                        );
+                        c_style
+                            .width
+                            .map(|w| w.resolve(box_avail_w))
+                            .unwrap_or_else(|| estimate_inline_flex_item_w(item, c_style.font_size))
+                            .clamp(24, box_avail_w.max(24))
+                    })
+                    .collect();
+                let est_total_w = item_widths.iter().sum::<u32>()
+                    + gap.saturating_mul((flex_items.len() as u32).saturating_sub(1))
+                    + pad_l
+                    + pad_r;
+                if *flow_inline_x > flow_base_x
+                    && *flow_inline_x + est_total_w.min(box_avail_w) > flow_base_x + box_avail_w
+                {
+                    *flow_y += (*flow_inline_h).max(24) + 8;
+                    *flow_inline_x = flow_base_x;
+                    *flow_inline_h = 0;
+                }
+                let start_x = *flow_inline_x;
+                let start_y = *flow_y;
+                let container_idx = if is_box_container {
+                    let ci = boxes.len();
+                    boxes.push(LayoutBox {
+                        tag: tag_name.clone(),
+                        text: String::new(),
+                        x: start_x,
+                        y: start_y,
+                        width: est_total_w.min(box_avail_w),
+                        height: 0,
+                        color: own_style.color.clone(),
+                        bg_color: own_style.bg_color.clone(),
+                        border_color: own_style.border_color.clone(),
+                        font_size: own_style.font_size,
+                        padding: pad_l.max(pad_t),
+                        text_align: own_style.text_align.clone(),
+                        href: None,
+                        image_src: None,
+                        onclick: None,
+                        input_name: None,
+                        form_action: None,
+                        is_submit: false,
+                        is_password: false,
+                        is_post_form: false,
+                        is_multiline: false,
+                        is_checked: false,
+                        control_value: None,
+                        border_radius: own_style.border_radius,
+                        has_shadow: own_style.shadow_layers > 0,
+                        shadow_layers: own_style.shadow_layers,
+                        is_bold: own_style.font_bold.unwrap_or(false),
+                        is_italic: own_style.font_italic.unwrap_or(false),
+                        z_index: eff_z,
+                        opacity_pct: eff_opacity_pct,
+                        font_family: own_style.font_family.clone(),
+                        hover_color: own_style.hover_color.clone(),
+                        hover_bg_color: own_style.hover_bg_color.clone(),
+                        focus_border_color: None,
+                        focus_bg_color: None,
+                        is_fixed: false,
+                        sticky_top: None,
+                        has_oninput: false,
+                    });
+                    next_ctx.container_painted_bg = true;
+                    Some(ci)
+                } else {
+                    None
+                };
+
+                next_ctx.current_style = own_style.clone();
+                let flex_sibs = flex_items.len().max(1);
+                let mut col_x = start_x + pad_l;
+                let inner_y = start_y + pad_t;
+                let mut max_bottom_y = inner_y + 18;
+                let limit_x = flow_base_x + box_avail_w;
+
+                for (idx, item) in flex_items.iter().enumerate() {
+                    let avail_rem = limit_x.saturating_sub(col_x + pad_r).max(24);
+                    let cw = item_widths[idx].min(avail_rem);
+                    let mut item_ctx = next_ctx.clone();
+                    item_ctx.current_child_pos = idx + 1;
+                    item_ctx.current_sibling_count = flex_sibs;
+                    let mut col_y = inner_y;
+                    let mut col_inline_x = col_x;
+                    let mut col_inline_h = 0;
+                    let before_len = boxes.len();
+                    layout_node(
+                        item,
+                        &item_ctx,
+                        rules,
+                        image_sizes,
+                        col_x,
+                        cw,
+                        &mut col_y,
+                        &mut col_inline_x,
+                        &mut col_inline_h,
+                        boxes,
+                    );
+                    if col_inline_x > col_x {
+                        col_y += col_inline_h;
+                    }
+                    let used_right = boxes[before_len..]
+                        .iter()
+                        .map(|b| b.x + b.width)
+                        .max()
+                        .unwrap_or(col_x + cw);
+                    let bottom = boxes[before_len..]
+                        .iter()
+                        .map(|b| b.y + b.height)
+                        .max()
+                        .unwrap_or(col_y);
+                    max_bottom_y = max_bottom_y.max(bottom);
+                    col_x = used_right.max(col_x + 12) + gap;
+                }
+
+                let final_w = (col_x.saturating_sub(gap) + pad_r)
+                    .saturating_sub(start_x)
+                    .max(pad_l + pad_r + 24);
+                let final_h = (max_bottom_y + pad_b).saturating_sub(start_y).max(24);
+                if let Some(ci) = container_idx {
+                    boxes[ci].width = final_w;
+                    boxes[ci].height = final_h;
+                }
+                *flow_inline_x = start_x + final_w + own_style.gap.max(6);
+                *flow_inline_h = (*flow_inline_h).max(final_h);
             } else if is_grid && !flex_items.is_empty() {
                 // 0.5. CSS GRID (`display: grid` + `grid-template-columns`)
+                let (pad_t, pad_r, pad_b, pad_l, container_idx) = if is_box_container {
+                    let (pt, pr, pb, pl) = if own_style.has_explicit_padding {
+                        (
+                            own_style.padding_top,
+                            own_style.padding_right,
+                            own_style.padding_bottom,
+                            own_style.padding_left,
+                        )
+                    } else {
+                        (8, 8, 8, 8)
+                    };
+                    let box_start_y = *flow_y;
+                    let ci = boxes.len();
+                    boxes.push(LayoutBox {
+                        tag: tag_name.clone(),
+                        text: String::new(),
+                        x: flow_base_x,
+                        y: box_start_y,
+                        width: box_avail_w,
+                        height: 0,
+                        color: own_style.color.clone(),
+                        bg_color: own_style.bg_color.clone(),
+                        border_color: own_style.border_color.clone(),
+                        font_size: own_style.font_size,
+                        padding: pl.max(pt),
+                        text_align: own_style.text_align.clone(),
+                        href: None,
+                        image_src: None,
+                        onclick: None,
+                        input_name: None,
+                        form_action: None,
+                        is_submit: false,
+                        is_password: false,
+                        is_post_form: false,
+                        is_multiline: false,
+                        is_checked: false,
+                        control_value: None,
+                        border_radius: own_style.border_radius,
+                        has_shadow: own_style.shadow_layers > 0,
+                        shadow_layers: own_style.shadow_layers,
+                        is_bold: own_style.font_bold.unwrap_or(false),
+                        is_italic: own_style.font_italic.unwrap_or(false),
+                        z_index: eff_z,
+                        opacity_pct: eff_opacity_pct,
+                        font_family: own_style.font_family.clone(),
+                        hover_color: own_style.hover_color.clone(),
+                        hover_bg_color: own_style.hover_bg_color.clone(),
+                        focus_border_color: None,
+                        focus_bg_color: None,
+                        is_fixed: false,
+                        sticky_top: None,
+                        has_oninput: false,
+                    });
+                    next_ctx.container_painted_bg = true;
+                    (pt, pr, pb, pl, Some((ci, box_start_y)))
+                } else {
+                    (0, 0, 0, 0, None)
+                };
+
+                let inner_x = flow_base_x + pad_l;
+                let inner_w = box_avail_w.saturating_sub(pad_l + pad_r).max(40);
                 let gap = own_style.gap;
                 let col_widths = parse_grid_column_widths(
                     own_style.grid_template_columns.as_deref(),
-                    box_avail_w,
+                    inner_w,
                     gap,
                 );
                 let col_count = col_widths.len().max(1);
-                let mut row_start_y = *flow_y;
+                let mut row_start_y = *flow_y + pad_t;
                 next_ctx.current_style = own_style.clone();
 
                 let grid_sibs = flex_items.len().max(1);
@@ -2219,14 +2784,14 @@ fn layout_node(
                     if row_idx > 0 {
                         row_start_y += gap;
                     }
-                    let mut col_x = flow_base_x;
+                    let mut col_x = inner_x;
                     let mut max_bottom_y = row_start_y;
                     for (col_idx, item) in row_items.iter().enumerate() {
                         grid_pos += 1;
                         let mut item_ctx = next_ctx.clone();
                         item_ctx.current_child_pos = grid_pos;
                         item_ctx.current_sibling_count = grid_sibs;
-                        let cw = col_widths[col_idx];
+                        let cw = col_widths[col_idx].min(inner_w).max(24);
                         let mut col_y = row_start_y;
                         let mut col_inline_x = col_x;
                         let mut col_inline_h = 0;
@@ -2236,7 +2801,7 @@ fn layout_node(
                             rules,
                             image_sizes,
                             col_x,
-                            cw.max(50),
+                            cw,
                             &mut col_y,
                             &mut col_inline_x,
                             &mut col_inline_h,
@@ -2253,13 +2818,85 @@ fn layout_node(
                     row_start_y = max_bottom_y;
                 }
 
-                *flow_y = row_start_y + own_style.margin;
+                if let Some((ci, box_start_y)) = container_idx {
+                    let mut total_h = (row_start_y + pad_b)
+                        .saturating_sub(box_start_y)
+                        .max(pad_t + pad_b + 16);
+                    if let Some(mh_spec) = own_style.min_height {
+                        total_h = total_h.max(mh_spec.resolve(anchor.3).max(pad_t + pad_b + 12));
+                    }
+                    boxes[ci].height = total_h;
+                    *flow_y = box_start_y + total_h + own_style.margin_bottom.max(12);
+                } else {
+                    *flow_y = row_start_y + own_style.margin;
+                }
             } else if !flex_items.is_empty() {
                 // 1. CSS FLEXBOX (`display: flex`) ve HTML TABLO SATIRI (`<tr>`) YERLEŞİMİ!
+                let (pad_t, pad_r, pad_b, pad_l, container_idx) = if is_box_container && !is_table_row {
+                    let (pt, pr, pb, pl) = if own_style.has_explicit_padding {
+                        (
+                            own_style.padding_top,
+                            own_style.padding_right,
+                            own_style.padding_bottom,
+                            own_style.padding_left,
+                        )
+                    } else {
+                        (8, 8, 8, 8)
+                    };
+                    let box_start_y = *flow_y;
+                    let ci = boxes.len();
+                    boxes.push(LayoutBox {
+                        tag: tag_name.clone(),
+                        text: String::new(),
+                        x: flow_base_x,
+                        y: box_start_y,
+                        width: box_avail_w,
+                        height: 0,
+                        color: own_style.color.clone(),
+                        bg_color: own_style.bg_color.clone(),
+                        border_color: own_style.border_color.clone(),
+                        font_size: own_style.font_size,
+                        padding: pl.max(pt),
+                        text_align: own_style.text_align.clone(),
+                        href: None,
+                        image_src: None,
+                        onclick: None,
+                        input_name: None,
+                        form_action: None,
+                        is_submit: false,
+                        is_password: false,
+                        is_post_form: false,
+                        is_multiline: false,
+                        is_checked: false,
+                        control_value: None,
+                        border_radius: own_style.border_radius,
+                        has_shadow: own_style.shadow_layers > 0,
+                        shadow_layers: own_style.shadow_layers,
+                        is_bold: own_style.font_bold.unwrap_or(false),
+                        is_italic: own_style.font_italic.unwrap_or(false),
+                        z_index: eff_z,
+                        opacity_pct: eff_opacity_pct,
+                        font_family: own_style.font_family.clone(),
+                        hover_color: own_style.hover_color.clone(),
+                        hover_bg_color: own_style.hover_bg_color.clone(),
+                        focus_border_color: None,
+                        focus_bg_color: None,
+                        is_fixed: false,
+                        sticky_top: None,
+                        has_oninput: false,
+                    });
+                    next_ctx.container_painted_bg = true;
+                    (pt, pr, pb, pl, Some((ci, box_start_y)))
+                } else {
+                    (0, 0, 0, 0, None)
+                };
+
+                let inner_x = flow_base_x + pad_l;
+                let inner_w = box_avail_w.saturating_sub(pad_l + pad_r).max(40);
                 let count = flex_items.len() as u32;
                 let gap = if is_table_row { 8 } else { own_style.gap };
                 let total_gaps = gap.saturating_mul(count.saturating_sub(1));
-                let usable_w = box_avail_w.saturating_sub(total_gaps);
+                let usable_w = inner_w.saturating_sub(total_gaps);
                 // Eğer alt kutulardan bazıları açık `width` verip diğerleri esnekse (örn: Wikipedia sidebar + içerik):
                 let mut fixed_sum = 0u32;
                 let mut flex_count = 0u32;
@@ -2287,7 +2924,7 @@ fn layout_node(
                             } else {
                                 resolved + c_style.padding_left + c_style.padding_right
                             }
-                            .clamp(48, usable_w.max(48));
+                            .clamp(24, usable_w.max(24));
                             fixed_sum += outer;
                             Some(outer)
                         } else {
@@ -2301,12 +2938,12 @@ fn layout_node(
                 } else {
                     usable_w / count
                 };
-                let start_y = *flow_y;
+                let start_y = *flow_y + pad_t;
                 let mut max_bottom_y = start_y;
                 next_ctx.current_style = own_style.clone();
 
                 let flex_sibs = flex_items.len().max(1);
-                let mut col_x = flow_base_x;
+                let mut col_x = inner_x;
                 for (idx, item) in flex_items.iter().enumerate() {
                     let mut item_ctx = next_ctx.clone();
                     item_ctx.current_child_pos = idx + 1;
@@ -2315,7 +2952,8 @@ fn layout_node(
                         child_explicit_w[idx].unwrap_or(flex_col_w)
                     } else {
                         usable_w / count
-                    };
+                    }
+                    .max(24);
                     let mut col_y = start_y;
                     let mut col_inline_x = col_x;
                     let mut col_inline_h = 0;
@@ -2326,7 +2964,7 @@ fn layout_node(
                         rules,
                         image_sizes,
                         col_x,
-                        cw.max(50),
+                        cw,
                         &mut col_y,
                         &mut col_inline_x,
                         &mut col_inline_h,
@@ -2341,7 +2979,18 @@ fn layout_node(
                     col_x += cw + gap;
                 }
 
-                *flow_y = max_bottom_y + own_style.margin_bottom;
+                if let Some((ci, box_start_y)) = container_idx {
+                    let mut total_h = (max_bottom_y + pad_b)
+                        .saturating_sub(box_start_y)
+                        .max(pad_t + pad_b + 16);
+                    if let Some(mh_spec) = own_style.min_height {
+                        total_h = total_h.max(mh_spec.resolve(anchor.3).max(pad_t + pad_b + 12));
+                    }
+                    boxes[ci].height = total_h;
+                    *flow_y = box_start_y + total_h + own_style.margin_bottom.max(12);
+                } else {
+                    *flow_y = max_bottom_y + own_style.margin_bottom;
+                }
             } else if is_box_container {
                 // 2. KAPSAYICI KART / KUTU (Container Box)
                 let (pad_t, pad_r, pad_b, pad_l) = if own_style.has_explicit_padding {
@@ -2382,7 +3031,8 @@ fn layout_node(
                     is_checked: false,
                     control_value: None,
                     border_radius: own_style.border_radius,
-                    has_shadow: own_style.has_shadow,
+                    has_shadow: own_style.shadow_layers > 0,
+                    shadow_layers: own_style.shadow_layers,
                     is_bold: own_style.font_bold.unwrap_or(false),
                     is_italic: own_style.font_italic.unwrap_or(false),
                     z_index: eff_z,
@@ -2390,8 +3040,11 @@ fn layout_node(
                     font_family: own_style.font_family.clone(),
                     hover_color: own_style.hover_color.clone(),
                     hover_bg_color: own_style.hover_bg_color.clone(),
+                    focus_border_color: None,
+                    focus_bg_color: None,
                     is_fixed: false,
                     sticky_top: None,
+                    has_oninput: false,
                 });
 
                 next_ctx.container_painted_bg = true;
@@ -2651,6 +3304,7 @@ fn layout_node(
                         control_value: None,
                         border_radius: style.border_radius,
                         has_shadow: style.has_shadow,
+                        shadow_layers: style.shadow_layers,
                         is_bold: text_is_bold,
                         is_italic: text_is_italic,
                         z_index: style.z_index,
@@ -2658,8 +3312,11 @@ fn layout_node(
                         font_family: style.font_family.clone(),
                         hover_color: style.hover_color.clone(),
                         hover_bg_color: style.hover_bg_color.clone(),
+                        focus_border_color: None,
+                        focus_bg_color: None,
                         is_fixed: false,
                         sticky_top: None,
+                        has_oninput: false,
                     });
 
                     *inline_x += item_w + row_gap;
@@ -2725,6 +3382,7 @@ fn layout_node(
                     control_value: None,
                     border_radius: style.border_radius,
                     has_shadow: style.has_shadow,
+                    shadow_layers: style.shadow_layers,
                     is_bold: text_is_bold,
                     is_italic: text_is_italic,
                     z_index: style.z_index,
@@ -2732,8 +3390,11 @@ fn layout_node(
                     font_family: style.font_family.clone(),
                     hover_color: None,
                     hover_bg_color: None,
+                    focus_border_color: None,
+                    focus_bg_color: None,
                     is_fixed: false,
                     sticky_top: None,
+                    has_oninput: false,
                 });
                 *current_y += pad;
             }
@@ -2779,6 +3440,7 @@ fn layout_node(
                     control_value: None,
                     border_radius: if has_own_frame { 0 } else { style.border_radius },
                     has_shadow: if has_own_frame { false } else { style.has_shadow },
+                    shadow_layers: if has_own_frame { 0 } else { style.shadow_layers },
                     is_bold: text_is_bold,
                     is_italic: text_is_italic,
                     z_index: style.z_index,
@@ -2794,8 +3456,11 @@ fn layout_node(
                     } else {
                         style.hover_bg_color.clone()
                     },
+                    focus_border_color: None,
+                    focus_bg_color: None,
                     is_fixed: false,
                     sticky_top: None,
+                    has_oninput: false,
                 });
 
                 if idx + 1 < line_count {
@@ -2957,6 +3622,14 @@ fn build_svg_spec(node: &DomNode, avail_width: u32) -> (u32, u32, String) {
         shapes.join(";")
     );
     (w, h, spec)
+}
+
+fn estimate_inline_flex_item_w(node: &DomNode, font_size: u32) -> u32 {
+    let mut txt = String::new();
+    collect_plain_text(node, &mut txt);
+    let char_px = ((font_size as f32) * 0.56).round().max(7.0) as u32;
+    let text_w = (txt.chars().count() as u32).saturating_mul(char_px);
+    text_w.saturating_add(20).max(28)
 }
 
 fn collect_table_rows<'a>(
@@ -3300,7 +3973,8 @@ fn layout_table_element(
                     is_checked: false,
                     control_value: None,
                     border_radius: cell_style.border_radius,
-                    has_shadow: false,
+                    has_shadow: cell_style.has_shadow,
+                    shadow_layers: cell_style.shadow_layers,
                     is_bold: cell_tag == "th" || cell_style.font_bold.unwrap_or(false),
                     is_italic: cell_style.font_italic.unwrap_or(false),
                     z_index: cell_style.z_index,
@@ -3308,8 +3982,11 @@ fn layout_table_element(
                     font_family: cell_style.font_family.clone(),
                     hover_color: None,
                     hover_bg_color: None,
+                    focus_border_color: None,
+                    focus_bg_color: None,
                     is_fixed: false,
                     sticky_top: None,
+                    has_oninput: false,
                 });
                 row_cell_box_indices.push(frame_idx);
                 inner_ctx.container_painted_bg = true;
@@ -3320,10 +3997,23 @@ fn layout_table_element(
 
             let mut cell_inline_x = inner_x;
             let mut cell_inline_h = 0u32;
+            let cell_child_sibs = cell
+                .children
+                .iter()
+                .filter(|c| matches!(c.node_type, NodeType::Element(_)))
+                .count()
+                .max(1);
+            let mut cell_child_pos = 0usize;
             for child in &cell.children {
+                let mut c_ctx = inner_ctx.clone();
+                if matches!(child.node_type, NodeType::Element(_)) {
+                    cell_child_pos += 1;
+                    c_ctx.current_child_pos = cell_child_pos;
+                    c_ctx.current_sibling_count = cell_child_sibs;
+                }
                 layout_node(
                     child,
-                    &inner_ctx,
+                    &c_ctx,
                     rules,
                     image_sizes,
                     inner_x,
@@ -4009,5 +4699,51 @@ mod tests {
         assert!(spec.contains("E:20^20^12^6^#2563eb^#ffffff^1"));
         assert!(spec.contains("P:M 40 5 L 55 30 L 30 30 Z^#ef4444^none^1.5"));
         assert!(spec.contains("P:M 2 36 L 30 36 L 58 36^none^#0f172a^2"));
+    }
+
+    #[test]
+    fn test_v043_not_focus_inline_flex_coklu_golge_ve_ic_ice_kisitlama() {
+        let css = concat!(
+            ".btn { color: #334155; }",
+            ".btn:not(.pasif) { color: #2563eb; }",
+            "div[data-kutu]:not([hidden]) { background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 10px; box-shadow: 0 1px 2px rgba(15,23,42,0.08), 0 8px 16px rgba(15,23,42,0.12); padding: 10px; }",
+            "input:focus { border: 2px solid #dc2626; background-color: #fef2f2; }",
+            ".rozetler { display: inline-flex; gap: 10px; }"
+        );
+        let html = concat!(
+            "<body>",
+            "<div data-kutu=\"ana\">",
+            "  <div class=\"rozetler\"><span>Ilk</span><span>Iki</span></div>",
+            "  <p class=\"btn\">AktifBtn</p>",
+            "  <p class=\"btn pasif\">PasifBtn</p>",
+            "  <table><tr><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td><td>6</td><td>7</td><td><input type=\"text\" name=\"hucre_girdi\" value=\"ABC\"></td></tr></table>",
+            "</div>",
+            "</body>"
+        );
+        let boxes = compute_layout(&parse_html(html), &parse_css(css), 860);
+
+        let aktif = boxes.iter().find(|b| b.text == "AktifBtn").unwrap();
+        let pasif = boxes.iter().find(|b| b.text == "PasifBtn").unwrap();
+        assert_eq!(aktif.color, "#2563eb");
+        assert_eq!(pasif.color, "#334155");
+
+        let dis_kart = boxes
+            .iter()
+            .find(|b| b.tag == "div" && b.shadow_layers >= 2 && b.bg_color.as_deref() == Some("#f8fafc"))
+            .expect("Dis :not([hidden]) kart ve cok katmanli golge olmali");
+        assert!(dis_kart.shadow_layers >= 2);
+
+        let r1 = boxes.iter().find(|b| b.text == "Ilk").unwrap();
+        let r2 = boxes.iter().find(|b| b.text == "Iki").unwrap();
+        assert_eq!(r1.y, r2.y);
+        assert!(r2.x > r1.x);
+
+        let inp = boxes
+            .iter()
+            .find(|b| b.tag == "input" && b.input_name.as_deref() == Some("hucre_girdi"))
+            .unwrap();
+        assert_eq!(inp.focus_border_color.as_deref(), Some("#dc2626"));
+        assert_eq!(inp.focus_bg_color.as_deref(), Some("#fef2f2"));
+        assert!(inp.width <= 120, "Ic ice tablo hucresinde input genisligi sigmali: {}", inp.width);
     }
 }

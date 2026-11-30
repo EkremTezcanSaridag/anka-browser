@@ -86,6 +86,84 @@ impl DomNode {
         self.children.push(DomNode::text(new_text));
     }
 
+    /// Bu düğümün iç HTML içeriğini güvenli şekilde ayrıştırarak çocuk düğümlerle değiştirir (`element.innerHTML = "..."`).
+    pub fn set_inner_html(&mut self, raw_html: &str) {
+        fn strip_scripts_and_collect(node: DomNode, out: &mut Vec<DomNode>) {
+            match node.node_type {
+                NodeType::Text(_) => out.push(node),
+                NodeType::Element(ref tag) => {
+                    if tag == "script" {
+                        return;
+                    }
+                    if matches!(tag.as_str(), "document" | "html" | "body" | "head") {
+                        for ch in node.children {
+                            strip_scripts_and_collect(ch, out);
+                        }
+                    } else {
+                        let mut clean_child = node;
+                        let mut clean_grandchildren = Vec::with_capacity(clean_child.children.len());
+                        for ch in clean_child.children {
+                            strip_scripts_and_collect(ch, &mut clean_grandchildren);
+                        }
+                        clean_child.children = clean_grandchildren;
+                        out.push(clean_child);
+                    }
+                }
+            }
+        }
+
+        let parsed = parse_html(raw_html);
+        let mut next_children = Vec::new();
+        strip_scripts_and_collect(parsed, &mut next_children);
+        self.children = next_children;
+    }
+
+    /// Bu düğümün altındaki tüm çocukları HTML metni olarak geri seriler (`element.innerHTML`).
+    pub fn get_inner_html(&self) -> String {
+        fn escape_attr(s: &str) -> String {
+            s.replace('&', "&amp;").replace('"', "&quot;")
+        }
+        fn escape_text(s: &str) -> String {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        }
+        fn write_node(node: &DomNode, out: &mut String) {
+            match &node.node_type {
+                NodeType::Text(t) => out.push_str(&escape_text(t)),
+                NodeType::Element(tag) => {
+                    out.push('<');
+                    out.push_str(tag);
+                    for (k, v) in &node.attributes {
+                        out.push(' ');
+                        out.push_str(k);
+                        out.push_str("=\"");
+                        out.push_str(&escape_attr(v));
+                        out.push('"');
+                    }
+                    out.push('>');
+                    if matches!(
+                        tag.as_str(),
+                        "br" | "hr" | "img" | "input" | "meta" | "link" | "source"
+                    ) {
+                        return;
+                    }
+                    for ch in &node.children {
+                        write_node(ch, out);
+                    }
+                    out.push_str("</");
+                    out.push_str(tag);
+                    out.push('>');
+                }
+            }
+        }
+        let mut out = String::new();
+        for ch in &self.children {
+            write_node(ch, &mut out);
+        }
+        out
+    }
+
     /// Bu düğümün içindeki düz metni okur (JavaScript `element.innerText` okuması için).
     pub fn get_text(&self) -> String {
         let mut out = String::new();
@@ -749,5 +827,21 @@ mod tests {
         assert!(kok.find_by_selector_mut(".sil").is_none());
         assert!(kok.remove_by_attr("data-anka-ref", "r1"));
         assert!(kok.find_by_attr_mut("data-anka-ref", "r1").is_none());
+    }
+
+    #[test]
+    fn test_v043_inner_html_ve_script_filtreleme() {
+        let mut kok = parse_html("<html><body><div id=\"kutu\"><p>Eski</p></div></body></html>");
+        let kutu = kok.find_by_id_mut("kutu").expect("kutu bulunmali");
+        kutu.set_inner_html(
+            "<b>Merhaba</b><span class=\"vurgu\">Anka</span><script>alert(1)</script>",
+        );
+
+        let cikti = kutu.get_inner_html();
+        assert!(cikti.contains("<b>Merhaba</b>"));
+        assert!(cikti.contains("<span class=\"vurgu\">Anka</span>"));
+        assert!(!cikti.contains("alert"));
+        assert!(!cikti.contains("<script"));
+        assert_eq!(kutu.children.len(), 2);
     }
 }

@@ -1159,14 +1159,18 @@ pub struct PaintCommand {
     pub control_value: Option<String>,
     pub border_radius: u32,
     pub has_shadow: bool,
+    pub shadow_layers: u8,
     pub is_bold: bool,
     pub is_italic: bool,
     pub font_family: Option<String>,
     pub hover_color: Option<RgbColor>,
     pub hover_bg_color: Option<RgbColor>,
+    pub focus_border_color: Option<RgbColor>,
+    pub focus_bg_color: Option<RgbColor>,
     pub bg_gradient: Option<(RgbColor, RgbColor, bool)>,
     pub is_fixed: bool,
     pub sticky_top: Option<i32>,
+    pub has_oninput: bool,
 }
 
 /// `is_fixed` ve `sticky_top` konumlandırmasını dikkate alarak çizim Y koordinatını hesaplar.
@@ -1312,6 +1316,16 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             .as_deref()
             .and_then(RgbColor::try_from_css)
             .map(|c| blend_with_white(c, opacity));
+        let focus_border_color = b
+            .focus_border_color
+            .as_deref()
+            .and_then(RgbColor::try_from_css)
+            .map(|c| blend_with_white(c, opacity));
+        let focus_bg_color = b
+            .focus_bg_color
+            .as_deref()
+            .and_then(RgbColor::try_from_css)
+            .map(|c| blend_with_white(c, opacity));
         let image = b
             .image_src
             .as_deref()
@@ -1344,14 +1358,18 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             control_value: b.control_value.clone(),
             border_radius: b.border_radius,
             has_shadow: b.has_shadow,
+            shadow_layers: b.shadow_layers.max(u8::from(b.has_shadow)),
             is_bold: b.is_bold,
             is_italic: b.is_italic,
             font_family: b.font_family.clone(),
             hover_color,
             hover_bg_color,
+            focus_border_color,
+            focus_bg_color,
             bg_gradient,
             is_fixed: b.is_fixed,
             sticky_top: b.sticky_top,
+            has_oninput: b.has_oninput,
         });
     }
 
@@ -1391,6 +1409,7 @@ mod tests {
                 control_value: None,
                 border_radius: 4,
                 has_shadow: false,
+                shadow_layers: 0,
                 is_bold: true,
                 is_italic: false,
                 z_index: 10,
@@ -1398,8 +1417,11 @@ mod tests {
                 font_family: None,
                 hover_color: None,
                 hover_bg_color: None,
+                focus_border_color: None,
+                focus_bg_color: None,
                 is_fixed: false,
                 sticky_top: None,
+                has_oninput: false,
             },
             LayoutBox {
                 tag: "h1".to_string(),
@@ -1427,6 +1449,7 @@ mod tests {
                 control_value: None,
                 border_radius: 8,
                 has_shadow: true,
+                shadow_layers: 1,
                 is_bold: true,
                 is_italic: false,
                 z_index: 0,
@@ -1434,8 +1457,11 @@ mod tests {
                 font_family: None,
                 hover_color: None,
                 hover_bg_color: None,
+                focus_border_color: None,
+                focus_bg_color: None,
                 is_fixed: false,
                 sticky_top: None,
+                has_oninput: false,
             },
         ];
 
@@ -1644,6 +1670,10 @@ mod tests {
                 font_family: None,
                 hover_color: None,
                 hover_bg_color: None,
+                focus_border_color: None,
+                focus_bg_color: None,
+                shadow_layers: 0,
+                has_oninput: false,
                 is_fixed: true,
                 sticky_top: None,
             },
@@ -1673,6 +1703,7 @@ mod tests {
                 control_value: None,
                 border_radius: 0,
                 has_shadow: false,
+                shadow_layers: 0,
                 is_bold: false,
                 is_italic: false,
                 z_index: 40,
@@ -1680,8 +1711,11 @@ mod tests {
                 font_family: None,
                 hover_color: None,
                 hover_bg_color: None,
+                focus_border_color: None,
+                focus_bg_color: None,
                 is_fixed: false,
                 sticky_top: Some(12),
+                has_oninput: false,
             },
         ]);
         assert_eq!(effective_draw_y(&cmds[1], 300), 24);

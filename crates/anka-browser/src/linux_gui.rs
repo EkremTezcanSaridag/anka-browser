@@ -10,6 +10,7 @@
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_ulong, c_void};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::browser_state::{BrowserState, ClickAction};
@@ -80,6 +81,7 @@ const CAIRO_FORMAT_ARGB32: c_int = 0;
 
 // Sekme çubuğunda aynı anda gösterilecek maksimum hızlı sekme butonu sayısı:
 const MAX_TAB_SLOTS: usize = 5;
+const MAX_OMNIBOX_SUGGESTIONS: usize = 4;
 
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -376,6 +378,49 @@ entry#anka-omnibox:focus {
     border-bottom: 1px solid #cbd5e1;
     padding: 4px 10px;
 }
+#anka-suggest-bar {
+    background-color: #ffffff;
+    border-bottom: 1px solid #cbd5e1;
+    padding: 4px 10px;
+}
+#anka-suggest-bar button.anka-suggest-btn {
+    background-image: none;
+    background-color: #f8fafc;
+    color: #1e293b;
+    border: 1px solid #e2e8f0;
+    border-radius: 999px;
+    padding: 3px 10px;
+    margin-right: 4px;
+    font-size: 12px;
+    box-shadow: none;
+}
+#anka-suggest-bar button.anka-suggest-btn:hover {
+    background-color: #dbeafe;
+    border-color: #93c5fd;
+    color: #1d4ed8;
+}
+#anka-dl-toast {
+    background-color: #ecfdf5;
+    border-bottom: 1px solid #a7f3d0;
+    color: #065f46;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 12px;
+}
+#anka-dl-toast button.anka-toast-btn {
+    background-image: none;
+    background-color: #d1fae5;
+    color: #065f46;
+    border: 1px solid #6ee7b7;
+    border-radius: 6px;
+    padding: 2px 8px;
+    margin-left: 6px;
+    font-size: 11px;
+    box-shadow: none;
+}
+#anka-dl-toast button.anka-toast-btn:hover {
+    background-color: #a7f3d0;
+}
 #anka-statusbar {
     background-color: #f8fafc;
     border-top: 1px solid #e2e8f0;
@@ -573,6 +618,10 @@ struct LinuxGuiApp {
     btn_shield: usize,
     btn_zoom_reset: usize,
     url_entry: usize,
+    suggest_bar: usize,
+    suggest_buttons: [usize; MAX_OMNIBOX_SUGGESTIONS],
+    dl_toast: usize,
+    dl_toast_label: usize,
     find_bar: usize,
     find_entry: usize,
     find_info_label: usize,
@@ -584,6 +633,9 @@ struct LinuxGuiApp {
 static LINUX_APP: Mutex<Option<LinuxGuiApp>> = Mutex::new(None);
 static CONTEXT_MENU_TARGET: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
 static ACTIVE_SELECT_ORD: Mutex<Option<usize>> = Mutex::new(None);
+static RIGHT_CLICKED_TAB: Mutex<Option<usize>> = Mutex::new(None);
+static OMNIBOX_SUGGEST_URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static SUPPRESS_URL_SUGGESTIONS: AtomicBool = AtomicBool::new(false);
 
 fn to_cstr(s: &str) -> CString {
     CString::new(s).unwrap_or_else(|_| CString::new("").unwrap())
@@ -677,7 +729,17 @@ fn arayuzu_guncelle(api: &GtkCairoApi, app: &LinuxGuiApp) {
         set_widget_class(api, sec_w, "anka-sec-safe", sec_kind == "safe");
         set_widget_class(api, sec_w, "anka-sec-local", sec_kind == "local");
         set_widget_class(api, sec_w, "anka-sec-warn", sec_kind == "insecure");
+        SUPPRESS_URL_SUGGESTIONS.store(true, Ordering::SeqCst);
         (api.gtk_entry_set_text)(app.url_entry as *mut GtkEntry, url_c.as_ptr());
+        SUPPRESS_URL_SUGGESTIONS.store(false, Ordering::SeqCst);
+        (api.gtk_widget_hide)(app.suggest_bar as *mut GtkWidget);
+        if let Some(dl_msg) = app.state.download_notice() {
+            let dl_c = to_cstr(dl_msg);
+            (api.gtk_label_set_text)(app.dl_toast_label as *mut GtkLabel, dl_c.as_ptr());
+            (api.gtk_widget_show_all)(app.dl_toast as *mut GtkWidget);
+        } else {
+            (api.gtk_widget_hide)(app.dl_toast as *mut GtkWidget);
+        }
         (api.gtk_label_set_text)(app.status_label as *mut GtkLabel, status_c.as_ptr());
         (api.gtk_button_set_label)(app.btn_bookmark_toggle as *mut GtkButton, bm_c.as_ptr());
         set_widget_class(
@@ -821,6 +883,39 @@ unsafe extern "C" fn on_new_tab_clicked(_widget: *mut GtkWidget, _data: *mut c_v
     }
 }
 
+unsafe extern "C" fn on_tab_ctx_duplicate(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    let idx = RIGHT_CLICKED_TAB.lock().ok().and_then(|g| *g).unwrap_or(0);
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+        && app.state.duplicate_tab_at(idx)
+    {
+        arayuzu_guncelle(api, app);
+    }
+}
+
+unsafe extern "C" fn on_tab_ctx_close_others(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    let idx = RIGHT_CLICKED_TAB.lock().ok().and_then(|g| *g).unwrap_or(0);
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+        && app.state.close_other_tabs(idx)
+    {
+        arayuzu_guncelle(api, app);
+    }
+}
+
+unsafe extern "C" fn on_tab_ctx_close(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    let idx = RIGHT_CLICKED_TAB.lock().ok().and_then(|g| *g).unwrap_or(0);
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+        && app.state.close_tab_at(idx)
+    {
+        arayuzu_guncelle(api, app);
+    }
+}
+
 unsafe extern "C" fn on_tab_button_press(
     _widget: *mut GtkWidget,
     event: *const GdkEvent,
@@ -829,8 +924,8 @@ unsafe extern "C" fn on_tab_button_press(
     let Some(api) = gtk_api() else { return 0 };
     let mut button: u32 = 1;
     let _ = unsafe { (api.gdk_event_get_button)(event, &mut button) };
+    let tab_index = data as usize;
     if button == 2 {
-        let tab_index = data as usize;
         if let Ok(mut guard) = LINUX_APP.lock()
             && let Some(app) = guard.as_mut()
             && app.state.close_tab_at(tab_index)
@@ -839,7 +934,131 @@ unsafe extern "C" fn on_tab_button_press(
         }
         return 1;
     }
+    if button == 3 {
+        if let Ok(mut g) = RIGHT_CLICKED_TAB.lock() {
+            *g = Some(tab_index);
+        }
+        unsafe {
+            let menu = (api.gtk_menu_new)();
+            let item_dup = (api.gtk_menu_item_new_with_label)(to_cstr("Sekmeyi Cogalt").as_ptr());
+            let item_others =
+                (api.gtk_menu_item_new_with_label)(to_cstr("Diger Sekmeleri Kapat").as_ptr());
+            let item_close =
+                (api.gtk_menu_item_new_with_label)(to_cstr("Sekmeyi Kapat").as_ptr());
+            (api.gtk_menu_shell_append)(menu, item_dup);
+            (api.gtk_menu_shell_append)(menu, item_others);
+            (api.gtk_menu_shell_append)(menu, item_close);
+            connect_signal(api, item_dup, "activate", on_tab_ctx_duplicate as GCallback);
+            connect_signal(
+                api,
+                item_others,
+                "activate",
+                on_tab_ctx_close_others as GCallback,
+            );
+            connect_signal(api, item_close, "activate", on_tab_ctx_close as GCallback);
+            (api.gtk_widget_show_all)(menu);
+            (api.gtk_menu_popup_at_pointer)(menu, event);
+        }
+        return 1;
+    }
     0
+}
+
+unsafe extern "C" fn on_url_entry_changed(widget: *mut GtkWidget, _data: *mut c_void) {
+    if SUPPRESS_URL_SUGGESTIONS.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(api) = gtk_api() else { return };
+    let query = unsafe {
+        let raw = (api.gtk_entry_get_text)(widget as *mut GtkEntry);
+        if raw.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(raw).to_string_lossy().into_owned()
+        }
+    };
+    if let Ok(guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_ref()
+    {
+        let matches = app.state.omnibox_suggestions(&query, MAX_OMNIBOX_SUGGESTIONS);
+        if let Ok(mut urls) = OMNIBOX_SUGGEST_URLS.lock() {
+            urls.clear();
+            for (u, _, _) in &matches {
+                urls.push(u.clone());
+            }
+        }
+        unsafe {
+            let bar = app.suggest_bar as *mut GtkWidget;
+            if matches.is_empty() {
+                (api.gtk_widget_hide)(bar);
+            } else {
+                for (idx, &btn_ptr) in app.suggest_buttons.iter().enumerate() {
+                    let btn = btn_ptr as *mut GtkWidget;
+                    if let Some((url, title, kind)) = matches.get(idx) {
+                        let short_title: String = title.chars().take(18).collect();
+                        let label = format!("[{kind}] {short_title} — {url}");
+                        (api.gtk_button_set_label)(btn as *mut GtkButton, to_cstr(&label).as_ptr());
+                        (api.gtk_widget_show)(btn);
+                    } else {
+                        (api.gtk_widget_hide)(btn);
+                    }
+                }
+                (api.gtk_widget_show)(bar);
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn on_url_entry_key_press(
+    _widget: *mut GtkWidget,
+    event: *const GdkEvent,
+    _data: *mut c_void,
+) -> c_int {
+    let Some(api) = gtk_api() else { return 0 };
+    let mut keyval: u32 = 0;
+    if unsafe { (api.gdk_event_get_keyval)(event, &mut keyval) } != 0
+        && keyval == GDK_KEY_ESCAPE
+        && let Ok(guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_ref()
+    {
+        unsafe {
+            (api.gtk_widget_hide)(app.suggest_bar as *mut GtkWidget);
+        }
+        return 1;
+    }
+    0
+}
+
+unsafe extern "C" fn on_suggest_clicked(_widget: *mut GtkWidget, data: *mut c_void) {
+    let idx = data as usize;
+    let url_opt = OMNIBOX_SUGGEST_URLS
+        .lock()
+        .ok()
+        .and_then(|u| u.get(idx).cloned());
+    if let Some(url) = url_opt {
+        adres_yukle(&url, true);
+    }
+}
+
+unsafe extern "C" fn on_dl_toast_open(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        app.state.dismiss_download_notice();
+        app.state.navigate("http://anka.local/indirilenler", true);
+        arayuzu_guncelle(api, app);
+    }
+}
+
+unsafe extern "C" fn on_dl_toast_dismiss(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        app.state.dismiss_download_notice();
+        arayuzu_guncelle(api, app);
+    }
 }
 
 unsafe extern "C" fn on_close_specific_tab_clicked(_widget: *mut GtkWidget, data: *mut c_void) {
@@ -1984,8 +2203,21 @@ unsafe extern "C" fn on_canvas_draw(
                     continue;
                 }
 
-                // 1.5. Kutunun CSS `box-shadow` gölgesi varsa arka planın altında 2 katmanlı yumuşak gölge çiz
+                // 1.5. Kutunun CSS `box-shadow` gölgesi varsa çok katmanlı yumuşak gölge çiz
                 if komut.has_shadow {
+                    if komut.shadow_layers >= 2 {
+                        (api.cairo_set_source_rgba)(cr, 0.06, 0.09, 0.16, 0.045);
+                        cairo_draw_box_path(
+                            api,
+                            cr,
+                            draw_x - 4.0 + 6.0,
+                            draw_y - 2.0 + 10.0,
+                            box_w,
+                            box_h,
+                            komut.border_radius,
+                        );
+                        (api.cairo_fill)(cr);
+                    }
                     (api.cairo_set_source_rgba)(cr, 0.06, 0.09, 0.16, 0.07);
                     cairo_draw_box_path(
                         api,
@@ -2012,7 +2244,11 @@ unsafe extern "C" fn on_canvas_draw(
                 }
 
                 let is_hovered = app.state.is_cmd_hovered(cmd_idx);
-                let eff_bg = if is_hovered {
+                let is_focused_input = komut.input_name.is_some()
+                    && app.state.focused_input() == komut.input_name.as_deref();
+                let eff_bg = if is_focused_input && komut.focus_bg_color.is_some() {
+                    komut.focus_bg_color
+                } else if is_hovered {
                     komut.hover_bg_color.or(komut.bg_color)
                 } else {
                     komut.bg_color
@@ -2112,15 +2348,18 @@ unsafe extern "C" fn on_canvas_draw(
                     }
                 }
 
-                // 3. Kutu çerçevesi (`border`) — Odaklı `<input>` ise canlı mavi çerçeve çiz!
-                let is_focused_input = komut.input_name.is_some()
-                    && app.state.focused_input() == komut.input_name.as_deref();
+                // 3. Kutu çerçevesi (`border`) — Odaklı `<input>` ise CSS `:focus` veya canlı mavi halka çiz!
                 if is_focused_input {
+                    let ring = komut.focus_border_color.unwrap_or(anka_paint::RgbColor {
+                        r: 37,
+                        g: 99,
+                        b: 235,
+                    });
                     (api.cairo_set_source_rgba)(
                         cr,
-                        59.0 / 255.0,
-                        130.0 / 255.0,
-                        246.0 / 255.0,
+                        ring.r as c_double / 255.0,
+                        ring.g as c_double / 255.0,
+                        ring.b as c_double / 255.0,
                         0.28,
                     );
                     (api.cairo_set_line_width)(cr, 5.0);
@@ -2135,7 +2374,12 @@ unsafe extern "C" fn on_canvas_draw(
                     );
                     (api.cairo_stroke)(cr);
 
-                    (api.cairo_set_source_rgb)(cr, 37.0 / 255.0, 99.0 / 255.0, 235.0 / 255.0);
+                    (api.cairo_set_source_rgb)(
+                        cr,
+                        ring.r as c_double / 255.0,
+                        ring.g as c_double / 255.0,
+                        ring.b as c_double / 255.0,
+                    );
                     (api.cairo_set_line_width)(cr, 2.0);
                     cairo_draw_box_path(
                         api,
@@ -2627,6 +2871,13 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             "activate",
             on_navigate_triggered as GCallback,
         );
+        connect_signal(api, url_entry, "changed", on_url_entry_changed as GCallback);
+        connect_signal(
+            api,
+            url_entry,
+            "key-press-event",
+            on_url_entry_key_press as GCallback,
+        );
         connect_signal(
             api,
             btn_bookmark_toggle,
@@ -2652,6 +2903,35 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             on_zoom_reset_clicked as GCallback,
         );
         connect_signal(api, btn_zoom_in, "clicked", on_zoom_in_clicked as GCallback);
+
+        // ADRES ÇUBUĞU OTOMATİK TAMAMLAMA ÖNERİ ŞERİDİ
+        let suggest_bar = (api.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 4);
+        tag_chrome_widget(api, suggest_bar, Some("anka-suggest-bar"), None, None);
+        let mut suggest_buttons = [0usize; MAX_OMNIBOX_SUGGESTIONS];
+        for (idx, slot) in suggest_buttons.iter_mut().enumerate() {
+            let sbtn = (api.gtk_button_new_with_label)(to_cstr("").as_ptr());
+            tag_chrome_widget(api, sbtn, None, Some("anka-suggest-btn"), None);
+            (api.gtk_box_pack_start)(suggest_bar as *mut GtkBox, sbtn, 0, 0, 0);
+            connect_signal_with_data(api, sbtn, "clicked", on_suggest_clicked as GCallback, idx);
+            *slot = sbtn as usize;
+        }
+        (api.gtk_box_pack_start)(vbox as *mut GtkBox, suggest_bar, 0, 1, 0);
+
+        // İNDİRME BİLDİRİM ÇUBUĞU (Download Toast)
+        let dl_toast = (api.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 6);
+        tag_chrome_widget(api, dl_toast, Some("anka-dl-toast"), None, None);
+        let dl_toast_label = (api.gtk_label_new)(to_cstr("").as_ptr());
+        (api.gtk_widget_set_halign)(dl_toast_label, 1);
+        let btn_dl_open = (api.gtk_button_new_with_label)(to_cstr("Indirilenleri Gor").as_ptr());
+        let btn_dl_close = (api.gtk_button_new_with_label)(to_cstr("×").as_ptr());
+        tag_chrome_widget(api, btn_dl_open, None, Some("anka-toast-btn"), None);
+        tag_chrome_widget(api, btn_dl_close, None, Some("anka-toast-btn"), None);
+        (api.gtk_box_pack_start)(dl_toast as *mut GtkBox, dl_toast_label, 1, 1, 2);
+        (api.gtk_box_pack_start)(dl_toast as *mut GtkBox, btn_dl_open, 0, 0, 0);
+        (api.gtk_box_pack_start)(dl_toast as *mut GtkBox, btn_dl_close, 0, 0, 0);
+        (api.gtk_box_pack_start)(vbox as *mut GtkBox, dl_toast, 0, 1, 0);
+        connect_signal(api, btn_dl_open, "clicked", on_dl_toast_open as GCallback);
+        connect_signal(api, btn_dl_close, "clicked", on_dl_toast_dismiss as GCallback);
 
         // SAYFA İÇİ ARAMA ÇUBUĞU (`Ctrl+F`, varsayılan olarak gizli)
         let find_bar = (api.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 6);
@@ -2756,6 +3036,10 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             btn_shield: btn_shield as usize,
             btn_zoom_reset: btn_zoom_reset as usize,
             url_entry: url_entry as usize,
+            suggest_bar: suggest_bar as usize,
+            suggest_buttons,
+            dl_toast: dl_toast as usize,
+            dl_toast_label: dl_toast_label as usize,
             find_bar: find_bar as usize,
             find_entry: find_entry as usize,
             find_info_label: find_info_label as usize,
