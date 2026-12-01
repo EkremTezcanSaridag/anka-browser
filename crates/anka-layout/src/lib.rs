@@ -12,7 +12,7 @@ use anka_css::{CssRule, Declaration, parse_css};
 use anka_html::{DomNode, NodeType};
 
 /// Ekrana çizilecek tek bir kutunun koordinatlarını, boyutunu ve stilini tutan paket:
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LayoutBox {
     // Hangi HTML etiketi? (örn: "h1", "p", "li", "hr", "img", "box")
     pub tag: String,
@@ -88,6 +88,11 @@ pub struct LayoutBox {
     pub border_sides: u8,
     pub has_onkey: bool,
     pub has_onsubmit: bool,
+    pub scroll_key: Option<String>,
+    pub scroll_max_y: u32,
+    pub scroll_offset_y: u32,
+    #[doc(hidden)]
+    pub hidden_by_visibility: bool,
 }
 
 /// CSS `line-height` ölçüsü (`px` veya yazı boyutuna göre çarpan x100):
@@ -153,6 +158,14 @@ impl SizeSpec {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum OverflowMode {
+    #[default]
+    Visible,
+    Hidden,
+    Scroll,
+}
+
 /// Bir HTML düğümüne uygulanmış CSS özelliklerinin çözümlenmiş paketi:
 #[derive(Clone)]
 struct ResolvedStyle {
@@ -194,12 +207,14 @@ struct ResolvedStyle {
     min_height: Option<SizeSpec>,
     max_height: Option<SizeSpec>,
     display: String,
+    flex_direction: Option<String>,
     flex_wrap: Option<String>,
     justify_content: Option<String>,
     align_items: Option<String>,
     border_collapse: bool,
     grid_template_columns: Option<String>,
-    overflow_hidden: bool,
+    overflow: OverflowMode,
+    visibility: Option<String>,
     opacity_pct: Option<u8>,
     text_align: String,
     position: String,
@@ -251,12 +266,14 @@ impl Default for ResolvedStyle {
             min_height: None,
             max_height: None,
             display: "block".to_string(),
+            flex_direction: None,
             flex_wrap: None,
             justify_content: None,
             align_items: None,
             border_collapse: false,
             grid_template_columns: None,
-            overflow_hidden: false,
+            overflow: OverflowMode::Visible,
+            visibility: None,
             opacity_pct: None,
             text_align: "left".to_string(),
             position: "static".to_string(),
@@ -313,6 +330,10 @@ struct NodeContext {
     container_painted_bg: bool,
     /// Ebeveyn düğümün doğrudan çocukları arasında inline HTML öğesi (`<a>`, `<b>`, `<span>`...) var mı?
     parent_has_inline_children: bool,
+    /// CSS `visibility: hidden | collapse` devralındıysa kutular yer kaplar ancak çizim dışı bırakılır
+    visibility_hidden: bool,
+    /// Sayfadaki `overflow: auto | scroll` iç kapsayıcılarının dikey kaydırma ofsetleri
+    scroll_offsets: HashMap<String, i32>,
 }
 
 fn is_inline_html_tag(tag: &str) -> bool {
@@ -1103,28 +1124,108 @@ fn parse_grid_column_widths(spec: Option<&str>, avail_w: u32, gap: u32) -> Vec<u
         .collect()
 }
 
-/// `overflow: hidden` kutusu içinde taşan çocuk kutuları kapsayıcı sınırlarına kırpar.
-fn clip_overflow_children(boxes: &mut Vec<LayoutBox>, container_idx: usize) {
-    let Some(parent) = boxes.get(container_idx).cloned() else {
-        return;
-    };
-    let clip_right = parent.x + parent.width;
-    let clip_bottom = parent.y + parent.height;
-    let start = container_idx + 1;
-    if start >= boxes.len() {
+/// `overflow: hidden | auto | scroll` kutusu içinde taşan ve/veya kaydırılan çocuk kutuları
+/// kapsayıcı sınırlarına göre kaydırıp kırpar.
+fn clip_overflow_rect(
+    boxes: &mut Vec<LayoutBox>,
+    child_start: usize,
+    clip_x: u32,
+    clip_y: u32,
+    clip_w: u32,
+    clip_h: u32,
+    scroll_y: i32,
+) {
+    let clip_right = clip_x + clip_w;
+    let clip_bottom = clip_y + clip_h;
+    if child_start >= boxes.len() {
         return;
     }
 
-    let mut idx = start;
+    let mut idx = child_start;
     while idx < boxes.len() {
         let b = &mut boxes[idx];
-        if b.x >= clip_right || b.y >= clip_bottom {
+        let shifted_y = b.y as i32 - scroll_y;
+        let shifted_bottom = shifted_y + b.height as i32;
+        if b.x >= clip_right || shifted_bottom <= clip_y as i32 || shifted_y >= clip_bottom as i32
+        {
             boxes.remove(idx);
             continue;
         }
+        let clamped_top = shifted_y.max(clip_y as i32) as u32;
+        let clamped_bottom = (shifted_bottom.min(clip_bottom as i32)).max(clamped_top as i32) as u32;
+        b.y = clamped_top;
         b.width = b.width.min(clip_right - b.x);
-        b.height = b.height.min(clip_bottom - b.y);
+        b.height = clamped_bottom.saturating_sub(clamped_top);
         idx += 1;
+    }
+}
+
+fn resolve_visibility_hidden(style: &ResolvedStyle, inherited_hidden: bool) -> bool {
+    match style.visibility.as_deref() {
+        Some("hidden" | "collapse") => true,
+        Some("visible") => false,
+        _ => inherited_hidden,
+    }
+}
+
+/// Flexbox `justify-content` için `(başlangıç_ofseti, öğeler_arası_adım_boşluğu)` hesaplar.
+fn flex_distribute_offsets(mode: &str, count: u32, free: u32, base_gap: u32) -> (u32, u32) {
+    match mode {
+        "center" => (free / 2, base_gap),
+        "flex-end" => (free, base_gap),
+        "space-between" if count > 1 => (0, base_gap + free / (count - 1)),
+        "space-around" if count > 0 => {
+            let edge = free / (2 * count);
+            (edge, base_gap + 2 * edge)
+        }
+        "space-evenly" if count > 0 => {
+            let unit = free / (count + 1);
+            (unit, base_gap + unit)
+        }
+        _ => (0, base_gap),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_container_overflow(
+    boxes: &mut Vec<LayoutBox>,
+    container_idx: Option<usize>,
+    child_start: usize,
+    clip_x: u32,
+    clip_y: u32,
+    clip_w: u32,
+    natural_h: u32,
+    clamped_h: u32,
+    overflow: OverflowMode,
+    sc_key: Option<String>,
+    scroll_offsets: &HashMap<String, i32>,
+) {
+    if overflow == OverflowMode::Hidden {
+        clip_overflow_rect(boxes, child_start, clip_x, clip_y, clip_w, clamped_h, 0);
+    } else if overflow == OverflowMode::Scroll && natural_h > clamped_h {
+        let max_scroll = natural_h - clamped_h;
+        let key = sc_key.unwrap_or_else(|| format!("__sc_{clip_x}_{clip_y}"));
+        let scroll_y = scroll_offsets
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+            .clamp(0, max_scroll as i32);
+        clip_overflow_rect(
+            boxes,
+            child_start,
+            clip_x,
+            clip_y,
+            clip_w,
+            clamped_h,
+            scroll_y,
+        );
+        if let Some(ci) = container_idx
+            && let Some(parent) = boxes.get_mut(ci)
+        {
+            parent.scroll_key = Some(key);
+            parent.scroll_max_y = max_scroll;
+            parent.scroll_offset_y = scroll_y as u32;
+        }
     }
 }
 
@@ -1356,12 +1457,31 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
         "max-height" => style.max_height = SizeSpec::parse(raw_val),
         "display" => style.display = raw_val.trim().to_lowercase(),
         "grid-template-columns" => style.grid_template_columns = Some(raw_val.trim().to_string()),
-        "overflow" | "overflow-x" | "overflow-y" => {
+        "overflow" | "overflow-y" => {
             let v = raw_val.trim().to_lowercase();
-            if v == "hidden" {
-                style.overflow_hidden = true;
-            } else if matches!(v.as_str(), "visible" | "auto") {
-                style.overflow_hidden = false;
+            let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
+            if clean == "hidden" {
+                style.overflow = OverflowMode::Hidden;
+            } else if matches!(clean, "auto" | "scroll") {
+                style.overflow = OverflowMode::Scroll;
+            } else if clean == "visible" {
+                style.overflow = OverflowMode::Visible;
+            }
+        }
+        "overflow-x" => {
+            let v = raw_val.trim().to_lowercase();
+            let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
+            if clean == "hidden" {
+                style.overflow = OverflowMode::Hidden;
+            } else if clean == "visible" {
+                style.overflow = OverflowMode::Visible;
+            }
+        }
+        "visibility" => {
+            let v = raw_val.trim().to_lowercase();
+            let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
+            if matches!(clean, "hidden" | "collapse" | "visible") {
+                style.visibility = Some(clean.to_string());
             }
         }
         "opacity" => {
@@ -1443,6 +1563,13 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
                 let w = num.clamp(100, 900);
                 style.font_weight = Some(w);
                 style.font_bold = Some(w >= 600);
+            }
+        }
+        "flex-direction" => {
+            let v = raw_val.trim().to_lowercase();
+            let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
+            if matches!(clean, "row" | "column") {
+                style.flex_direction = Some(clean.to_string());
             }
         }
         "flex-wrap" => {
@@ -1980,6 +2107,18 @@ pub fn compute_layout_with_images(
     viewport_width: u32,
     image_sizes: &HashMap<String, (u32, u32)>,
 ) -> Vec<LayoutBox> {
+    compute_layout_with_images_and_scrolls(root, rules, viewport_width, image_sizes, &HashMap::new())
+}
+
+/// Görsel boyutlarına ek olarak `overflow: auto | scroll` iç kapsayıcıların kaydırma ofsetlerini
+/// (`scroll_offsets`) uygulayarak yerleşim hesaplar.
+pub fn compute_layout_with_images_and_scrolls(
+    root: &DomNode,
+    rules: &[CssRule],
+    viewport_width: u32,
+    image_sizes: &HashMap<String, (u32, u32)>,
+    scroll_offsets: &HashMap<String, i32>,
+) -> Vec<LayoutBox> {
     let mut boxes = Vec::new();
     let mut current_y: u32 = 16;
     let base_x: u32 = 16;
@@ -1992,6 +2131,7 @@ pub fn compute_layout_with_images(
         tag: "body".to_string(),
         viewport_width,
         inherited_css_vars: root_vars,
+        scroll_offsets: scroll_offsets.clone(),
         ..Default::default()
     };
 
@@ -2008,6 +2148,7 @@ pub fn compute_layout_with_images(
         &mut boxes,
     );
 
+    boxes.retain(|b| !b.hidden_by_visibility);
     boxes
 }
 
@@ -2125,6 +2266,8 @@ fn layout_node(
                     border_sides: 15,
                     has_onkey: false,
                     has_onsubmit: ctx.form_has_onsubmit,
+                    hidden_by_visibility: ctx.visibility_hidden,
+                    ..Default::default()
                 });
 
                 *inline_x += box_w + 10;
@@ -2195,6 +2338,8 @@ fn layout_node(
                     border_sides: 0,
                     has_onkey: false,
                     has_onsubmit: false,
+                    hidden_by_visibility: ctx.visibility_hidden,
+                    ..Default::default()
                 });
                 *current_y += 18;
                 return;
@@ -2255,6 +2400,8 @@ fn layout_node(
                     border_sides: 0,
                     has_onkey: false,
                     has_onsubmit: false,
+                    hidden_by_visibility: ctx.visibility_hidden,
+                    ..Default::default()
                 });
                 *inline_x += svg_w + 10;
                 *last_inline_height = (*last_inline_height).max(svg_h);
@@ -2354,6 +2501,8 @@ fn layout_node(
                     border_sides: 15,
                     has_onkey: false,
                     has_onsubmit: ctx.form_has_onsubmit,
+                    hidden_by_visibility: ctx.visibility_hidden,
+                    ..Default::default()
                 });
 
                 *current_y += img_h + 14;
@@ -2441,6 +2590,8 @@ fn layout_node(
                         border_sides: 15,
                         has_onkey: false,
                         has_onsubmit: ctx.form_has_onsubmit,
+                        hidden_by_visibility: ctx.visibility_hidden,
+                        ..Default::default()
                     });
                     *inline_x += box_size + 8;
                     *last_inline_height = (*last_inline_height).max(box_size + 4);
@@ -2470,6 +2621,10 @@ fn layout_node(
                     ctx.viewport_width,
                     &ctx.inherited_css_vars,
                 );
+                if ctrl_style.display == "none" {
+                    return;
+                }
+                let ctrl_hidden = resolve_visibility_hidden(&ctrl_style, ctx.visibility_hidden);
 
                 let display_text = if !value_attr.is_empty() {
                     value_attr.to_string()
@@ -2585,6 +2740,8 @@ fn layout_node(
                     border_sides: ctrl_border_sides,
                     has_onkey: ctrl_has_onkey,
                     has_onsubmit: ctx.form_has_onsubmit,
+                    hidden_by_visibility: ctrl_hidden,
+                    ..Default::default()
                 });
 
                 *inline_x += box_w + 10;
@@ -2641,6 +2798,10 @@ fn layout_node(
                     ctx.viewport_width,
                     &ctx.inherited_css_vars,
                 );
+                if ctrl_style.display == "none" {
+                    return;
+                }
+                let ctrl_hidden = resolve_visibility_hidden(&ctrl_style, ctx.visibility_hidden);
                 let box_h = rows * 20 + 14;
                 let max_ta_w = avail_width.max(48);
                 let box_w = (avail_width.saturating_sub(60))
@@ -2700,6 +2861,8 @@ fn layout_node(
                     border_sides: ta_border_sides,
                     has_onkey: ta_has_onkey,
                     has_onsubmit: ctx.form_has_onsubmit,
+                    hidden_by_visibility: ctrl_hidden,
+                    ..Default::default()
                 });
 
                 *current_y += box_h + 12;
@@ -2726,6 +2889,7 @@ fn layout_node(
             if own_style.display == "none" {
                 return;
             }
+            let eff_hidden = resolve_visibility_hidden(&own_style, ctx.visibility_hidden);
 
             let is_fixed = own_style.position == "fixed";
             let is_sticky = own_style.position == "sticky";
@@ -2758,7 +2922,9 @@ fn layout_node(
             }
 
             // Ebeveyn bağlamını miras alarak çocuklara aktarılacak `next_ctx` oluştur:
+            let own_id_for_scroll = own.id.clone();
             let mut next_ctx = ctx.clone();
+            next_ctx.visibility_hidden = eff_hidden;
             next_ctx.tag = tag_name.clone();
             next_ctx.ancestors.push(AncestorInfo {
                 tag: tag_name.clone(),
@@ -2919,14 +3085,43 @@ fn layout_node(
             let is_inline_flex = own_style.display == "inline-flex";
             let is_flex_like = own_style.display == "flex" || is_inline_flex;
             let flex_items: Vec<&DomNode> = if is_flex_like || is_grid || is_table_row {
-                node.children
+                let raw_elems: Vec<&DomNode> = node
+                    .children
                     .iter()
                     .filter(|ch| matches!(ch.node_type, NodeType::Element(_)))
+                    .collect();
+                let raw_sibs = raw_elems.len().max(1);
+                raw_elems
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(idx, ch)| {
+                        let NodeType::Element(ctag) = &ch.node_type else {
+                            return false;
+                        };
+                        let co = extract_own_attrs(ch);
+                        let cs = resolve_element_style_pos(
+                            ctag,
+                            co.id.as_deref(),
+                            &co.classes,
+                            &co.attrs,
+                            idx + 1,
+                            raw_sibs,
+                            &next_ctx.ancestors,
+                            &co.inline_decls,
+                            rules,
+                            ctx.viewport_width,
+                            &next_ctx.inherited_css_vars,
+                        );
+                        cs.display != "none"
+                    })
+                    .map(|(_, ch)| ch)
                     .collect()
             } else {
                 Vec::new()
             };
 
+            let is_scroll_box = own_style.overflow == OverflowMode::Scroll
+                && (own_style.height.is_some() || own_style.max_height.is_some());
             let is_box_container = (!is_inline_tag || is_inline_flex)
                 && matches!(
                     tag_name.as_str(),
@@ -2934,7 +3129,10 @@ fn layout_node(
                 )
                 && (own_style.bg_color.is_some()
                     || (own_style.border_color.is_some() && own_style.border_sides != 0)
-                    || own_style.shadow_layers > 0);
+                    || own_style.shadow_layers > 0
+                    || is_scroll_box
+                    || (own_style.overflow == OverflowMode::Hidden
+                        && (own_style.height.is_some() || own_style.max_height.is_some())));
 
             if is_table {
                 layout_table_element(
@@ -3049,6 +3247,8 @@ fn layout_node(
                         border_sides: own_style.border_sides,
                         has_onkey: false,
                         has_onsubmit: false,
+                        hidden_by_visibility: eff_hidden,
+                        ..Default::default()
                     });
                     next_ctx.container_painted_bg = true;
                     Some(ci)
@@ -3171,6 +3371,8 @@ fn layout_node(
                         border_sides: own_style.border_sides,
                         has_onkey: false,
                         has_onsubmit: false,
+                        hidden_by_visibility: eff_hidden,
+                        ..Default::default()
                     });
                     next_ctx.container_painted_bg = true;
                     (pt, pr, pb, pl, Some((ci, box_start_y)))
@@ -3301,6 +3503,8 @@ fn layout_node(
                         border_sides: own_style.border_sides,
                         has_onkey: false,
                         has_onsubmit: false,
+                        hidden_by_visibility: eff_hidden,
+                        ..Default::default()
                     });
                     next_ctx.container_painted_bg = true;
                     (pt, pr, pb, pl, Some((ci, box_start_y)))
@@ -3312,7 +3516,9 @@ fn layout_node(
                 let inner_w = box_avail_w.saturating_sub(pad_l + pad_r).max(40);
                 let count = flex_items.len() as u32;
                 let gap = if is_table_row { 8 } else { own_style.gap };
-                let is_wrap = !is_table_row && own_style.flex_wrap.as_deref() == Some("wrap");
+                let is_col = !is_table_row && own_style.flex_direction.as_deref() == Some("column");
+                let is_wrap =
+                    !is_table_row && !is_col && own_style.flex_wrap.as_deref() == Some("wrap");
                 let justify = if is_table_row {
                     "flex-start"
                 } else {
@@ -3355,7 +3561,7 @@ fn layout_node(
                             &next_ctx.inherited_css_vars,
                         );
                         let explicit_w = if let Some(w_spec) = c_style.width {
-                            let resolved = w_spec.resolve(usable_w);
+                            let resolved = w_spec.resolve(if is_col { inner_w } else { usable_w });
                             let outer = if c_style.box_sizing_border_box {
                                 resolved
                             } else {
@@ -3388,63 +3594,8 @@ fn layout_node(
                     })
                     .collect();
 
-                let flex_col_w = if flex_count > 0 && fixed_sum > 0 && fixed_sum < usable_w {
-                    (usable_w - fixed_sum) / flex_count
-                } else {
-                    usable_w / count
-                };
-                let item_slot_w: Vec<u32> = item_meta
-                    .iter()
-                    .map(|m| {
-                        if is_wrap {
-                            m.explicit_w.unwrap_or(m.intrinsic_w).clamp(24, inner_w.max(24))
-                        } else if justify != "flex-start" {
-                            if let Some(ew) = m.explicit_w {
-                                ew
-                            } else if fixed_sum > 0 && flex_count > 0 && fixed_sum < usable_w {
-                                flex_col_w
-                            } else {
-                                m.intrinsic_w.min((usable_w / count).max(24))
-                            }
-                        } else if fixed_sum > 0 && flex_count > 0 && fixed_sum < usable_w {
-                            m.explicit_w.unwrap_or(flex_col_w)
-                        } else {
-                            usable_w / count
-                        }
-                        .max(24)
-                    })
-                    .collect();
-
-                let mut flex_lines: Vec<Vec<(usize, u32)>> = Vec::new();
-                if is_wrap {
-                    let mut cur_line: Vec<(usize, u32)> = Vec::new();
-                    let mut cur_w = 0u32;
-                    for (idx, &cw) in item_slot_w.iter().enumerate() {
-                        let needed = if cur_line.is_empty() { cw } else { gap + cw };
-                        if !cur_line.is_empty() && cur_w + needed > inner_w {
-                            flex_lines.push(cur_line);
-                            cur_line = vec![(idx, cw)];
-                            cur_w = cw;
-                        } else {
-                            cur_line.push((idx, cw));
-                            cur_w += needed;
-                        }
-                    }
-                    if !cur_line.is_empty() {
-                        flex_lines.push(cur_line);
-                    }
-                } else {
-                    flex_lines.push(
-                        item_slot_w
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &w)| (i, w))
-                            .collect(),
-                    );
-                }
-
                 let start_y = *flow_y + pad_t;
-                let mut cur_line_y = start_y;
+                let flex_child_start = container_idx.map_or(elem_box_start, |(ci, _)| ci + 1);
                 next_ctx.current_style = own_style.clone();
                 let flex_sibs = flex_items.len().max(1);
 
@@ -3457,18 +3608,26 @@ fn layout_node(
                     has_explicit_h: bool,
                 }
 
-                for (line_idx, line) in flex_lines.iter().enumerate() {
-                    let mut placed: Vec<FlexPlaced> = Vec::with_capacity(line.len());
-                    for &(idx, cw) in line {
+                let max_bottom_y = if is_col {
+                    let mut placed_cols: Vec<FlexPlaced> = Vec::with_capacity(flex_items.len());
+                    let mut cur_y = start_y;
+                    for (idx, item) in flex_items.iter().enumerate() {
+                        let cw = if let Some(ew) = item_meta[idx].explicit_w {
+                            ew
+                        } else if align == "stretch" {
+                            inner_w
+                        } else {
+                            item_meta[idx].intrinsic_w
+                        };
                         let mut item_ctx = next_ctx.clone();
                         item_ctx.current_child_pos = idx + 1;
                         item_ctx.current_sibling_count = flex_sibs;
-                        let mut col_y = cur_line_y;
+                        let mut col_y = cur_y;
                         let mut col_inline_x = inner_x;
                         let mut col_inline_h = 0;
                         let before = boxes.len();
                         layout_node(
-                            flex_items[idx],
+                            item,
                             &item_ctx,
                             rules,
                             image_sizes,
@@ -3488,11 +3647,9 @@ fn layout_node(
                             .map(|b| b.y + b.height)
                             .max()
                             .unwrap_or(col_y)
-                            .saturating_sub(cur_line_y)
+                            .saturating_sub(cur_y)
                             .max(item_meta[idx].explicit_floor_h);
-                        let actual_w = if item_meta[idx].explicit_w.is_some()
-                            || (!is_wrap && justify == "flex-start")
-                        {
+                        let actual_w = if item_meta[idx].explicit_w.is_some() || align == "stretch" {
                             cw
                         } else {
                             boxes[before..after]
@@ -3500,9 +3657,19 @@ fn layout_node(
                                 .map(|b| (b.x + b.width).saturating_sub(inner_x))
                                 .max()
                                 .unwrap_or(cw)
-                                .clamp(24, cw)
+                                .clamp(24, inner_w.max(24))
                         };
-                        placed.push(FlexPlaced {
+                        let dx = match align {
+                            "center" => (inner_w.saturating_sub(actual_w) / 2) as i32,
+                            "flex-end" => inner_w.saturating_sub(actual_w) as i32,
+                            _ => 0,
+                        };
+                        if dx != 0 {
+                            for b in &mut boxes[before..after] {
+                                b.x = ((b.x as i32) + dx).max(0) as u32;
+                            }
+                        }
+                        placed_cols.push(FlexPlaced {
                             start: before,
                             end: after,
                             width: actual_w,
@@ -3510,67 +3677,222 @@ fn layout_node(
                             tag: item_meta[idx].tag.clone(),
                             has_explicit_h: item_meta[idx].has_explicit_h,
                         });
+                        cur_y += actual_h;
+                        if idx + 1 < flex_items.len() {
+                            cur_y += gap;
+                        }
                     }
 
-                    let line_n = placed.len() as u32;
-                    let line_max_h = placed.iter().map(|p| p.height).max().unwrap_or(0);
-                    let sum_w: u32 = placed.iter().map(|p| p.width).sum();
-                    let min_gaps = gap.saturating_mul(line_n.saturating_sub(1));
-                    let free_w = inner_w.saturating_sub(sum_w + min_gaps);
-                    let (start_off, step_gap) = match justify {
-                        "center" => (free_w / 2, gap),
-                        "flex-end" => (free_w, gap),
-                        "space-between" if line_n > 1 => (0, gap + free_w / (line_n - 1)),
-                        "space-around" if line_n > 0 => {
-                            let edge = free_w / (2 * line_n);
-                            (edge, gap + 2 * edge)
+                    let sum_h: u32 = placed_cols.iter().map(|p| p.height).sum();
+                    let min_gaps = gap.saturating_mul(count.saturating_sub(1));
+                    let target_outer_h = own_style
+                        .height
+                        .map(|h| h.resolve(anchor.3))
+                        .or_else(|| own_style.min_height.map(|h| h.resolve(anchor.3)));
+                    if let Some(th) = target_outer_h {
+                        let target_inner_h = th.saturating_sub(pad_t + pad_b);
+                        let free_h = target_inner_h.saturating_sub(sum_h + min_gaps);
+                        if free_h > 0 && justify != "flex-start" {
+                            let (start_off_y, step_gap_y) =
+                                flex_distribute_offsets(justify, count, free_h, gap);
+                            let mut target_y = start_y + start_off_y;
+                            for p in &placed_cols {
+                                let cur_item_y = boxes[p.start..p.end]
+                                    .iter()
+                                    .map(|b| b.y)
+                                    .min()
+                                    .unwrap_or(target_y);
+                                let dy = target_y as i32 - cur_item_y as i32;
+                                if dy != 0 {
+                                    for b in &mut boxes[p.start..p.end] {
+                                        b.y = ((b.y as i32) + dy).max(0) as u32;
+                                    }
+                                }
+                                target_y += p.height + step_gap_y;
+                            }
                         }
-                        "space-evenly" if line_n > 0 => {
-                            let unit = free_w / (line_n + 1);
-                            (unit, gap + unit)
-                        }
-                        _ => (0, gap),
+                    }
+                    cur_y
+                } else {
+                    let flex_col_w = if flex_count > 0 && fixed_sum > 0 && fixed_sum < usable_w {
+                        (usable_w - fixed_sum) / flex_count
+                    } else {
+                        usable_w / count
                     };
+                    let item_slot_w: Vec<u32> = item_meta
+                        .iter()
+                        .map(|m| {
+                            if is_wrap {
+                                m.explicit_w.unwrap_or(m.intrinsic_w).clamp(24, inner_w.max(24))
+                            } else if justify != "flex-start" {
+                                if let Some(ew) = m.explicit_w {
+                                    ew
+                                } else if fixed_sum > 0 && flex_count > 0 && fixed_sum < usable_w {
+                                    flex_col_w
+                                } else {
+                                    m.intrinsic_w.min((usable_w / count).max(24))
+                                }
+                            } else if fixed_sum > 0 && flex_count > 0 && fixed_sum < usable_w {
+                                m.explicit_w.unwrap_or(flex_col_w)
+                            } else {
+                                usable_w / count
+                            }
+                            .max(24)
+                        })
+                        .collect();
 
-                    let mut cur_x = inner_x + start_off;
-                    for p in &placed {
-                        let dx = (cur_x as i32) - (inner_x as i32);
-                        let dy = match align {
-                            "center" => (line_max_h.saturating_sub(p.height) / 2) as i32,
-                            "flex-end" => line_max_h.saturating_sub(p.height) as i32,
-                            _ => 0,
-                        };
-                        if dx != 0 || dy != 0 {
-                            for b in &mut boxes[p.start..p.end] {
-                                b.x = ((b.x as i32) + dx).max(0) as u32;
-                                b.y = ((b.y as i32) + dy).max(0) as u32;
+                    let mut flex_lines: Vec<Vec<(usize, u32)>> = Vec::new();
+                    if is_wrap {
+                        let mut cur_line: Vec<(usize, u32)> = Vec::new();
+                        let mut cur_w = 0u32;
+                        for (idx, &cw) in item_slot_w.iter().enumerate() {
+                            let needed = if cur_line.is_empty() { cw } else { gap + cw };
+                            if !cur_line.is_empty() && cur_w + needed > inner_w {
+                                flex_lines.push(cur_line);
+                                cur_line = vec![(idx, cw)];
+                                cur_w = cw;
+                            } else {
+                                cur_line.push((idx, cw));
+                                cur_w += needed;
                             }
                         }
-                        if align == "stretch" && !p.has_explicit_h && p.end > p.start {
-                            let first = &mut boxes[p.start];
-                            if first.tag == p.tag
-                                && (first.bg_color.is_some() || first.border_color.is_some())
+                        if !cur_line.is_empty() {
+                            flex_lines.push(cur_line);
+                        }
+                    } else {
+                        flex_lines.push(
+                            item_slot_w
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &w)| (i, w))
+                                .collect(),
+                        );
+                    }
+
+                    let mut cur_line_y = start_y;
+                    for (line_idx, line) in flex_lines.iter().enumerate() {
+                        let mut placed: Vec<FlexPlaced> = Vec::with_capacity(line.len());
+                        for &(idx, cw) in line {
+                            let mut item_ctx = next_ctx.clone();
+                            item_ctx.current_child_pos = idx + 1;
+                            item_ctx.current_sibling_count = flex_sibs;
+                            let mut col_y = cur_line_y;
+                            let mut col_inline_x = inner_x;
+                            let mut col_inline_h = 0;
+                            let before = boxes.len();
+                            layout_node(
+                                flex_items[idx],
+                                &item_ctx,
+                                rules,
+                                image_sizes,
+                                inner_x,
+                                cw,
+                                &mut col_y,
+                                &mut col_inline_x,
+                                &mut col_inline_h,
+                                boxes,
+                            );
+                            if col_inline_x > inner_x {
+                                col_y += col_inline_h + 6;
+                            }
+                            let after = boxes.len();
+                            let actual_h = boxes[before..after]
+                                .iter()
+                                .map(|b| b.y + b.height)
+                                .max()
+                                .unwrap_or(col_y)
+                                .saturating_sub(cur_line_y)
+                                .max(item_meta[idx].explicit_floor_h);
+                            let actual_w = if item_meta[idx].explicit_w.is_some()
+                                || (!is_wrap && justify == "flex-start")
                             {
-                                first.height = first.height.max(line_max_h);
-                            }
+                                cw
+                            } else {
+                                boxes[before..after]
+                                    .iter()
+                                    .map(|b| (b.x + b.width).saturating_sub(inner_x))
+                                    .max()
+                                    .unwrap_or(cw)
+                                    .clamp(24, cw)
+                            };
+                            placed.push(FlexPlaced {
+                                start: before,
+                                end: after,
+                                width: actual_w,
+                                height: actual_h,
+                                tag: item_meta[idx].tag.clone(),
+                                has_explicit_h: item_meta[idx].has_explicit_h,
+                            });
                         }
-                        cur_x += p.width + step_gap;
+
+                        let line_n = placed.len() as u32;
+                        let line_max_h = placed.iter().map(|p| p.height).max().unwrap_or(0);
+                        let sum_w: u32 = placed.iter().map(|p| p.width).sum();
+                        let min_gaps = gap.saturating_mul(line_n.saturating_sub(1));
+                        let free_w = inner_w.saturating_sub(sum_w + min_gaps);
+                        let (start_off, step_gap) =
+                            flex_distribute_offsets(justify, line_n, free_w, gap);
+
+                        let mut cur_x = inner_x + start_off;
+                        for p in &placed {
+                            let dx = (cur_x as i32) - (inner_x as i32);
+                            let dy = match align {
+                                "center" => (line_max_h.saturating_sub(p.height) / 2) as i32,
+                                "flex-end" => line_max_h.saturating_sub(p.height) as i32,
+                                _ => 0,
+                            };
+                            if dx != 0 || dy != 0 {
+                                for b in &mut boxes[p.start..p.end] {
+                                    b.x = ((b.x as i32) + dx).max(0) as u32;
+                                    b.y = ((b.y as i32) + dy).max(0) as u32;
+                                }
+                            }
+                            if align == "stretch" && !p.has_explicit_h && p.end > p.start {
+                                let first = &mut boxes[p.start];
+                                if first.tag == p.tag
+                                    && (first.bg_color.is_some() || first.border_color.is_some())
+                                {
+                                    first.height = first.height.max(line_max_h);
+                                }
+                            }
+                            cur_x += p.width + step_gap;
+                        }
+                        cur_line_y += line_max_h;
+                        if line_idx + 1 < flex_lines.len() {
+                            cur_line_y += gap;
+                        }
                     }
-                    cur_line_y += line_max_h;
-                    if line_idx + 1 < flex_lines.len() {
-                        cur_line_y += gap;
-                    }
-                }
-                let max_bottom_y = cur_line_y;
+                    cur_line_y
+                };
 
                 if let Some((ci, box_start_y)) = container_idx {
-                    let mut total_h = (max_bottom_y + pad_b)
+                    let natural_h = (max_bottom_y + pad_b)
                         .saturating_sub(box_start_y)
                         .max(pad_t + pad_b + 16);
+                    let mut total_h = natural_h;
                     if let Some(mh_spec) = own_style.min_height {
                         total_h = total_h.max(mh_spec.resolve(anchor.3).max(pad_t + pad_b + 12));
                     }
+                    if let Some(h_spec) = own_style.height {
+                        total_h = h_spec.resolve(anchor.3).max(pad_t + pad_b + 12);
+                    }
+                    if let Some(mh_spec) = own_style.max_height {
+                        total_h = total_h.min(mh_spec.resolve(anchor.3).max(pad_t + pad_b + 12));
+                    }
                     boxes[ci].height = total_h;
+                    finalize_container_overflow(
+                        boxes,
+                        Some(ci),
+                        flex_child_start,
+                        flow_base_x,
+                        box_start_y,
+                        box_avail_w,
+                        natural_h,
+                        total_h,
+                        own_style.overflow,
+                        own_id_for_scroll,
+                        &ctx.scroll_offsets,
+                    );
                     *flow_y = box_start_y + total_h + own_style.margin_bottom.max(12);
                 } else {
                     *flow_y = max_bottom_y + own_style.margin_bottom;
@@ -3634,6 +3956,8 @@ fn layout_node(
                     border_sides: own_style.border_sides,
                     has_onkey: false,
                     has_onsubmit: false,
+                    hidden_by_visibility: eff_hidden,
+                    ..Default::default()
                 });
 
                 next_ctx.container_painted_bg = true;
@@ -3677,10 +4001,11 @@ fn layout_node(
                 }
 
                 let content_end_y = (*flow_y).saturating_sub(4);
-                let mut total_h = content_end_y
+                let natural_h = content_end_y
                     .saturating_sub(box_start_y)
                     .saturating_add(pad_b)
                     .max(pad_t + pad_b + 16);
+                let mut total_h = natural_h;
                 if let Some(min_h_spec) = own_style.min_height {
                     total_h = total_h.max(min_h_spec.resolve(anchor.3).max(pad_t + pad_b + 12));
                 }
@@ -3691,9 +4016,19 @@ fn layout_node(
                     total_h = total_h.min(mh_spec.resolve(anchor.3).max(pad_t + pad_b + 12));
                 }
                 boxes[container_idx].height = total_h;
-                if own_style.overflow_hidden {
-                    clip_overflow_children(boxes, container_idx);
-                }
+                finalize_container_overflow(
+                    boxes,
+                    Some(container_idx),
+                    container_idx + 1,
+                    flow_base_x,
+                    box_start_y,
+                    box_avail_w,
+                    natural_h,
+                    total_h,
+                    own_style.overflow,
+                    own_id_for_scroll,
+                    &ctx.scroll_offsets,
+                );
                 *flow_y = box_start_y + total_h + own_style.margin_bottom.max(12);
             } else {
                 // 3. Normal blok / inline element çocukları
@@ -3911,6 +4246,8 @@ fn layout_node(
                         border_sides: style.border_sides,
                         has_onkey: false,
                         has_onsubmit: current_tag == "button" && ctx.form_has_onsubmit,
+                        hidden_by_visibility: ctx.visibility_hidden,
+                        ..Default::default()
                     });
                     *inline_x += clamped_w + row_gap;
                     *last_inline_height = (*last_inline_height).max(line_height);
@@ -3992,6 +4329,8 @@ fn layout_node(
                         border_sides: style.border_sides,
                         has_onkey: false,
                         has_onsubmit: current_tag == "button" && ctx.form_has_onsubmit,
+                        hidden_by_visibility: ctx.visibility_hidden,
+                        ..Default::default()
                     });
 
                     *inline_x += item_w + row_gap;
@@ -4090,6 +4429,8 @@ fn layout_node(
                     border_sides: style.border_sides,
                     has_onkey: false,
                     has_onsubmit: false,
+                    hidden_by_visibility: ctx.visibility_hidden,
+                    ..Default::default()
                 });
                 *current_y += pad;
             }
@@ -4166,6 +4507,8 @@ fn layout_node(
                     border_sides: if has_own_frame { 0 } else { style.border_sides },
                     has_onkey: false,
                     has_onsubmit: false,
+                    hidden_by_visibility: ctx.visibility_hidden,
+                    ..Default::default()
                 });
 
                 if idx + 1 < line_count {
@@ -4640,6 +4983,8 @@ fn layout_table_element(
             let mut inner_x = cell_x;
             let mut inner_w = cell_w.max(40);
             let mut inner_ctx = cell_parent_ctx.clone();
+            inner_ctx.visibility_hidden =
+                resolve_visibility_hidden(&cell_style, cell_parent_ctx.visibility_hidden);
             inner_ctx.tag = cell_tag.to_string();
             inner_ctx.current_style = cell_style.clone();
             inner_ctx.ancestors.push(AncestorInfo {
@@ -4728,6 +5073,8 @@ fn layout_table_element(
                     },
                     has_onkey: false,
                     has_onsubmit: false,
+                    hidden_by_visibility: inner_ctx.visibility_hidden,
+                    ..Default::default()
                 });
                 row_cell_box_indices.push(frame_idx);
                 inner_ctx.container_painted_bg = true;
@@ -5624,5 +5971,83 @@ mod tests {
         assert_eq!(boxes.iter().find(|b| b.text == "Ince300").unwrap().font_weight, 300);
         assert_eq!(boxes.iter().find(|b| b.text == "Kalitim600").unwrap().font_weight, 600);
         assert_eq!(boxes.iter().find(|b| b.text == "Extra800").unwrap().font_weight, 800);
+    }
+
+    #[test]
+    fn test_v046_flex_column_overflow_scroll_visibility_ve_display_none() {
+        let css = concat!(
+            ".col-flex { display: flex; flex-direction: column; justify-content: space-between; align-items: center; width: 200px; height: 150px; }",
+            ".cf-item { width: 80px; height: 24px; }",
+            ".gizli-flex { display: none; }",
+            ".vis-hide { visibility: hidden; height: 42px; background-color: #ef4444; }",
+            ".vis-show { visibility: visible; }",
+            ".scroll-kutu { overflow-y: auto; max-height: 60px; width: 240px; }"
+        );
+        let html = concat!(
+            "<body>",
+            "<div class=\"col-flex\">",
+            "  <div class=\"cf-item\">UstOge</div>",
+            "  <div class=\"cf-item gizli-flex\">YokOge</div>",
+            "  <div class=\"cf-item\">AltOge</div>",
+            "</div>",
+            "<div class=\"vis-hide\"><span class=\"vis-show\">IcGorunur</span></div>",
+            "<p>SonrakiParagraf</p>",
+            "<div id=\"kayan\" class=\"scroll-kutu\">",
+            "  <p>Satir1</p><p>Satir2</p><p>Satir3</p><p>Satir4</p><p>Satir5</p>",
+            "</div>",
+            "</body>"
+        );
+        let dom = parse_html(html);
+        let rules = parse_css(css);
+        let empty_imgs = std::collections::HashMap::new();
+        let mut scrolls = std::collections::HashMap::new();
+
+        let boxes = compute_layout_with_images_and_scrolls(&dom, &rules, 800, &empty_imgs, &scrolls);
+
+        assert!(
+            !boxes.iter().any(|b| b.text == "YokOge"),
+            "display: none olan flex cocugu akistan tamamen cikarilmali"
+        );
+        let ust = boxes.iter().find(|b| b.text == "UstOge").unwrap();
+        let alt = boxes.iter().find(|b| b.text == "AltOge").unwrap();
+        assert!(
+            alt.y >= ust.y + 80,
+            "flex-direction: column + space-between alt ogeyi asagi itmeli (ust.y={}, alt.y={})",
+            ust.y,
+            alt.y
+        );
+        assert!(
+            ust.x >= 50 && ust.x <= 90,
+            "flex column align-items: center yatay ortalamali (ust.x={})",
+            ust.x
+        );
+
+        assert!(
+            !boxes.iter().any(|b| b.bg_color.as_deref() == Some("#ef4444")),
+            "visibility: hidden kapsayicinin arka plani cizilmemeli"
+        );
+        let ic = boxes.iter().find(|b| b.text == "IcGorunur").unwrap();
+        let sonra = boxes.iter().find(|b| b.text == "SonrakiParagraf").unwrap();
+        assert!(
+            sonra.y >= ic.y + 30,
+            "visibility: hidden yerini korumali (ic.y={}, sonra.y={})",
+            ic.y,
+            sonra.y
+        );
+
+        let scroll_box = boxes
+            .iter()
+            .find(|b| b.scroll_key.is_some() && b.scroll_max_y > 0)
+            .expect("overflow-y: auto kapsayici scroll_key ve scroll_max_y uretmeli");
+        let skey = scroll_box.scroll_key.clone().unwrap();
+        let max_off = scroll_box.scroll_max_y as i32;
+        assert!(boxes.iter().any(|b| b.text == "Satir1"));
+        assert!(!boxes.iter().any(|b| b.text == "Satir5"));
+
+        scrolls.insert(skey, max_off);
+        let scrolled =
+            compute_layout_with_images_and_scrolls(&dom, &rules, 800, &empty_imgs, &scrolls);
+        assert!(!scrolled.iter().any(|b| b.text == "Satir1"));
+        assert!(scrolled.iter().any(|b| b.text == "Satir5"));
     }
 }

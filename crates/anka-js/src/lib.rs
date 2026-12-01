@@ -399,6 +399,9 @@ pub struct JsTimer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsFetchTask {
     pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
     pub callback: String,
 }
 
@@ -563,6 +566,61 @@ impl JsRuntime {
         resolve_dom_node(dom, target_id).map(f)
     }
 
+    /// Yeni üretilen veya mevcut canlı DOM ağacında duran düğümü referansına göre ayırıp döndürür.
+    fn take_node_by_ref(&mut self, dom: &mut DomNode, node_ref: &str) -> Option<DomNode> {
+        if let Some(uid) = node_ref.strip_prefix("created:") {
+            self.created_nodes
+                .remove(uid)
+                .or_else(|| dom.take_by_attr("data-anka-ref", uid))
+        } else if let Some(qref) = node_ref.strip_prefix("qsa:") {
+            dom.take_by_attr("data-anka-qsa", qref)
+        } else if let Some(sel) = node_ref.strip_prefix("qs:") {
+            dom.take_by_selector(sel)
+        } else {
+            dom.take_by_attr("id", node_ref)
+        }
+    }
+
+    fn edge_element_child_ref(
+        &mut self,
+        dom: &mut DomNode,
+        target_id: &str,
+        last: bool,
+    ) -> JsValue {
+        let mut next_id = self.next_created_id;
+        let out = self.with_target_node_mut(dom, target_id, |parent| {
+            let mut it = parent
+                .children
+                .iter_mut()
+                .filter(|c| matches!(c.node_type, NodeType::Element(_)));
+            let child = if last { it.next_back() } else { it.next() }?;
+            if let Some(id) = child.get_attribute("id").filter(|v| !v.trim().is_empty()) {
+                return Some(id.trim().to_string());
+            }
+            if let Some(uid) = child
+                .get_attribute("data-anka-ref")
+                .filter(|v| !v.trim().is_empty())
+            {
+                return Some(format!("created:{uid}"));
+            }
+            if let Some(qref) = child
+                .get_attribute("data-anka-qsa")
+                .filter(|v| !v.trim().is_empty())
+            {
+                return Some(format!("qsa:{qref}"));
+            }
+            next_id += 1;
+            let qid = format!("_edge_{next_id}");
+            child.set_attribute("data-anka-qsa", &qid);
+            Some(format!("qsa:{qid}"))
+        });
+        self.next_created_id = next_id;
+        match out.flatten() {
+            Some(r) => JsValue::ElementRef(r),
+            None => JsValue::Null,
+        }
+    }
+
     /// Bir DOM öğesinden `.innerText`, `.textContent` veya `.value` özelliğini okur.
     fn read_element_prop(
         &mut self,
@@ -639,6 +697,12 @@ impl JsRuntime {
                     .with_target_node_mut(dom, target_id, |n| n.get_attribute("checked").is_some())
                     .unwrap_or(false);
                 Some(JsValue::Bool(is_chk))
+            }
+            "firstChild" | "firstElementChild" => {
+                Some(self.edge_element_child_ref(dom, target_id, false))
+            }
+            "lastChild" | "lastElementChild" => {
+                Some(self.edge_element_child_ref(dom, target_id, true))
             }
             _ => None,
         }
@@ -1089,9 +1153,18 @@ impl JsRuntime {
                 let css_key = match css_prop.as_str() {
                     "backgroundColor" => "background-color".to_string(),
                     "fontSize" => "font-size".to_string(),
+                    "fontWeight" => "font-weight".to_string(),
                     "borderColor" => "border-color".to_string(),
+                    "borderCollapse" => "border-collapse".to_string(),
                     "lineHeight" => "line-height".to_string(),
                     "zIndex" => "z-index".to_string(),
+                    "flexDirection" => "flex-direction".to_string(),
+                    "justifyContent" => "justify-content".to_string(),
+                    "alignItems" => "align-items".to_string(),
+                    "maxHeight" => "max-height".to_string(),
+                    "minHeight" => "min-height".to_string(),
+                    "overflowY" => "overflow-y".to_string(),
+                    "overflowX" => "overflow-x".to_string(),
                     other => other.to_lowercase(),
                 };
                 *pos += 5;
@@ -1745,14 +1818,37 @@ impl JsRuntime {
                     return JsValue::Undefined;
                 }
 
-                // 2.6. `fetch(url).then(cb)` veya `fetch(url, cb)`
+                // 2.6. `fetch(url, { method, headers, body }).then(cb)` veya `fetch(url, cb)`
                 if name == "fetch" && matches!(tokens.get(*pos), Some(Token::LParen)) {
                     *pos += 1;
                     let args = self.parse_call_args(tokens, pos, dom, steps);
                     let url = args.first().map_or_else(String::new, JsValue::to_js_string);
-                    let mut callback = args
-                        .get(1)
-                        .map_or_else(String::new, JsValue::to_js_string);
+                    let mut method = "GET".to_string();
+                    let mut headers: Vec<(String, String)> = Vec::new();
+                    let mut body: Option<String> = None;
+                    let mut callback = String::new();
+                    match args.get(1) {
+                        Some(JsValue::Object(opts)) => {
+                            if let Some(m) = opts.get("method") {
+                                let ms = m.to_js_string().trim().to_ascii_uppercase();
+                                if !ms.is_empty() {
+                                    method = ms;
+                                }
+                            }
+                            if let Some(JsValue::Object(hmap)) = opts.get("headers") {
+                                for (k, v) in hmap {
+                                    headers.push((k.clone(), v.to_js_string()));
+                                }
+                            }
+                            if let Some(bval) = opts.get("body")
+                                && !matches!(bval, JsValue::Null | JsValue::Undefined)
+                            {
+                                body = Some(bval.to_js_string());
+                            }
+                        }
+                        Some(other) => callback = other.to_js_string(),
+                        None => {}
+                    }
                     if matches!(tokens.get(*pos), Some(Token::Dot))
                         && matches!(tokens.get(*pos + 1), Some(Token::Ident(m)) if m == "then")
                         && matches!(tokens.get(*pos + 2), Some(Token::LParen))
@@ -1763,9 +1859,12 @@ impl JsRuntime {
                             callback = cb_val.to_js_string();
                         }
                     }
-                    if !url.trim().is_empty() && !callback.trim().is_empty() {
+                    if !url.trim().is_empty() {
                         self.pending_fetches.push(JsFetchTask {
                             url: url.trim().to_string(),
+                            method,
+                            headers,
+                            body,
                             callback: callback.trim().to_string(),
                         });
                     }
@@ -1973,14 +2072,62 @@ impl JsRuntime {
                     *pos += 3;
                     let args = self.parse_call_args(tokens, pos, dom, steps);
                     if let Some(JsValue::ElementRef(child_ref)) = args.first().cloned() {
-                        if let Some(uid) = child_ref.strip_prefix("created:")
-                            && let Some(child_node) = self.created_nodes.remove(uid)
-                        {
+                        if let Some(child_node) = self.take_node_by_ref(dom, &child_ref) {
                             self.with_target_node_mut(dom, target_id, |parent| {
                                 parent.children.push(child_node);
                             });
                         }
                         return Some(JsValue::ElementRef(child_ref));
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                "insertBefore" => {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    if let Some(JsValue::ElementRef(new_ref)) = args.first().cloned() {
+                        let ref_opt = match args.get(1) {
+                            Some(JsValue::ElementRef(r)) => Some(r.clone()),
+                            _ => None,
+                        };
+                        if let Some(new_node) = self.take_node_by_ref(dom, &new_ref) {
+                            self.with_target_node_mut(dom, target_id, |parent| {
+                                if let Some(ref ref_id) = ref_opt
+                                    && let Some(idx) =
+                                        parent.children.iter().position(|c| c.matches_target(ref_id))
+                                {
+                                    parent.children.insert(idx, new_node);
+                                } else {
+                                    parent.children.push(new_node);
+                                }
+                            });
+                        }
+                        return Some(JsValue::ElementRef(new_ref));
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                "replaceChild" => {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    if let (
+                        Some(JsValue::ElementRef(new_ref)),
+                        Some(JsValue::ElementRef(old_ref)),
+                    ) = (args.first().cloned(), args.get(1).cloned())
+                    {
+                        let has_old = self
+                            .with_target_node_mut(dom, target_id, |parent| {
+                                parent.children.iter().any(|c| c.matches_target(&old_ref))
+                            })
+                            .unwrap_or(false);
+                        if has_old && let Some(new_node) = self.take_node_by_ref(dom, &new_ref) {
+                            self.with_target_node_mut(dom, target_id, |parent| {
+                                if let Some(idx) =
+                                    parent.children.iter().position(|c| c.matches_target(&old_ref))
+                                {
+                                    parent.children[idx] = new_node;
+                                }
+                            });
+                            return Some(JsValue::ElementRef(old_ref));
+                        }
                     }
                     return Some(JsValue::Undefined);
                 }
@@ -3063,6 +3210,110 @@ mod tests {
         assert_eq!(
             dom.find_by_id_mut("api_ozet").unwrap().get_text(),
             "201|true|Created|0.4.5|{\"surum\":\"0.4.5\"}"
+        );
+    }
+
+    #[test]
+    fn test_v046_fetch_secenekleri_insert_before_replace_child_ve_camelcase_style() {
+        let mut dom = parse_html(concat!(
+            "<body>",
+            "<div id=\"kutu\"></div>",
+            "<ul id=\"liste\"><li id=\"iki\">Iki</li><li id=\"uc\">Uc</li></ul>",
+            "<p id=\"sonuc\"></p>",
+            "</body>"
+        ));
+        let mut js = JsRuntime::new();
+
+        js.eval(
+            r##"
+            let kutu = document.getElementById("kutu");
+            kutu.style.flexDirection = "column";
+            kutu.style.justifyContent = "space-between";
+            kutu.style.alignItems = "center";
+            kutu.style.overflowY = "auto";
+            kutu.style.maxHeight = "120px";
+            kutu.style.visibility = "hidden";
+
+            let liste = document.getElementById("liste");
+            let bir = document.createElement("li");
+            bir.innerText = "Bir";
+            liste.insertBefore(bir, liste.firstElementChild);
+
+            let yeniSon = document.createElement("li");
+            yeniSon.innerText = "SonYeni";
+            liste.replaceChild(yeniSon, liste.lastElementChild);
+
+            let yazilar = [];
+            document.querySelectorAll("li").forEach(function(item) {
+                yazilar.push(item.innerText);
+            });
+            document.getElementById("sonuc").innerText =
+                yazilar.join(">") + "|" + liste.firstElementChild.innerText + "|" + liste.lastElementChild.innerText;
+
+            fetch("http://anka.local/api-yankila", {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "X-Test": "46" },
+                body: "{\"k\":1}"
+            }).then(function(res) {
+                document.getElementById("sonuc").setAttribute("data-fetch", res.status + ":" + res.body);
+            });
+            "##,
+            &mut dom,
+        );
+
+        let stil = dom
+            .find_by_id_mut("kutu")
+            .unwrap()
+            .get_attribute("style")
+            .unwrap()
+            .to_string();
+        for parca in [
+            "flex-direction: column",
+            "justify-content: space-between",
+            "align-items: center",
+            "overflow-y: auto",
+            "max-height: 120px",
+            "visibility: hidden",
+        ] {
+            assert!(stil.contains(parca), "style eksik: {parca} -> {stil}");
+        }
+
+        assert_eq!(
+            dom.find_by_id_mut("sonuc").unwrap().get_text(),
+            "Bir>Iki>SonYeni|Bir|SonYeni"
+        );
+
+        assert_eq!(js.pending_fetches.len(), 1);
+        let task = js.pending_fetches.remove(0);
+        assert_eq!(task.url, "http://anka.local/api-yankila");
+        assert_eq!(task.method, "POST");
+        assert_eq!(task.body.as_deref(), Some("{\"k\":1}"));
+        assert!(
+            task.headers
+                .iter()
+                .any(|(k, v)| k == "Content-Type" && v == "application/json")
+        );
+        assert!(
+            task.headers
+                .iter()
+                .any(|(k, v)| k == "X-Test" && v == "46")
+        );
+
+        js.invoke_callback(
+            &task.callback,
+            vec![JsValue::FetchResponse {
+                body: "{\"method\":\"POST\"}".to_string(),
+                status: 200,
+                status_text: "OK".to_string(),
+                ok: true,
+            }],
+            &mut dom,
+        );
+        assert_eq!(
+            dom.find_by_id_mut("sonuc")
+                .unwrap()
+                .get_attribute("data-fetch"),
+            Some("200:{\"method\":\"POST\"}")
         );
     }
 }

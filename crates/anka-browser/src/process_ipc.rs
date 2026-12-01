@@ -251,7 +251,7 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             ("0".to_string(), String::new())
         };
         out.push_str(&format!(
-            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             cmd.x,
             cmd.y,
             cmd.width,
@@ -296,6 +296,9 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             u8::from(cmd.has_onkey),
             u8::from(cmd.has_onsubmit),
             cmd.font_weight,
+            encode_opt_str_hex(cmd.scroll_key.as_deref()),
+            cmd.scroll_max_y,
+            cmd.scroll_offset_y,
         ));
     }
     for cookie in &snap.set_cookies {
@@ -451,6 +454,9 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
                 .unwrap_or_else(|| if decode_opt_rgb(p[10]).is_some() { 15 } else { 0 }),
             has_onkey: p.get(42).is_some_and(|s| *s == "1"),
             has_onsubmit: p.get(43).is_some_and(|s| *s == "1"),
+            scroll_key: p.get(45).and_then(|s| decode_opt_str_hex(s)),
+            scroll_max_y: p.get(46).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
+            scroll_offset_y: p.get(47).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
         });
     }
 
@@ -843,6 +849,14 @@ impl WorkerState {
                     pid,
                 ))
             }
+            ["SCROLL_BOX", vw_s, key_hex, delta_s] => {
+                let vw = vw_s.parse::<u32>().unwrap_or(860);
+                let key = decode_hex_string(key_hex).unwrap_or_default();
+                let delta = delta_s.parse::<i32>().unwrap_or(0);
+                let page = self.current_page.as_mut()?;
+                let _ = page.scroll_box(&key, delta, vw);
+                Some(RenderSnapshot::from_loaded_page(page, pid))
+            }
             ["RESIZE", vw_s] => {
                 let vw = vw_s.parse::<u32>().unwrap_or(860);
                 let page = self.current_page.as_mut()?;
@@ -1137,6 +1151,21 @@ impl TabWorkerClient {
 
     pub fn resize(&mut self, viewport_width: u32) -> RenderSnapshot {
         let cmd = format!("RESIZE\t{viewport_width}\n");
+        self.send_command_line(&cmd, false)
+    }
+
+    pub fn scroll_box(
+        &mut self,
+        viewport_width: u32,
+        key: &str,
+        delta_y: i32,
+    ) -> RenderSnapshot {
+        let cmd = format!(
+            "SCROLL_BOX\t{}\t{}\t{}\n",
+            viewport_width,
+            encode_hex(key.as_bytes()),
+            delta_y
+        );
         self.send_command_line(&cmd, false)
     }
 
@@ -1446,7 +1475,7 @@ mod tests {
         let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
 
         assert!(dec.display_list.iter().any(|c| {
-            c.text.contains("Telek v0.4.5")
+            c.text.contains("Telek v0.4.6")
                 && c.text.contains("JS Dizi+Dongu+JSON")
                 && c.text.contains("CSS Tablo+SVG Path")
         }));
@@ -1683,5 +1712,56 @@ mod tests {
             .collect();
         assert_eq!(cells.len(), 2);
         assert_eq!(cells[1].x, cells[0].x + cells[0].width);
+    }
+
+    #[test]
+    fn test_v046_ipc_scroll_box_ve_kaydirma_verisi_tasima() {
+        let mut worker = WorkerState::new();
+        let html = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+            "<html><head><style>",
+            "#kutu { overflow-y: auto; max-height: 54px; width: 220px; }",
+            "#kutu p { margin: 4px 0; height: 22px; }",
+            "</style></head><body>",
+            "<div id=\"kutu\"><p>S1</p><p>S2</p><p>S3</p><p>S4</p><p>S5</p></div>",
+            "</body></html>"
+        );
+        let load_req = format!(
+            "LOAD_HTML\t860\t1\t{}\t{}\n",
+            encode_hex(b"http://anka.local/ipc-scroll-v046"),
+            encode_hex(html.as_bytes())
+        );
+        let snap = worker.process_request_line(&load_req).unwrap();
+        let wire = serialize_snapshot(&snap);
+        let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
+
+        let scroll_cmd = dec
+            .display_list
+            .iter()
+            .find(|c| c.scroll_max_y > 0)
+            .expect("IPC yaniti scroll_max_y > 0 tasimali");
+        assert_eq!(scroll_cmd.scroll_offset_y, 0);
+        let skey = scroll_cmd.scroll_key.clone().expect("scroll_key mevcut olmali");
+        let max_y = scroll_cmd.scroll_max_y;
+        assert!(dec.display_list.iter().any(|c| c.text == "S1"));
+        assert!(!dec.display_list.iter().any(|c| c.text == "S5"));
+
+        let scroll_req = format!(
+            "SCROLL_BOX\t860\t{}\t{}\n",
+            encode_hex(skey.as_bytes()),
+            max_y
+        );
+        let snap2 = worker.process_request_line(&scroll_req).unwrap();
+        let wire2 = serialize_snapshot(&snap2);
+        let dec2 = deserialize_snapshot(&mut Cursor::new(wire2.into_bytes())).unwrap();
+
+        let scroll_cmd2 = dec2
+            .display_list
+            .iter()
+            .find(|c| c.scroll_key.as_deref() == Some(skey.as_str()))
+            .unwrap();
+        assert_eq!(scroll_cmd2.scroll_offset_y, max_y);
+        assert!(!dec2.display_list.iter().any(|c| c.text == "S1"));
+        assert!(dec2.display_list.iter().any(|c| c.text == "S5"));
     }
 }

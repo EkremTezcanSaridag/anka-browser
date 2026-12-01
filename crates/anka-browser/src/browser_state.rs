@@ -52,6 +52,8 @@ pub struct TabState {
     pub input_values: HashMap<String, String>,
     /// Odaklı `<input>`/`<textarea>` içindeki metin imleci karakter konumu
     pub input_cursor: usize,
+    /// Odaklı `<input>`/`<textarea>` metninin tamamı seçili mi (`Ctrl+A`)?
+    pub input_selected_all: bool,
     /// Sekmeye özel yakınlaştırma oranı (%50 ..= %200, varsayılan %100)
     pub zoom_percent: u32,
     /// `Ctrl+F` sayfa içi arama çubuğu açık mı?
@@ -670,6 +672,7 @@ impl BrowserState {
                 focused_input: None,
                 input_values: HashMap::new(),
                 input_cursor: 0,
+                input_selected_all: false,
                 zoom_percent: 100,
                 find_open: false,
                 find_query: String::new(),
@@ -1175,6 +1178,22 @@ impl BrowserState {
         }
     }
 
+    /// Aktif sekmenin ağ / önbellek / asenkron JS yükleme durumunu kısa rozet ve CSS sınıfıyla döndürür.
+    pub fn page_load_badge(&self) -> (String, &'static str) {
+        let p = &self.active().page;
+        if p.has_pending_async {
+            ("⟳ Isleniyor".to_string(), "busy")
+        } else if p.crashed || (p.status_code != 0 && p.status_code >= 400) {
+            (format!("! HTTP {}", p.status_code), "err")
+        } else if p.status_code == 304 || p.status_message.contains("304 Onbellek") {
+            ("⚡ Onbellek 304".to_string(), "cache")
+        } else if p.status_code == 0 {
+            ("• Hazir".to_string(), "ok")
+        } else {
+            (format!("✓ {}", p.status_code), "ok")
+        }
+    }
+
     pub fn toggle_site_info(&mut self) -> bool {
         self.site_info_open = !self.site_info_open;
         self.site_info_open
@@ -1271,6 +1290,10 @@ impl BrowserState {
         self.active().input_cursor
     }
 
+    pub fn is_input_all_selected(&self) -> bool {
+        self.active().input_selected_all
+    }
+
     /// Odaklı `<input>` / `<textarea>` metninin belirtilen karakter konumuna `|` imlecini yerleştirir.
     pub fn format_focused_with_caret(visible: &str, cursor_chars: usize) -> String {
         let byte_idx = visible
@@ -1364,8 +1387,8 @@ impl BrowserState {
     pub fn window_title(&self) -> String {
         let tab_info = format!("[Sekme {}/{}]", self.active_tab + 1, self.tabs.len());
         match &self.active().page.page_title {
-            Some(t) => format!("{t} {tab_info} — Anka Browser v0.4.5"),
-            None => format!("Anka Browser v0.4.5 {tab_info} — Telek Engine"),
+            Some(t) => format!("{t} {tab_info} — Anka Browser v0.4.6"),
+            None => format!("Anka Browser v0.4.6 {tab_info} — Telek Engine"),
         }
     }
 
@@ -1478,6 +1501,7 @@ impl BrowserState {
             focused_input: None,
             input_values: HashMap::new(),
             input_cursor: 0,
+            input_selected_all: false,
             zoom_percent: 100,
             find_open: false,
             find_query: String::new(),
@@ -2357,6 +2381,7 @@ impl BrowserState {
             tab.focused_input = None;
             tab.input_values.clear();
             tab.input_cursor = 0;
+            tab.input_selected_all = false;
             tab.find_open = false;
             tab.find_query.clear();
             tab.find_matches.clear();
@@ -2444,6 +2469,58 @@ impl BrowserState {
     pub fn scroll_by_clamped(&mut self, delta_y: i32, visible_h: i32) {
         self.scroll_by(delta_y);
         self.clamp_scroll(visible_h);
+    }
+
+    /// Fare tekerleğini tuval koordinatında işler: imlecin altında kaydırılabilir
+    /// (`overflow: auto | scroll`) iç kapsayıcı varsa ve o yönde hareket alanı kaldıysa önce
+    /// kapsayıcıyı kaydırır; aksi halde ana sayfa dikey kaydırmasına düşer.
+    pub fn scroll_wheel_at(
+        &mut self,
+        canvas_x: i32,
+        canvas_y: i32,
+        delta_y: i32,
+        raw_visible_h: i32,
+    ) -> bool {
+        let (lx, ly) = self.canvas_to_layout(canvas_x, canvas_y);
+        let hit_box = {
+            let tab = self.active();
+            tab.page.display_list.iter().rev().find_map(|cmd| {
+                if cmd.scroll_max_y == 0 {
+                    return None;
+                }
+                let key = cmd.scroll_key.as_ref()?;
+                let draw_y = anka_paint::effective_draw_y(cmd, tab.scroll_y);
+                let left = cmd.x as i32;
+                let right = left + cmd.width as i32;
+                let bottom = draw_y + cmd.height as i32;
+                if lx >= left && lx <= right && ly >= draw_y && ly <= bottom {
+                    Some((key.clone(), cmd.scroll_offset_y as i32, cmd.scroll_max_y as i32))
+                } else {
+                    None
+                }
+            })
+        };
+
+        if let Some((key, cur_off, max_off)) = hit_box {
+            let can_scroll_box =
+                (delta_y > 0 && cur_off < max_off) || (delta_y < 0 && cur_off > 0);
+            if can_scroll_box {
+                let vw = self.viewport_width;
+                let snap = {
+                    let tab = self.active_mut();
+                    let s = tab.worker.scroll_box(vw, &key, delta_y);
+                    tab.page = s.clone();
+                    s
+                };
+                self.sync_snapshot_storage(&snap);
+                return true;
+            }
+        }
+
+        let zoom_vh = ((raw_visible_h * 100) / self.zoom_percent().max(50) as i32).max(200);
+        let prev = self.scroll_y();
+        self.scroll_by_clamped(delta_y, zoom_vh);
+        self.scroll_y() != prev
     }
 
     pub fn content_height(&self) -> i32 {
@@ -2776,6 +2853,7 @@ impl BrowserState {
                 let tab = self.active_mut();
                 tab.input_values.insert(name.to_string(), candidate_val);
                 tab.input_cursor = new_cursor;
+                tab.input_selected_all = false;
             }
             return;
         }
@@ -2784,6 +2862,7 @@ impl BrowserState {
             tab.input_values
                 .insert(name.to_string(), candidate_val.clone());
             tab.input_cursor = new_cursor;
+            tab.input_selected_all = false;
         }
         if has_oninput {
             let vw = self.viewport_width;
@@ -2802,13 +2881,18 @@ impl BrowserState {
         let Some(name) = self.active().focused_input.clone() else {
             return false;
         };
-        let mut candidate = self
-            .active()
-            .input_values
-            .get(&name)
-            .cloned()
-            .unwrap_or_default();
-        let pos = self.active().input_cursor.min(candidate.chars().count());
+        let (mut candidate, pos) = if self.active().input_selected_all {
+            (String::new(), 0)
+        } else {
+            let val = self
+                .active()
+                .input_values
+                .get(&name)
+                .cloned()
+                .unwrap_or_default();
+            let cur = self.active().input_cursor.min(val.chars().count());
+            (val, cur)
+        };
         let byte_idx = Self::char_pos_to_byte(&candidate, pos);
         candidate.insert(byte_idx, ch);
         let key_name = if ch == '\n' {
@@ -2820,11 +2904,15 @@ impl BrowserState {
         true
     }
 
-    /// Odaklı `<input>` kutusunda imleçten önceki karakteri siler (`Backspace`).
+    /// Odaklı `<input>` kutusunda imleçten önceki karakteri (veya tüm seçimi) siler (`Backspace`).
     pub fn backspace_input(&mut self) -> bool {
         let Some(name) = self.active().focused_input.clone() else {
             return false;
         };
+        if self.active().input_selected_all {
+            self.dispatch_text_edit_with_events(&name, "Backspace", String::new(), 0);
+            return true;
+        }
         let mut candidate = self
             .active()
             .input_values
@@ -2844,11 +2932,15 @@ impl BrowserState {
         true
     }
 
-    /// Odaklı `<input>` kutusunda imleçten sonraki karakteri siler (`Delete`).
+    /// Odaklı `<input>` kutusunda imleçten sonraki karakteri (veya tüm seçimi) siler (`Delete`).
     pub fn delete_input_char(&mut self) -> bool {
         let Some(name) = self.active().focused_input.clone() else {
             return false;
         };
+        if self.active().input_selected_all {
+            self.dispatch_text_edit_with_events(&name, "Delete", String::new(), 0);
+            return true;
+        }
         let mut candidate = self
             .active()
             .input_values
@@ -2866,6 +2958,87 @@ impl BrowserState {
         true
     }
 
+    /// Odaklı `<input>` / `<textarea>` içeriğinin tamamını seçer (`Ctrl+A`).
+    pub fn select_all_input(&mut self) -> bool {
+        let Some(name) = self.active().focused_input.clone() else {
+            return false;
+        };
+        let len = self
+            .active()
+            .input_values
+            .get(&name)
+            .map_or(0, |v| v.chars().count());
+        let tab = self.active_mut();
+        tab.input_cursor = len;
+        tab.input_selected_all = len > 0;
+        true
+    }
+
+    /// Odaklı `<input>` / `<textarea>` seçili (tümü seçili) ise metni döndürür (`Ctrl+C`).
+    /// Şifre kutuları güvenlik gereği kopyalanmaz.
+    pub fn copy_focused_input(&self) -> Option<String> {
+        let name = self.active().focused_input.as_deref()?;
+        if !self.active().input_selected_all {
+            return None;
+        }
+        let is_pw = self
+            .active()
+            .page
+            .display_list
+            .iter()
+            .any(|k| k.input_name.as_deref() == Some(name) && k.is_password);
+        if is_pw {
+            return None;
+        }
+        Some(
+            self.active()
+                .input_values
+                .get(name)
+                .cloned()
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Odaklı seçili metni kesip (`Ctrl+X`) kopyalanan metni döndürür.
+    pub fn cut_focused_input(&mut self) -> Option<String> {
+        let copied = self.copy_focused_input()?;
+        let name = self.active().focused_input.clone()?;
+        self.dispatch_text_edit_with_events(&name, "Cut", String::new(), 0);
+        Some(copied)
+    }
+
+    /// Panodan alınan metni odaklı `<input>` / `<textarea>` imleç konumuna yapıştırır (`Ctrl+V`).
+    pub fn paste_into_focused_input(&mut self, text: &str) -> bool {
+        let Some(name) = self.active().focused_input.clone() else {
+            return false;
+        };
+        let normalized: String = if self.focused_is_multiline() {
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            text.replace(['\r', '\n'], " ")
+        };
+        if normalized.is_empty() {
+            return false;
+        }
+        let (mut candidate, pos) = if self.active().input_selected_all {
+            (String::new(), 0)
+        } else {
+            let val = self
+                .active()
+                .input_values
+                .get(&name)
+                .cloned()
+                .unwrap_or_default();
+            let cur = self.active().input_cursor.min(val.chars().count());
+            (val, cur)
+        };
+        let byte_idx = Self::char_pos_to_byte(&candidate, pos);
+        candidate.insert_str(byte_idx, &normalized);
+        let new_cursor = pos + normalized.chars().count();
+        self.dispatch_text_edit_with_events(&name, "Paste", candidate, new_cursor);
+        true
+    }
+
     /// Odaklı `<input>` / `<textarea>` imlecini bir karakter sola taşır (`Left`).
     pub fn move_input_cursor_left(&mut self) -> bool {
         let Some(name) = self.active().focused_input.clone() else {
@@ -2879,6 +3052,7 @@ impl BrowserState {
         let tab = self.active_mut();
         let clamped = tab.input_cursor.min(len);
         tab.input_cursor = clamped.saturating_sub(1);
+        tab.input_selected_all = false;
         true
     }
 
@@ -2895,6 +3069,7 @@ impl BrowserState {
         let tab = self.active_mut();
         let clamped = tab.input_cursor.min(len);
         tab.input_cursor = (clamped + 1).min(len);
+        tab.input_selected_all = false;
         true
     }
 
@@ -2903,7 +3078,9 @@ impl BrowserState {
         if self.active().focused_input.is_none() {
             return false;
         }
-        self.active_mut().input_cursor = 0;
+        let tab = self.active_mut();
+        tab.input_cursor = 0;
+        tab.input_selected_all = false;
         true
     }
 
@@ -2917,7 +3094,9 @@ impl BrowserState {
             .input_values
             .get(&name)
             .map_or(0, |v| v.chars().count());
-        self.active_mut().input_cursor = len;
+        let tab = self.active_mut();
+        tab.input_cursor = len;
+        tab.input_selected_all = false;
         true
     }
 
@@ -2970,6 +3149,7 @@ impl BrowserState {
         let tab = self.active_mut();
         tab.focused_input = Some(target_name);
         tab.input_cursor = len;
+        tab.input_selected_all = false;
         true
     }
 
@@ -2977,6 +3157,7 @@ impl BrowserState {
     pub fn blur_input(&mut self) -> bool {
         let tab = self.active_mut();
         tab.input_cursor = 0;
+        tab.input_selected_all = false;
         tab.focused_input.take().is_some()
     }
 
@@ -3307,6 +3488,7 @@ impl BrowserState {
                 .map_or(0, |v| v.chars().count());
             tab.focused_input = Some(input_name);
             tab.input_cursor = len;
+            tab.input_selected_all = false;
             return ClickAction::Redraw;
         }
 
@@ -3315,6 +3497,7 @@ impl BrowserState {
             let tab = self.active_mut();
             tab.focused_input = None;
             tab.input_cursor = 0;
+            tab.input_selected_all = false;
         }
 
         if let Some(js_code) = found_onclick {
@@ -3702,7 +3885,7 @@ mod tests {
             state
                 .display_list()
                 .iter()
-                .any(|b| b.text.contains("Anka JS v0.4.5 baslatildi"))
+                .any(|b| b.text.contains("Anka JS v0.4.6 baslatildi"))
         );
 
         // view-source: sayfanin ham HTML kaynağını satır numaralarıyla göstermeli:
@@ -4242,15 +4425,15 @@ mod tests {
     #[test]
     fn test_v041_ozellik_vitrin_ve_svg_hover_kontrol() {
         let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 900);
-        assert!(state.window_title().contains("Anka Browser v0.4.5"));
+        assert!(state.window_title().contains("Anka Browser v0.4.6"));
 
         // `fetch("http://anka.local/durum-json")` + `res.json()` + `forEach` calismis olmali:
         assert!(state.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.4.5") && c.text.contains("CSS Tablo+SVG Path")
+            c.text.contains("Telek v0.4.6") && c.text.contains("CSS Tablo+SVG Path")
         }));
 
         // `[data-rol="rozet"]`, gradient, monospace ve `<svg>` bulunmali:
-        assert!(state.display_list().iter().any(|c| c.text == "v0.4.5"));
+        assert!(state.display_list().iter().any(|c| c.text == "v0.4.6"));
         assert!(state.display_list().iter().any(|c| c.bg_gradient.is_some()));
         assert!(
             state
@@ -4893,7 +5076,7 @@ mod tests {
         assert_eq!(st_reloaded.tab_favicon_badge(0), "⌂");
         assert!(st_reloaded.site_info_summary().contains("Tema: Koyu"));
         assert!(st_reloaded.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.4.5 (HTTP 200)")
+            c.text.contains("Telek v0.4.6 (HTTP 200)")
         }));
 
         st.navigate("http://anka.local/ayarlar-sifirla", true);
@@ -4956,5 +5139,127 @@ mod tests {
         assert_eq!(st.input_value("kutu"), Some("ğ"));
 
         let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_v046_pano_secim_scroll_wheel_rozet_ve_post_fetch_yankila() {
+        let mut st = BrowserState::new("http://anka.local/hosgeldiniz", 900);
+
+        // 1. Sayfa yukleme rozeti (`page_load_badge`): asenkron saat zamanlayicisi bitince "ok", onceden "busy", 304 ve HTTP hata
+        assert_eq!(st.page_load_badge(), ("⟳ Isleniyor".to_string(), "busy"));
+        st.tick_async(500);
+        assert_eq!(st.page_load_badge(), ("✓ 200".to_string(), "ok"));
+        st.navigate("http://anka.local/onbellek", true);
+        st.navigate("http://anka.local/onbellek", true);
+        let (cache_lbl, cache_kind) = st.page_load_badge();
+        assert_eq!(cache_kind, "cache", "ikinci istek 304 cache donmeli: {cache_lbl}");
+        st.active_mut().page.status_code = 404;
+        assert_eq!(st.page_load_badge(), ("! HTTP 404".to_string(), "err"));
+        st.active_mut().page.has_pending_async = true;
+        assert_eq!(st.page_load_badge(), ("⟳ Isleniyor".to_string(), "busy"));
+        st.active_mut().page.has_pending_async = false;
+
+        // 2. <input> tumunu sec + kes/kopyala/yapistir + sifre alani kopyalama korumasi:
+        let form_html = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+            "<html><body>",
+            "<input id=\"kullanici_adi\" name=\"kullanici_adi\" type=\"text\" value=\"Selam\">",
+            "<input id=\"parola\" name=\"parola\" type=\"password\" value=\"gizli\">",
+            "<div id=\"ic\" style=\"overflow-y: auto; max-height: 54px; width: 220px;\">",
+            "  <p style=\"height: 22px;\">Satir1</p><p style=\"height: 22px;\">Satir2</p>",
+            "  <p style=\"height: 22px;\">Satir3</p><p style=\"height: 22px;\">Satir4</p>",
+            "  <p style=\"height: 22px;\">Satir5</p>",
+            "</div>",
+            "<p id=\"yanki_out\"></p>",
+            "<script>",
+            "fetch(\"http://anka.local/api-yankila\", {",
+            "  method: \"POST\",",
+            "  headers: { \"Content-Type\": \"application/json\" },",
+            "  body: \"merhaba=46\"",
+            "}).then(function(r) {",
+            "  let v = r.json();",
+            "  document.getElementById(\"yanki_out\").innerText = r.status + \"|\" + v.method + \"|\" + v.body;",
+            "});",
+            "</script>",
+            "</body></html>"
+        );
+        let snap = st.active_mut().worker.load_html(
+            "http://anka.local/v046-test",
+            form_html,
+            900,
+            true,
+        );
+        st.active_mut().current_url = "http://anka.local/v046-test".to_string();
+        st.active_mut().page = snap;
+
+        let _ = st.tick_async(100);
+        assert!(
+            st.display_list()
+                .iter()
+                .any(|c| c.text == "200|POST|merhaba=46"),
+            "POST fetch yankisi gorunmeli: {:?}",
+            st.display_list().iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        let ad_box = st
+            .display_list()
+            .iter()
+            .find(|c| c.input_name.as_deref() == Some("kullanici_adi"))
+            .unwrap()
+            .clone();
+        assert_eq!(
+            st.click_at(ad_box.x as i32 + 8, ad_box.y as i32 + 6),
+            ClickAction::Redraw
+        );
+        assert!(st.select_all_input());
+        assert!(st.is_input_all_selected());
+        assert_eq!(st.copy_focused_input().as_deref(), Some("Selam"));
+        assert_eq!(st.cut_focused_input().as_deref(), Some("Selam"));
+        assert_eq!(st.input_value("kullanici_adi"), Some(""));
+        assert!(st.paste_into_focused_input("Anka\nWeb"));
+        assert_eq!(st.input_value("kullanici_adi"), Some("Anka Web"));
+        assert!(st.select_all_input());
+        assert!(st.type_char('X'));
+        assert_eq!(st.input_value("kullanici_adi"), Some("X"));
+
+        let pass_box = st
+            .display_list()
+            .iter()
+            .find(|c| c.input_name.as_deref() == Some("parola"))
+            .unwrap()
+            .clone();
+        assert_eq!(
+            st.click_at(pass_box.x as i32 + 8, pass_box.y as i32 + 6),
+            ClickAction::Redraw
+        );
+        assert_eq!(st.copy_focused_input(), None, "parola panoya kopyalanmamali");
+        assert_eq!(st.cut_focused_input(), None, "parola kesilmemeli");
+
+        // 3. Fare tekerlegi ile overflow-y: auto ic kapsayiciyi dis sayfayi kaydirmadan kaydirma:
+        let sbox = st
+            .display_list()
+            .iter()
+            .find(|c| c.scroll_max_y > 0)
+            .expect("ic scroll kapsayici bulunmali")
+            .clone();
+        assert_eq!(sbox.scroll_offset_y, 0);
+        assert_eq!(st.scroll_y(), 0);
+        assert!(st.scroll_wheel_at(sbox.x as i32 + 12, sbox.y as i32 + 12, 120, 600));
+        assert_eq!(st.scroll_y(), 0, "ic kapsayici kayarken dis sayfa sabit kalmali");
+        let after_sbox = st
+            .display_list()
+            .iter()
+            .find(|c| c.scroll_key == sbox.scroll_key)
+            .unwrap();
+        assert!(after_sbox.scroll_offset_y > 0);
+        assert!(st.display_list().iter().any(|c| c.text == "Satir5"));
+
+        assert!(st.scroll_wheel_at(after_sbox.x as i32 + 12, after_sbox.y as i32 + 12, -200, 600));
+        let back_sbox = st
+            .display_list()
+            .iter()
+            .find(|c| c.scroll_key == sbox.scroll_key)
+            .unwrap();
+        assert_eq!(back_sbox.scroll_offset_y, 0);
     }
 }

@@ -253,7 +253,7 @@ pub(crate) fn build_http_request_with_headers(
         None => url.path.clone(),
     };
     let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.4.5 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.4.6 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
         method, request_path, url.host
     );
     if accept_gzip {
@@ -268,7 +268,12 @@ pub(crate) fn build_http_request_with_headers(
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     if let Some(body) = post_body {
-        req.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
+        if !extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            req.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
+        }
         req.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     req.push_str("Connection: close\r\n\r\n");

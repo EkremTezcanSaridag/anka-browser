@@ -52,6 +52,7 @@ const GDK_SMOOTH_SCROLL_MASK: c_int = 1 << 23;
 // GDK Modifiye Maskeleri ve Özel Tuş Kodları (`gdkkeysyms.h`):
 const GDK_SHIFT_MASK: u32 = 1 << 0;
 const GDK_CONTROL_MASK: u32 = 1 << 2;
+const GDK_MOD1_MASK: u32 = 1 << 3;
 const GDK_KEY_BACKSPACE: u32 = 0xff08;
 const GDK_KEY_TAB: u32 = 0xff09;
 const GDK_KEY_RETURN: u32 = 0xff0d;
@@ -67,6 +68,7 @@ const GDK_KEY_END: u32 = 0xff57;
 const GDK_KEY_DELETE: u32 = 0xffff;
 const GDK_KEY_KP_ENTER: u32 = 0xff8d;
 const GDK_KEY_F5: u32 = 0xffc2;
+const GDK_KEY_F12: u32 = 0xffc9;
 const GDK_KEY_KP_ADD: u32 = 0xffab;
 const GDK_KEY_KP_SUBTRACT: u32 = 0xffad;
 const GDK_KEY_KP_0: u32 = 0xffb0;
@@ -189,6 +191,7 @@ struct GtkCairoApi {
     pango: Option<PangoApi>,
     file_dialog: Option<FileDialogApi>,
     chrome_style: Option<ChromeStyleApi>,
+    clipboard: Option<ClipboardApi>,
 }
 
 const GTK_STYLE_PROVIDER_PRIORITY_APPLICATION: u32 = 600;
@@ -403,6 +406,16 @@ entry#anka-omnibox:focus {
     border-bottom: 1px solid #cbd5e1;
     padding: 4px 10px;
 }
+#anka-find-entry {
+    background-color: #ffffff;
+    color: #0f172a;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    padding: 4px 8px;
+}
+#anka-find-entry:focus {
+    border-color: #2563eb;
+}
 #anka-suggest-bar {
     background-color: #ffffff;
     border-bottom: 1px solid #cbd5e1;
@@ -452,6 +465,28 @@ entry#anka-omnibox:focus {
     color: #64748b;
     font-size: 12px;
     padding: 3px 10px;
+}
+#anka-load-pill {
+    border-radius: 999px;
+    padding: 1px 8px;
+    font-size: 11px;
+    font-weight: bold;
+}
+.anka-load-ok {
+    background-color: #dcfce7;
+    color: #166534;
+}
+.anka-load-busy {
+    background-color: #dbeafe;
+    color: #1d4ed8;
+}
+.anka-load-cache {
+    background-color: #fef3c7;
+    color: #92400e;
+}
+.anka-load-err {
+    background-color: #fee2e2;
+    color: #991b1b;
 }
 "#;
 
@@ -624,6 +659,30 @@ entry#anka-omnibox:focus {
     color: #e2e8f0;
     padding: 4px 10px;
 }
+#anka-findbar label {
+    color: #cbd5e1;
+}
+#anka-findbar button {
+    background-color: #1e293b;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+    border-radius: 6px;
+}
+#anka-find-entry {
+    background-color: #1e293b;
+    color: #f8fafc;
+    caret-color: #38bdf8;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 4px 8px;
+}
+#anka-find-entry:focus {
+    border-color: #38bdf8;
+}
+#anka-find-entry selection {
+    background-color: #0369a1;
+    color: #f8fafc;
+}
 #anka-suggest-bar {
     background-color: #1e293b;
     border-bottom: 1px solid #334155;
@@ -671,6 +730,28 @@ entry#anka-omnibox:focus {
     font-size: 12px;
     padding: 3px 10px;
 }
+#anka-load-pill {
+    border-radius: 999px;
+    padding: 1px 8px;
+    font-size: 11px;
+    font-weight: bold;
+}
+.anka-load-ok {
+    background-color: #14532d;
+    color: #bbf7d0;
+}
+.anka-load-busy {
+    background-color: #1e3a8a;
+    color: #bfdbfe;
+}
+.anka-load-cache {
+    background-color: #78350f;
+    color: #fde68a;
+}
+.anka-load-err {
+    background-color: #7f1d1d;
+    color: #fecaca;
+}
 "#;
 
 /// Yerel "Farklı Kaydet" / "Dosya Aç" iletişim kutusu (`GtkFileChooserDialog`) opsiyonel API'si:
@@ -701,6 +782,65 @@ unsafe fn load_file_dialog_api(gtk: *mut c_void) -> Option<FileDialogApi> {
             gtk_widget_destroy: load_sym(gtk, c"gtk_widget_destroy")?,
             g_free: load_sym(glib, c"g_free")?,
         })
+    }
+}
+
+/// Sistem panosu (`GtkClipboard`) ve adres çubuğu seçim yardımcıları (`v0.4.6`):
+struct ClipboardApi {
+    gtk_clipboard_get: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    gtk_clipboard_set_text: unsafe extern "C" fn(*mut c_void, *const c_char, c_int),
+    gtk_clipboard_wait_for_text: unsafe extern "C" fn(*mut c_void) -> *mut c_char,
+    gtk_editable_select_region: unsafe extern "C" fn(*mut GtkEntry, c_int, c_int),
+    gdk_atom_intern: unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void,
+    g_free: unsafe extern "C" fn(*mut c_void),
+}
+
+unsafe fn load_clipboard_api(gtk: *mut c_void, gdk: *mut c_void) -> Option<ClipboardApi> {
+    let glib = unsafe { open_lib(&[c"libglib-2.0.so.0", c"libglib-2.0.so"]) };
+    if glib.is_null() {
+        return None;
+    }
+    unsafe {
+        Some(ClipboardApi {
+            gtk_clipboard_get: load_sym(gtk, c"gtk_clipboard_get")?,
+            gtk_clipboard_set_text: load_sym(gtk, c"gtk_clipboard_set_text")?,
+            gtk_clipboard_wait_for_text: load_sym(gtk, c"gtk_clipboard_wait_for_text")?,
+            gtk_editable_select_region: load_sym(gtk, c"gtk_editable_select_region")?,
+            gdk_atom_intern: load_sym(gdk, c"gdk_atom_intern")?,
+            g_free: load_sym(glib, c"g_free")?,
+        })
+    }
+}
+
+fn gtk_copy_to_clipboard(api: &GtkCairoApi, text: &str) {
+    let Some(clip) = &api.clipboard else {
+        return;
+    };
+    let c_txt = to_cstr(text);
+    unsafe {
+        let atom = (clip.gdk_atom_intern)(c"CLIPBOARD".as_ptr(), 0);
+        let cb = (clip.gtk_clipboard_get)(atom);
+        if !cb.is_null() {
+            (clip.gtk_clipboard_set_text)(cb, c_txt.as_ptr(), c_txt.as_bytes().len() as c_int);
+        }
+    }
+}
+
+fn gtk_read_from_clipboard(api: &GtkCairoApi) -> Option<String> {
+    let clip = api.clipboard.as_ref()?;
+    unsafe {
+        let atom = (clip.gdk_atom_intern)(c"CLIPBOARD".as_ptr(), 0);
+        let cb = (clip.gtk_clipboard_get)(atom);
+        if cb.is_null() {
+            return None;
+        }
+        let raw = (clip.gtk_clipboard_wait_for_text)(cb);
+        if raw.is_null() {
+            return None;
+        }
+        let s = CStr::from_ptr(raw).to_string_lossy().into_owned();
+        (clip.g_free)(raw as *mut c_void);
+        Some(s)
     }
 }
 
@@ -845,6 +985,7 @@ fn gtk_api() -> Option<&'static GtkCairoApi> {
                 pango: load_pango_api(gobj),
                 file_dialog: load_file_dialog_api(gtk),
                 chrome_style: load_chrome_style_api(gtk, gdk),
+                clipboard: load_clipboard_api(gtk, gdk),
             })
         })
         .as_ref()
@@ -873,6 +1014,7 @@ struct LinuxGuiApp {
     find_info_label: usize,
     canvas: usize,
     status_label: usize,
+    load_pill_label: usize,
     state: BrowserState,
 }
 
@@ -957,6 +1099,19 @@ fn tag_chrome_widget(api: &GtkCairoApi, w: *mut GtkWidget, name: Option<&str>, c
     }
 }
 
+fn yukleme_rozetini_yenile(api: &GtkCairoApi, app: &LinuxGuiApp) {
+    let (load_txt, load_kind) = app.state.page_load_badge();
+    let load_c = to_cstr(&load_txt);
+    let load_w = app.load_pill_label as *mut GtkWidget;
+    unsafe {
+        (api.gtk_label_set_text)(load_w as *mut GtkLabel, load_c.as_ptr());
+    }
+    set_widget_class(api, load_w, "anka-load-ok", load_kind == "ok");
+    set_widget_class(api, load_w, "anka-load-busy", load_kind == "busy");
+    set_widget_class(api, load_w, "anka-load-cache", load_kind == "cache");
+    set_widget_class(api, load_w, "anka-load-err", load_kind == "err");
+}
+
 fn arayuzu_guncelle(api: &GtkCairoApi, app: &LinuxGuiApp) {
     let title_c = to_cstr(&app.state.window_title());
     let url_c = to_cstr(app.state.current_url());
@@ -997,6 +1152,7 @@ fn arayuzu_guncelle(api: &GtkCairoApi, app: &LinuxGuiApp) {
         set_widget_class(api, sec_w, "anka-sec-safe", sec_kind == "safe");
         set_widget_class(api, sec_w, "anka-sec-local", sec_kind == "local");
         set_widget_class(api, sec_w, "anka-sec-warn", sec_kind == "insecure");
+        yukleme_rozetini_yenile(api, app);
         if app.state.is_site_info_open() {
             let info_c = to_cstr(&app.state.site_info_summary());
             (api.gtk_label_set_text)(app.site_info_label as *mut GtkLabel, info_c.as_ptr());
@@ -2097,8 +2253,62 @@ unsafe extern "C" fn on_canvas_key_press(
     }
     let mut mod_state: u32 = 0;
     let _ = unsafe { (api.gdk_event_get_state)(event, &mut mod_state) };
-    if (mod_state & GDK_CONTROL_MASK) != 0 || keyval == GDK_KEY_F5 {
+    let ctrl = (mod_state & GDK_CONTROL_MASK) != 0;
+    let alt = (mod_state & GDK_MOD1_MASK) != 0;
+    if alt || keyval == GDK_KEY_F5 || keyval == GDK_KEY_F12 {
         // Pencere seviyesi kısayolların üst pencereye kabarcıklanmasına izin ver!
+        return 0;
+    }
+    if ctrl {
+        if matches!(keyval, 0x0076 | 0x0056) {
+            let has_focus = LINUX_APP
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|a| a.state.focused_input().is_some()))
+                .unwrap_or(false);
+            if !has_focus {
+                return 0;
+            }
+            if let Some(pasted) = gtk_read_from_clipboard(api)
+                && let Ok(mut guard) = LINUX_APP.lock()
+                && let Some(app) = guard.as_mut()
+                && app.state.paste_into_focused_input(&pasted)
+            {
+                unsafe {
+                    (api.gtk_widget_queue_draw)(widget);
+                }
+            }
+            return 1;
+        }
+        if matches!(keyval, 0x0061 | 0x0041 | 0x0063 | 0x0043 | 0x0078 | 0x0058) {
+            let mut copy_out: Option<String> = None;
+            let mut redraw = false;
+            let intercepted = if let Ok(mut guard) = LINUX_APP.lock()
+                && let Some(app) = guard.as_mut()
+                && app.state.focused_input().is_some()
+            {
+                if matches!(keyval, 0x0061 | 0x0041) {
+                    redraw = app.state.select_all_input();
+                } else if matches!(keyval, 0x0063 | 0x0043) {
+                    copy_out = app.state.copy_focused_input();
+                } else {
+                    copy_out = app.state.cut_focused_input();
+                    redraw = copy_out.is_some();
+                }
+                true
+            } else {
+                false
+            };
+            if redraw {
+                unsafe {
+                    (api.gtk_widget_queue_draw)(widget);
+                }
+            }
+            if let Some(txt) = copy_out {
+                gtk_copy_to_clipboard(api, &txt);
+            }
+            return if intercepted { 1 } else { 0 };
+        }
         return 0;
     }
 
@@ -2339,6 +2549,37 @@ unsafe extern "C" fn on_window_key_press(
     let mut mod_state: u32 = 0;
     let _ = unsafe { (api.gdk_event_get_state)(event, &mut mod_state) };
     let ctrl = (mod_state & GDK_CONTROL_MASK) != 0;
+    let alt = (mod_state & GDK_MOD1_MASK) != 0;
+
+    if alt && keyval == GDK_KEY_LEFT {
+        if let Ok(mut guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_mut()
+            && app.state.go_back()
+        {
+            arayuzu_guncelle(api, app);
+        }
+        return 1;
+    }
+
+    if alt && keyval == GDK_KEY_RIGHT {
+        if let Ok(mut guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_mut()
+            && app.state.go_forward()
+        {
+            arayuzu_guncelle(api, app);
+        }
+        return 1;
+    }
+
+    if keyval == GDK_KEY_F12 {
+        adres_yukle("http://anka.local/gelistirici", true);
+        return 1;
+    }
+
+    if ctrl && keyval == 0x002c {
+        adres_yukle("http://anka.local/ayarlar", true);
+        return 1;
+    }
 
     if ctrl && matches!(keyval, 0x0066 | 0x0046) {
         if let Ok(mut guard) = LINUX_APP.lock()
@@ -2466,6 +2707,9 @@ unsafe extern "C" fn on_window_key_press(
             app.state.blur_input();
             unsafe {
                 (api.gtk_widget_grab_focus)(app.url_entry as *mut GtkWidget);
+                if let Some(clip) = &api.clipboard {
+                    (clip.gtk_editable_select_region)(app.url_entry as *mut GtkEntry, 0, -1);
+                }
                 (api.gtk_widget_queue_draw)(app.canvas as *mut GtkWidget);
             }
         }
@@ -2609,11 +2853,17 @@ unsafe extern "C" fn on_canvas_scroll(
         && let Ok(mut guard) = LINUX_APP.lock()
         && let Some(app) = guard.as_mut()
     {
+        let mut sx: c_double = 0.0;
+        let mut sy: c_double = 0.0;
+        let _ = unsafe { (api.gdk_event_get_coords)(event, &mut sx, &mut sy) };
         let alloc_h = unsafe { (api.gtk_widget_get_allocated_height)(widget) }.max(200);
-        let zoom_vh = ((alloc_h * 100) / app.state.zoom_percent().max(50) as i32).max(200);
-        app.state.scroll_by_clamped(scroll_step, zoom_vh);
-        unsafe {
-            (api.gtk_widget_queue_draw)(widget);
+        if app
+            .state
+            .scroll_wheel_at(sx as i32, sy as i32, scroll_step, alloc_h)
+        {
+            unsafe {
+                (api.gtk_widget_queue_draw)(widget);
+            }
         }
     }
 
@@ -2960,7 +3210,18 @@ unsafe extern "C" fn on_canvas_draw(
                         } else {
                             typed.to_string()
                         };
-                        if is_focused_input {
+                        if is_focused_input && app.state.is_input_all_selected() {
+                            (api.cairo_set_source_rgba)(cr, 219.0 / 255.0, 234.0 / 255.0, 254.0 / 255.0, 0.92);
+                            (api.cairo_rectangle)(
+                                cr,
+                                draw_x - 1.0,
+                                draw_y + 1.0,
+                                (box_w - 6.0).max(4.0),
+                                (box_h - 4.0).max(6.0),
+                            );
+                            (api.cairo_fill)(cr);
+                            visible
+                        } else if is_focused_input {
                             BrowserState::format_focused_with_caret(
                                 &visible,
                                 app.state.input_cursor(),
@@ -3190,6 +3451,26 @@ unsafe extern "C" fn on_canvas_draw(
                         }
                     }
                 }
+
+                // 5. Taşmalı iç kapsayıcı (`overflow: auto | scroll`) dikey kaydırma çubuğu
+                if komut.scroll_max_y > 0 && box_h > 14.0 && box_w > 16.0 {
+                    let track_x = draw_x - 4.0 + box_w - 7.0;
+                    let track_y = draw_y + 2.0;
+                    let track_h = (box_h - 6.0).max(8.0);
+                    (api.cairo_set_source_rgba)(cr, 0.58, 0.64, 0.72, 0.25);
+                    (api.cairo_rectangle)(cr, track_x, track_y, 5.0, track_h);
+                    (api.cairo_fill)(cr);
+
+                    let total_h = box_h + komut.scroll_max_y as c_double;
+                    let thumb_h = ((box_h / total_h) * track_h).clamp(14.0, track_h);
+                    let ratio = (komut.scroll_offset_y as c_double
+                        / komut.scroll_max_y as c_double)
+                        .clamp(0.0, 1.0);
+                    let thumb_y = track_y + ratio * (track_h - thumb_h);
+                    (api.cairo_set_source_rgba)(cr, 0.39, 0.45, 0.55, 0.72);
+                    cairo_draw_box_path(api, cr, track_x, thumb_y, 5.0, thumb_h, 2);
+                    (api.cairo_fill)(cr);
+                }
             }
             (api.cairo_restore)(cr);
         } else {
@@ -3348,8 +3629,8 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         let btn_zoom_in = (api.gtk_button_new_with_label)(to_cstr("+").as_ptr());
         let btn_menu = (api.gtk_button_new_with_label)(to_cstr("☰").as_ptr());
 
-        tag_chrome_widget(api, btn_back, None, Some("anka-nav"), Some("Geri"));
-        tag_chrome_widget(api, btn_forward, None, Some("anka-nav"), Some("Ileri"));
+        tag_chrome_widget(api, btn_back, None, Some("anka-nav"), Some("Geri (Alt+Sol)"));
+        tag_chrome_widget(api, btn_forward, None, Some("anka-nav"), Some("Ileri (Alt+Sag)"));
         tag_chrome_widget(api, btn_reload, None, Some("anka-nav"), Some("Yenile (Ctrl+R)"));
         tag_chrome_widget(api, btn_home, None, Some("anka-nav"), Some("Ana Sayfa"));
         tag_chrome_widget(
@@ -3376,7 +3657,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         tag_chrome_widget(api, btn_zoom_out, None, Some("anka-nav"), Some("Uzaklastir (Ctrl+-)"));
         tag_chrome_widget(api, btn_zoom_reset, None, Some("anka-nav"), Some("Yakinlastirmayi Sifirla (Ctrl+0)"));
         tag_chrome_widget(api, btn_zoom_in, None, Some("anka-nav"), Some("Yakinlastir (Ctrl++)"));
-        tag_chrome_widget(api, btn_menu, None, Some("anka-nav"), Some("Anka Menusu (Yer Imleri, Gecmis, Indirilenler, DevTools)"));
+        tag_chrome_widget(api, btn_menu, None, Some("anka-nav"), Some("Anka Menusu (DevTools: F12, Ayarlar: Ctrl+,)"));
 
         (api.gtk_entry_set_text)(
             url_entry as *mut GtkEntry,
@@ -3508,6 +3789,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         tag_chrome_widget(api, find_bar, Some("anka-findbar"), None, None);
         let find_prompt = (api.gtk_label_new)(to_cstr("Ara (Ctrl+F):").as_ptr());
         let find_entry = (api.gtk_entry_new)();
+        tag_chrome_widget(api, find_entry, Some("anka-find-entry"), None, Some("Sayfa icinde ara"));
         let btn_find_prev = (api.gtk_button_new_with_label)(to_cstr("< Onceki").as_ptr());
         let btn_find_next = (api.gtk_button_new_with_label)(to_cstr("Sonraki >").as_ptr());
         let find_info_label =
@@ -3593,7 +3875,22 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         tag_chrome_widget(api, status_box, Some("anka-statusbar"), None, None);
         let status_label = (api.gtk_label_new)(to_cstr(&state.status_message()).as_ptr());
         (api.gtk_widget_set_halign)(status_label, 1);
+        let (init_load_txt, init_load_kind) = state.page_load_badge();
+        let load_pill_label = (api.gtk_label_new)(to_cstr(&init_load_txt).as_ptr());
+        tag_chrome_widget(
+            api,
+            load_pill_label,
+            Some("anka-load-pill"),
+            Some(match init_load_kind {
+                "busy" => "anka-load-busy",
+                "cache" => "anka-load-cache",
+                "err" => "anka-load-err",
+                _ => "anka-load-ok",
+            }),
+            Some("Sayfa yukleme ve ag durumu"),
+        );
         (api.gtk_box_pack_start)(status_box as *mut GtkBox, status_label, 1, 1, 2);
+        (api.gtk_box_pack_start)(status_box as *mut GtkBox, load_pill_label, 0, 0, 4);
         (api.gtk_box_pack_start)(vbox as *mut GtkBox, status_box, 0, 1, 0);
 
         let app = LinuxGuiApp {
@@ -3618,6 +3915,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             find_info_label: find_info_label as usize,
             canvas: canvas as usize,
             status_label: status_label as usize,
+            load_pill_label: load_pill_label as usize,
             state,
         };
 
