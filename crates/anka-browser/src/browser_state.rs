@@ -50,6 +50,8 @@ pub struct TabState {
     pub focused_input: Option<String>,
     /// Bu sekmedeki `<input name="...">` kutularına kullanıcının yazdığı metinler
     pub input_values: HashMap<String, String>,
+    /// Odaklı `<input>`/`<textarea>` içindeki metin imleci karakter konumu
+    pub input_cursor: usize,
     /// Sekmeye özel yakınlaştırma oranı (%50 ..= %200, varsayılan %100)
     pub zoom_percent: u32,
     /// `Ctrl+F` sayfa içi arama çubuğu açık mı?
@@ -102,6 +104,7 @@ pub struct BrowserSettings {
     pub search_engine: String,
     pub home_url: String,
     pub default_shield: bool,
+    pub theme: String,
 }
 
 impl Default for BrowserSettings {
@@ -110,6 +113,7 @@ impl Default for BrowserSettings {
             search_engine: "duckduckgo".to_string(),
             home_url: "http://anka.local/hosgeldiniz".to_string(),
             default_shield: true,
+            theme: "light".to_string(),
         }
     }
 }
@@ -159,6 +163,8 @@ pub struct BrowserState {
     settings_file: Option<PathBuf>,
     /// Son indirilen dosya bildirimi (kapatılana dek gösterilir)
     pub download_notice: Option<String>,
+    /// Adres çubuğu güvenlik rozetine tıklanınca açılan site bilgi özeti çubuğu açık mı?
+    pub site_info_open: bool,
 }
 
 fn default_config_file(filename: &str) -> Option<PathBuf> {
@@ -217,10 +223,11 @@ pub fn default_settings_path() -> Option<PathBuf> {
 
 pub fn serialize_settings(s: &BrowserSettings) -> String {
     format!(
-        "search_engine\t{}\nhome_url\t{}\ndefault_shield\t{}\n",
+        "search_engine\t{}\nhome_url\t{}\ndefault_shield\t{}\ntheme\t{}\n",
         s.search_engine.replace(['\t', '\r', '\n'], ""),
         s.home_url.replace(['\t', '\r', '\n'], ""),
         u8::from(s.default_shield),
+        s.theme.replace(['\t', '\r', '\n'], ""),
     )
 }
 
@@ -240,6 +247,9 @@ pub fn deserialize_settings(raw: &str) -> BrowserSettings {
             }
             "default_shield" => {
                 s.default_shield = val != "0" && !val.eq_ignore_ascii_case("false");
+            }
+            "theme" if matches!(val, "light" | "dark") => {
+                s.theme = val.to_string();
             }
             _ => {}
         }
@@ -659,6 +669,7 @@ impl BrowserState {
                 scroll_y: 0,
                 focused_input: None,
                 input_values: HashMap::new(),
+                input_cursor: 0,
                 zoom_percent: 100,
                 find_open: false,
                 find_query: String::new(),
@@ -685,6 +696,7 @@ impl BrowserState {
             settings: BrowserSettings::default(),
             settings_file: None,
             download_notice: None,
+            site_info_open: false,
         };
         state.persist_cookies();
         state.open_request(initial_address, None, false);
@@ -749,8 +761,39 @@ impl BrowserState {
         }
     }
 
+    pub fn is_dark_theme(&self) -> bool {
+        self.settings.theme == "dark"
+    }
+
+    fn normalize_theme(theme: &str) -> String {
+        if matches!(theme.trim().to_ascii_lowercase().as_str(), "dark" | "koyu") {
+            "dark"
+        } else {
+            "light"
+        }
+        .to_string()
+    }
+
+    pub fn set_theme(&mut self, theme: &str) {
+        self.settings.theme = Self::normalize_theme(theme);
+        self.persist_settings();
+    }
+
     /// Tarayıcı ayarlarını günceller, Anka Kalkan varsayılanını uygular ve `settings.tsv` dosyasına kaydeder.
+    #[cfg(test)]
     pub fn update_settings(&mut self, search_engine: &str, home_url: &str, default_shield: bool) {
+        let cur_theme = self.settings.theme.clone();
+        self.update_settings_with_theme(search_engine, home_url, default_shield, &cur_theme);
+    }
+
+    /// Tarayıcı ayarlarını tema seçimiyle birlikte günceller ve `settings.tsv` dosyasına kaydeder.
+    pub fn update_settings_with_theme(
+        &mut self,
+        search_engine: &str,
+        home_url: &str,
+        default_shield: bool,
+        theme: &str,
+    ) {
         let norm_engine = match search_engine.trim().to_ascii_lowercase().as_str() {
             "wikipedia_tr" | "wikipedia" | "vikipedi" => "wikipedia_tr",
             "google" => "google",
@@ -763,10 +806,12 @@ impl BrowserState {
         } else {
             normalize_address(trimmed_home)
         };
+        let norm_theme = Self::normalize_theme(theme);
         self.settings = BrowserSettings {
             search_engine: norm_engine,
             home_url: norm_home,
             default_shield,
+            theme: norm_theme,
         };
         self.shield_enabled = default_shield;
         self.persist_settings();
@@ -1130,6 +1175,40 @@ impl BrowserState {
         }
     }
 
+    pub fn toggle_site_info(&mut self) -> bool {
+        self.site_info_open = !self.site_info_open;
+        self.site_info_open
+    }
+
+    pub fn close_site_info(&mut self) {
+        self.site_info_open = false;
+    }
+
+    pub fn is_site_info_open(&self) -> bool {
+        self.site_info_open
+    }
+
+    /// Adres çubuğu güvenlik rozetine tıklandığında gösterilen sayfa/bağlantı/kalkan bilgi özetini üretir.
+    pub fn site_info_summary(&self) -> String {
+        let (_, kind) = self.security_badge();
+        let conn = match kind {
+            "safe" => "Baglanti: HTTPS / TLS sifreli",
+            "local" => "Baglanti: Anka Dahili / Yerel Sayfa",
+            _ => "Baglanti: UYARI — Sifresiz HTTP (SSL yok)",
+        };
+        let status = self.active().page.status_code;
+        let shield_txt = if self.shield_enabled {
+            format!("Acik ({} engellendi)", self.active().page.shield_blocked)
+        } else {
+            "Kapali".to_string()
+        };
+        let tema_txt = if self.is_dark_theme() { "Koyu" } else { "Acik" };
+        let cookies_n = self.cookies.count();
+        format!(
+            "{conn} | HTTP {status} | Kalkan: {shield_txt} | Cerezler: {cookies_n} | Tema: {tema_txt}"
+        )
+    }
+
     /// Adres çubuğuna yazılan sorgu için yer imleri, geçmiş ve dahili sayfalardan otomatik tamamlama önerileri üretir.
     pub fn omnibox_suggestions(
         &self,
@@ -1186,6 +1265,23 @@ impl BrowserState {
 
     pub fn focused_input(&self) -> Option<&str> {
         self.active().focused_input.as_deref()
+    }
+
+    pub fn input_cursor(&self) -> usize {
+        self.active().input_cursor
+    }
+
+    /// Odaklı `<input>` / `<textarea>` metninin belirtilen karakter konumuna `|` imlecini yerleştirir.
+    pub fn format_focused_with_caret(visible: &str, cursor_chars: usize) -> String {
+        let byte_idx = visible
+            .char_indices()
+            .nth(cursor_chars)
+            .map_or(visible.len(), |(idx, _)| idx);
+        let mut out = String::with_capacity(visible.len() + 1);
+        out.push_str(&visible[..byte_idx]);
+        out.push('|');
+        out.push_str(&visible[byte_idx..]);
+        out
     }
 
     pub fn focused_is_multiline(&self) -> bool {
@@ -1268,8 +1364,8 @@ impl BrowserState {
     pub fn window_title(&self) -> String {
         let tab_info = format!("[Sekme {}/{}]", self.active_tab + 1, self.tabs.len());
         match &self.active().page.page_title {
-            Some(t) => format!("{t} {tab_info} — Anka Browser v0.4.4"),
-            None => format!("Anka Browser v0.4.4 {tab_info} — Telek Engine"),
+            Some(t) => format!("{t} {tab_info} — Anka Browser v0.4.5"),
+            None => format!("Anka Browser v0.4.5 {tab_info} — Telek Engine"),
         }
     }
 
@@ -1296,7 +1392,8 @@ impl BrowserState {
     pub fn tab_has_favicon(&self, index: usize) -> bool {
         self.tabs
             .get(index)
-            .is_some_and(|tab| tab.page.favicon_href.is_some())
+            .and_then(|tab| tab.page.favicon_href.as_deref())
+            .is_some_and(|h| h != "anka://rozet")
     }
 
     pub fn tab_favicon_badge(&self, index: usize) -> String {
@@ -1309,6 +1406,17 @@ impl BrowserState {
         if let Ok(parsed) = Url::parse(&tab.current_url) {
             if parsed.scheme == "file" {
                 return "[F]".to_string();
+            }
+            if parsed.host == "anka.local" {
+                return match parsed.path.as_str() {
+                    "/hosgeldiniz" | "/" => "⌂".to_string(),
+                    "/ayarlar" | "/ayarlar-kaydet" | "/ayarlar-sifirla" => "⚙".to_string(),
+                    "/yer-imleri" => "★".to_string(),
+                    "/gecmis" => "◷".to_string(),
+                    "/indirilenler" => "↓".to_string(),
+                    "/gelistirici" => "⟨⟩".to_string(),
+                    _ => "A".to_string(),
+                };
             }
             if let Some(ch) = parsed
                 .host
@@ -1369,6 +1477,7 @@ impl BrowserState {
             scroll_y: 0,
             focused_input: None,
             input_values: HashMap::new(),
+            input_cursor: 0,
             zoom_percent: 100,
             find_open: false,
             find_query: String::new(),
@@ -1911,10 +2020,16 @@ impl BrowserState {
     fn build_settings_http_response(&self, banner: Option<&str>) -> String {
         let safe_engine = html_escape(&self.settings.search_engine);
         let safe_home = html_escape(&self.settings.home_url);
+        let safe_theme = html_escape(&self.settings.theme);
         let shield_text = if self.settings.default_shield {
             "acik"
         } else {
             "kapali"
+        };
+        let theme_label = if self.is_dark_theme() {
+            "Koyu Tema (Dark)"
+        } else {
+            "Acik Tema (Light)"
         };
         let settings_path_str = self
             .settings_file
@@ -1934,18 +2049,24 @@ impl BrowserState {
                 )
             })
             .unwrap_or_default();
+        let (body_bg, txt_col, card_bg, h1_bg, h1_fg) = if self.is_dark_theme() {
+            ("#0f172a", "#e2e8f0", "#1e293b", "#1e293b", "#60a5fa")
+        } else {
+            ("#f8fafc", "#1e293b", "#ecfdf5", "#eff6ff", "#1e40af")
+        };
 
         format!(
             concat!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
                 "<html><head><title>Anka Ayarlar</title><style>",
-                ":root {{ --ayar-vurgu: #1e40af; --ayar-arka: #eff6ff; }}",
+                ":root {{ --ayar-vurgu: {}; --ayar-arka: {}; --sayfa-arka: {}; --yazi: {}; --kart-arka: {}; }}",
+                "body {{ background-color: var(--sayfa-arka); color: var(--yazi); font-family: sans-serif; padding: 14px; }}",
                 "h1 {{ color: var(--ayar-vurgu); background-color: var(--ayar-arka); border: 1px solid #93c5fd; border-radius: 8px; padding: 8px; font-size: 26px; }}",
-                "h2 {{ color: #0f766e; font-size: 19px; }}",
-                "p {{ color: #1e293b; font-size: 15px; }}",
+                "h2 {{ color: #0d9488; font-size: 19px; }}",
+                "p {{ color: var(--yazi); font-size: 15px; }}",
                 ".pill {{ color: #1e40af; background-color: #dbeafe; border: 1px solid #93c5fd; border-radius: 6px; font-size: 14px; text-decoration: none; }}",
                 ".cikis {{ color: #ffffff; background-color: #dc2626; border: 1px solid #b91c1c; border-radius: 6px; font-size: 14px; text-decoration: none; }}",
-                ".kart {{ color: #065f46; background-color: #ecfdf5; border-left: 4px solid #10b981; border-radius: 8px; padding: 8px; font-size: 15px; }}",
+                ".kart {{ color: var(--yazi); background-color: var(--kart-arka); border-left: 4px solid #10b981; border-radius: 8px; padding: 8px; font-size: 15px; }}",
                 "#duyuru {{ color: #065f46; background-color: #d1fae5; border-left: 4px solid #059669; border-radius: 8px; padding: 8px; font-size: 15px; }}",
                 "</style></head><body>",
                 "<h1>Anka Browser — Yerlesik Ayarlar</h1>",
@@ -1960,15 +2081,18 @@ impl BrowserState {
                 "<p>Aktif Arama Motoru: {} ({})</p>",
                 "<p>Ana Sayfa ve Yeni Sekme Adresi: {}</p>",
                 "<p>Varsayilan Anka Kalkan: {}</p>",
+                "<p>Arayuz Temasi: {} ({})</p>",
                 "<p>Kalici Dosya: {}</p>",
                 "</div>",
-                "<h2>Hizli Arama Motoru Secimi (Adres Cubugu Aramasi Icin)</h2>",
+                "<h2>Hizli Tercihler (Arama Motoru, Kalkan &amp; Tema)</h2>",
                 "<nav>",
                 "<a class=\"pill\" href=\"http://anka.local/ayarlar-kaydet?motor=duckduckgo\">DuckDuckGo</a>",
                 "<a class=\"pill\" href=\"http://anka.local/ayarlar-kaydet?motor=wikipedia_tr\">Vikipedi Turkce</a>",
                 "<a class=\"pill\" href=\"http://anka.local/ayarlar-kaydet?motor=google\">Google</a>",
-                "<a class=\"pill\" href=\"http://anka.local/ayarlar-kaydet?kalkan=1\">Kalkan Varsayilan: Acik</a>",
-                "<a class=\"pill\" href=\"http://anka.local/ayarlar-kaydet?kalkan=0\">Kalkan Varsayilan: Kapali</a>",
+                "<a class=\"pill\" href=\"http://anka.local/ayarlar-kaydet?kalkan=1\">Kalkan: Acik</a>",
+                "<a class=\"pill\" href=\"http://anka.local/ayarlar-kaydet?kalkan=0\">Kalkan: Kapali</a>",
+                "<a class=\"pill\" href=\"http://anka.local/ayarlar-kaydet?tema=light\">Tema: Acik</a>",
+                "<a class=\"pill\" href=\"http://anka.local/ayarlar-kaydet?tema=dark\">Tema: Koyu</a>",
                 "</nav>",
                 "<h2>Ozel Ayar Formu (Degistir &amp; Kaydet)</h2>",
                 "<form action=\"http://anka.local/ayarlar-kaydet\">",
@@ -1978,19 +2102,29 @@ impl BrowserState {
                 "<input type=\"text\" name=\"home_url\" value=\"{}\" placeholder=\"http://anka.local/hosgeldiniz\">",
                 "<p>Varsayilan Anka Kalkan (acik | kapali):</p>",
                 "<input type=\"text\" name=\"kalkan\" value=\"{}\" placeholder=\"acik | kapali\">",
+                "<p>Chrome Arayuz Temasi (light | dark):</p>",
+                "<input type=\"text\" name=\"tema\" value=\"{}\" placeholder=\"light | dark\">",
                 "<input type=\"submit\" value=\"Ayarlari Kaydet\">",
                 "</form>",
                 "</body></html>"
             ),
+            h1_fg,
+            h1_bg,
+            body_bg,
+            txt_col,
+            card_bg,
             banner_html,
             engine_label,
             safe_engine,
             safe_home,
             shield_text,
+            theme_label,
+            safe_theme,
             settings_path_str,
             safe_engine,
             safe_home,
-            shield_text
+            shield_text,
+            safe_theme
         )
     }
 
@@ -2150,6 +2284,9 @@ impl BrowserState {
             let has_kalkan = q
                 .split('&')
                 .any(|kv| kv.split_once('=').is_some_and(|(k, _)| k == "kalkan"));
+            let has_tema = q
+                .split('&')
+                .any(|kv| kv.split_once('=').is_some_and(|(k, _)| k == "tema"));
             let motor = if has_motor {
                 extract_form_field(q, "motor")
             } else {
@@ -2166,7 +2303,16 @@ impl BrowserState {
             } else {
                 self.settings.default_shield
             };
-            self.update_settings(&motor, &home, kalkan);
+            if has_tema && !has_motor && !has_home && !has_kalkan {
+                self.set_theme(&extract_form_field(q, "tema"));
+            } else {
+                let tema = if has_tema {
+                    extract_form_field(q, "tema")
+                } else {
+                    self.settings.theme.clone()
+                };
+                self.update_settings_with_theme(&motor, &home, kalkan, &tema);
+            }
             let shield_now = self.shield_enabled;
             let raw_http = self.build_settings_http_response(Some(
                 "Ayarlar kaydedildi ve settings.tsv dosyasina islendi!",
@@ -2175,7 +2321,12 @@ impl BrowserState {
                 .worker
                 .load_html(&clean_url, &raw_http, viewport_w, shield_now)
         } else if clean_url == "http://anka.local/ayarlar-sifirla" {
-            self.update_settings("duckduckgo", "http://anka.local/hosgeldiniz", true);
+            self.update_settings_with_theme(
+                "duckduckgo",
+                "http://anka.local/hosgeldiniz",
+                true,
+                "light",
+            );
             let shield_now = self.shield_enabled;
             let raw_http = self.build_settings_http_response(Some(
                 "Tum tarayici ayarlari varsayilan degerlere sifirlandi.",
@@ -2197,6 +2348,7 @@ impl BrowserState {
         let loaded_title = loaded.page_title.clone();
         let loaded_crashed = loaded.crashed;
 
+        self.site_info_open = false;
         {
             let tab = self.active_mut();
             tab.current_url = clean_url.clone();
@@ -2204,6 +2356,7 @@ impl BrowserState {
             tab.scroll_y = 0;
             tab.focused_input = None;
             tab.input_values.clear();
+            tab.input_cursor = 0;
             tab.find_open = false;
             tab.find_query.clear();
             tab.find_matches.clear();
@@ -2586,11 +2739,16 @@ impl BrowserState {
         }
     }
 
+    fn char_pos_to_byte(s: &str, char_pos: usize) -> usize {
+        s.char_indices().nth(char_pos).map_or(s.len(), |(b, _)| b)
+    }
+
     fn dispatch_text_edit_with_events(
         &mut self,
         name: &str,
         key_name: &str,
         candidate_val: String,
+        new_cursor: usize,
     ) {
         let (has_onkey, has_oninput) = self
             .active()
@@ -2615,15 +2773,18 @@ impl BrowserState {
             };
             self.sync_snapshot_storage(&snap);
             if !snap.event_prevented {
-                self.active_mut()
-                    .input_values
-                    .insert(name.to_string(), candidate_val);
+                let tab = self.active_mut();
+                tab.input_values.insert(name.to_string(), candidate_val);
+                tab.input_cursor = new_cursor;
             }
             return;
         }
-        self.active_mut()
-            .input_values
-            .insert(name.to_string(), candidate_val.clone());
+        {
+            let tab = self.active_mut();
+            tab.input_values
+                .insert(name.to_string(), candidate_val.clone());
+            tab.input_cursor = new_cursor;
+        }
         if has_oninput {
             let vw = self.viewport_width;
             let snap = {
@@ -2636,7 +2797,7 @@ impl BrowserState {
         }
     }
 
-    /// Odaklı bir `<input>` kutusuna tek bir karakter yazar.
+    /// Odaklı bir `<input>` kutusuna imleç konumundan tek bir karakter ekler.
     pub fn type_char(&mut self, ch: char) -> bool {
         let Some(name) = self.active().focused_input.clone() else {
             return false;
@@ -2647,17 +2808,19 @@ impl BrowserState {
             .get(&name)
             .cloned()
             .unwrap_or_default();
-        candidate.push(ch);
+        let pos = self.active().input_cursor.min(candidate.chars().count());
+        let byte_idx = Self::char_pos_to_byte(&candidate, pos);
+        candidate.insert(byte_idx, ch);
         let key_name = if ch == '\n' {
             "Enter".to_string()
         } else {
             ch.to_string()
         };
-        self.dispatch_text_edit_with_events(&name, &key_name, candidate);
+        self.dispatch_text_edit_with_events(&name, &key_name, candidate, pos + 1);
         true
     }
 
-    /// Odaklı `<input>` kutusundan son karakteri siler (`Backspace`).
+    /// Odaklı `<input>` kutusunda imleçten önceki karakteri siler (`Backspace`).
     pub fn backspace_input(&mut self) -> bool {
         let Some(name) = self.active().focused_input.clone() else {
             return false;
@@ -2668,8 +2831,93 @@ impl BrowserState {
             .get(&name)
             .cloned()
             .unwrap_or_default();
-        candidate.pop();
-        self.dispatch_text_edit_with_events(&name, "Backspace", candidate);
+        let pos = self.active().input_cursor.min(candidate.chars().count());
+        let new_cursor = if pos > 0 {
+            let start = Self::char_pos_to_byte(&candidate, pos - 1);
+            let end = Self::char_pos_to_byte(&candidate, pos);
+            candidate.replace_range(start..end, "");
+            pos - 1
+        } else {
+            0
+        };
+        self.dispatch_text_edit_with_events(&name, "Backspace", candidate, new_cursor);
+        true
+    }
+
+    /// Odaklı `<input>` kutusunda imleçten sonraki karakteri siler (`Delete`).
+    pub fn delete_input_char(&mut self) -> bool {
+        let Some(name) = self.active().focused_input.clone() else {
+            return false;
+        };
+        let mut candidate = self
+            .active()
+            .input_values
+            .get(&name)
+            .cloned()
+            .unwrap_or_default();
+        let char_len = candidate.chars().count();
+        let pos = self.active().input_cursor.min(char_len);
+        if pos < char_len {
+            let start = Self::char_pos_to_byte(&candidate, pos);
+            let end = Self::char_pos_to_byte(&candidate, pos + 1);
+            candidate.replace_range(start..end, "");
+        }
+        self.dispatch_text_edit_with_events(&name, "Delete", candidate, pos);
+        true
+    }
+
+    /// Odaklı `<input>` / `<textarea>` imlecini bir karakter sola taşır (`Left`).
+    pub fn move_input_cursor_left(&mut self) -> bool {
+        let Some(name) = self.active().focused_input.clone() else {
+            return false;
+        };
+        let len = self
+            .active()
+            .input_values
+            .get(&name)
+            .map_or(0, |v| v.chars().count());
+        let tab = self.active_mut();
+        let clamped = tab.input_cursor.min(len);
+        tab.input_cursor = clamped.saturating_sub(1);
+        true
+    }
+
+    /// Odaklı `<input>` / `<textarea>` imlecini bir karakter sağa taşır (`Right`).
+    pub fn move_input_cursor_right(&mut self) -> bool {
+        let Some(name) = self.active().focused_input.clone() else {
+            return false;
+        };
+        let len = self
+            .active()
+            .input_values
+            .get(&name)
+            .map_or(0, |v| v.chars().count());
+        let tab = self.active_mut();
+        let clamped = tab.input_cursor.min(len);
+        tab.input_cursor = (clamped + 1).min(len);
+        true
+    }
+
+    /// Odaklı `<input>` / `<textarea>` imlecini başa alır (`Home`).
+    pub fn move_input_cursor_home(&mut self) -> bool {
+        if self.active().focused_input.is_none() {
+            return false;
+        }
+        self.active_mut().input_cursor = 0;
+        true
+    }
+
+    /// Odaklı `<input>` / `<textarea>` imlecini sona taşır (`End`).
+    pub fn move_input_cursor_end(&mut self) -> bool {
+        let Some(name) = self.active().focused_input.clone() else {
+            return false;
+        };
+        let len = self
+            .active()
+            .input_values
+            .get(&name)
+            .map_or(0, |v| v.chars().count());
+        self.active_mut().input_cursor = len;
         true
     }
 
@@ -2713,13 +2961,23 @@ impl BrowserState {
             }
         };
 
-        self.active_mut().focused_input = Some(names[next_idx].clone());
+        let target_name = names[next_idx].clone();
+        let len = self
+            .active()
+            .input_values
+            .get(&target_name)
+            .map_or(0, |v| v.chars().count());
+        let tab = self.active_mut();
+        tab.focused_input = Some(target_name);
+        tab.input_cursor = len;
         true
     }
 
     /// Odaktaki `<input>` seçimini temizler (`Escape`).
     pub fn blur_input(&mut self) -> bool {
-        self.active_mut().focused_input.take().is_some()
+        let tab = self.active_mut();
+        tab.input_cursor = 0;
+        tab.focused_input.take().is_some()
     }
 
     fn collect_form_field_pairs(&self, action: &str) -> Vec<(String, String)> {
@@ -3043,12 +3301,21 @@ impl BrowserState {
             if let Some(init) = initial_val {
                 tab.input_values.entry(input_name.clone()).or_insert(init);
             }
+            let len = tab
+                .input_values
+                .get(&input_name)
+                .map_or(0, |v| v.chars().count());
             tab.focused_input = Some(input_name);
+            tab.input_cursor = len;
             return ClickAction::Redraw;
         }
 
         // Input dışına tıklandıysa klavye odağını kaldır
-        self.active_mut().focused_input = None;
+        {
+            let tab = self.active_mut();
+            tab.focused_input = None;
+            tab.input_cursor = 0;
+        }
 
         if let Some(js_code) = found_onclick {
             let vw = self.viewport_width;
@@ -3435,7 +3702,7 @@ mod tests {
             state
                 .display_list()
                 .iter()
-                .any(|b| b.text.contains("Anka JS v0.4.4 baslatildi"))
+                .any(|b| b.text.contains("Anka JS v0.4.5 baslatildi"))
         );
 
         // view-source: sayfanin ham HTML kaynağını satır numaralarıyla göstermeli:
@@ -3975,15 +4242,15 @@ mod tests {
     #[test]
     fn test_v041_ozellik_vitrin_ve_svg_hover_kontrol() {
         let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 900);
-        assert!(state.window_title().contains("Anka Browser v0.4.4"));
+        assert!(state.window_title().contains("Anka Browser v0.4.5"));
 
-        // `fetch("http://anka.local/durum-json")` + `JSON.parse` + `for` dongusu calismis olmali:
+        // `fetch("http://anka.local/durum-json")` + `res.json()` + `forEach` calismis olmali:
         assert!(state.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.4.4") && c.text.contains("CSS Tablo+SVG Path")
+            c.text.contains("Telek v0.4.5") && c.text.contains("CSS Tablo+SVG Path")
         }));
 
         // `[data-rol="rozet"]`, gradient, monospace ve `<svg>` bulunmali:
-        assert!(state.display_list().iter().any(|c| c.text == "v0.4.4"));
+        assert!(state.display_list().iter().any(|c| c.text == "v0.4.5"));
         assert!(state.display_list().iter().any(|c| c.bg_gradient.is_some()));
         assert!(
             state
@@ -4596,6 +4863,98 @@ mod tests {
         // `navigate_omnibox` calismali ve gecmis dosyasi temizlenmeli:
         reloaded.navigate_omnibox("http://anka.local/hosgeldiniz", true);
         assert_eq!(reloaded.current_url(), "http://anka.local/hosgeldiniz");
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_v045_tema_site_bilgisi_imlec_ok_tuslari_ve_fetch_status() {
+        let test_dir = std::env::temp_dir().join("anka-v045-full-test");
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let settings_path = test_dir.join("settings.tsv");
+
+        let mut st = BrowserState::with_settings_path(
+            "http://anka.local/ayarlar",
+            900,
+            Some(settings_path.clone()),
+        );
+        assert!(!st.is_dark_theme());
+        assert_eq!(st.tab_favicon_badge(0), "⚙");
+
+        // 1. Koyu tema secimi settings.tsv uzerinde kalici olmali ve varsayilana sifirlanabilmeli:
+        st.navigate("http://anka.local/ayarlar-kaydet?tema=dark", true);
+        assert!(st.is_dark_theme());
+        let st_reloaded = BrowserState::with_settings_path(
+            "http://anka.local/hosgeldiniz",
+            900,
+            Some(settings_path.clone()),
+        );
+        assert!(st_reloaded.is_dark_theme());
+        assert_eq!(st_reloaded.tab_favicon_badge(0), "⌂");
+        assert!(st_reloaded.site_info_summary().contains("Tema: Koyu"));
+        assert!(st_reloaded.display_list().iter().any(|c| {
+            c.text.contains("Telek v0.4.5 (HTTP 200)")
+        }));
+
+        st.navigate("http://anka.local/ayarlar-sifirla", true);
+        assert!(!st.is_dark_theme());
+
+        // 2. Site bilgi ozeti cubugu acilip kapanmali ve sayfa degisince kapanmali:
+        assert!(!st.is_site_info_open());
+        assert!(st.toggle_site_info());
+        assert!(st.site_info_summary().contains("Anka Dahili / Yerel Sayfa"));
+        assert!(st.site_info_summary().contains("Tema: Acik"));
+        st.close_site_info();
+        assert!(!st.is_site_info_open());
+        st.toggle_site_info();
+        st.navigate("http://anka.local/yer-imleri", true);
+        assert!(!st.is_site_info_open());
+        assert_eq!(st.tab_favicon_badge(0), "★");
+
+        // 3. Metin girisi imlec navigasyonu (Left/Right/Home/End/Delete + UTF-8 carets):
+        let edit_html = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+            "<html><body><input id=\"kutu\" name=\"kutu\" type=\"text\" value=\"aç\"></body></html>"
+        );
+        let snap = st.active_mut().worker.load_html(
+            "http://anka.local/v045-cursor",
+            edit_html,
+            900,
+            true,
+        );
+        st.active_mut().current_url = "http://anka.local/v045-cursor".to_string();
+        st.active_mut().page = snap;
+
+        let inp = st
+            .display_list()
+            .iter()
+            .find(|c| c.input_name.as_deref() == Some("kutu"))
+            .unwrap()
+            .clone();
+        assert_eq!(
+            st.click_at(inp.x as i32 + 10, inp.y as i32 + 8),
+            ClickAction::Redraw
+        );
+        assert_eq!(st.input_cursor(), 2);
+        assert!(st.move_input_cursor_left());
+        assert_eq!(st.input_cursor(), 1);
+        assert!(st.type_char('ğ'));
+        assert_eq!(st.input_value("kutu"), Some("ağç"));
+        assert_eq!(st.input_cursor(), 2);
+        assert!(st.move_input_cursor_right());
+        assert_eq!(st.input_cursor(), 3);
+        assert_eq!(
+            BrowserState::format_focused_with_caret("ağç", 2),
+            "ağ|ç"
+        );
+        assert!(st.move_input_cursor_home());
+        assert_eq!(st.input_cursor(), 0);
+        assert!(st.delete_input_char());
+        assert_eq!(st.input_value("kutu"), Some("ğç"));
+        assert!(st.move_input_cursor_end());
+        assert!(st.backspace_input());
+        assert_eq!(st.input_value("kutu"), Some("ğ"));
+
         let _ = std::fs::remove_dir_all(&test_dir);
     }
 }

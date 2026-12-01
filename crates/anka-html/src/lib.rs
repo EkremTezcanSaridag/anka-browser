@@ -250,6 +250,37 @@ impl DomNode {
         None
     }
 
+    /// Basit CSS seçiciyle (`#id`, `.class`, `tag`, `tag.class`) eşleşen tüm öğeler için kararlı DOM referansları üretir (`document.querySelectorAll`).
+    pub fn collect_selector_refs(
+        &mut self,
+        selector: &str,
+        counter: &mut usize,
+        out: &mut Vec<String>,
+    ) {
+        let sel = selector.trim();
+        if sel.is_empty() {
+            return;
+        }
+        if self.matches_simple_selector(sel) {
+            if let Some(id) = self.get_attribute("id").filter(|v| !v.trim().is_empty()) {
+                out.push(id.trim().to_string());
+            } else if let Some(qref) = self
+                .get_attribute("data-anka-qsa")
+                .filter(|v| !v.trim().is_empty())
+            {
+                out.push(format!("qsa:{qref}"));
+            } else {
+                *counter += 1;
+                let qid = format!("_qsa_{counter}");
+                self.set_attribute("data-anka-qsa", &qid);
+                out.push(format!("qsa:{qid}"));
+            }
+        }
+        for child in &mut self.children {
+            child.collect_selector_refs(sel, counter, out);
+        }
+    }
+
     /// Belirli özelliğe sahip ilk eşleşen alt düğümü DOM ağacından siler (`element.remove()`).
     pub fn remove_by_attr(&mut self, attr_name: &str, attr_val: &str) -> bool {
         if let Some(idx) = self.children.iter().position(|c| {

@@ -18,6 +18,13 @@ pub enum JsValue {
     Object(BTreeMap<String, JsValue>),
     /// `document.getElementById("sayac")` çağrısından dönen canlı DOM öğesi referansı!
     ElementRef(String),
+    /// `fetch(url).then(res => ...)` callback'ine geçirilen, hem metin hem de `.status`/`.ok`/`.text()`/`.json()` sunan yanıt!
+    FetchResponse {
+        body: String,
+        status: u16,
+        status_text: String,
+        ok: bool,
+    },
     Undefined,
 }
 
@@ -42,6 +49,7 @@ impl JsValue {
                 .join(","),
             JsValue::Object(_) => "[object Object]".to_string(),
             JsValue::ElementRef(id) => format!("[Element #{id}]"),
+            JsValue::FetchResponse { body, .. } => body.clone(),
             JsValue::Undefined => "undefined".to_string(),
         }
     }
@@ -52,7 +60,10 @@ impl JsValue {
             JsValue::Bool(b) => *b,
             JsValue::Number(n) => *n != 0.0 && !n.is_nan(),
             JsValue::Str(s) => !s.is_empty(),
-            JsValue::Array(_) | JsValue::Object(_) | JsValue::ElementRef(_) => true,
+            JsValue::Array(_)
+            | JsValue::Object(_)
+            | JsValue::ElementRef(_)
+            | JsValue::FetchResponse { .. } => true,
             JsValue::Null | JsValue::Undefined => false,
         }
     }
@@ -64,6 +75,7 @@ impl JsValue {
             JsValue::Bool(true) => 1.0,
             JsValue::Bool(false) => 0.0,
             JsValue::Str(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+            JsValue::FetchResponse { body, .. } => body.trim().parse::<f64>().unwrap_or(0.0),
             JsValue::Array(items) if items.is_empty() => 0.0,
             JsValue::Array(items) if items.len() == 1 => items[0].to_number(),
             JsValue::Array(_)
@@ -1135,12 +1147,28 @@ impl JsRuntime {
             return Some(if is_qs { format!("qs:{s}") } else { s });
         }
 
-        // 2. Daha önce `let kutu = document.getElementById("...");` ile saklanmış değişken
-        if let Some(Token::Ident(var_name)) = tokens.get(*pos)
-            && let Some(JsValue::ElementRef(id)) = self.variables.get(var_name).cloned()
-        {
-            *pos += 1;
-            return Some(id);
+        // 2. Daha önce `let kutu = document.getElementById("...");` veya `liste[i]` ile seçilen öğe
+        if let Some(Token::Ident(var_name)) = tokens.get(*pos).cloned() {
+            if let Some(JsValue::ElementRef(id)) = self.variables.get(&var_name).cloned() {
+                *pos += 1;
+                return Some(id);
+            }
+            if matches!(tokens.get(*pos + 1), Some(Token::LBracket))
+                && let Some(JsValue::Array(items)) = self.variables.get(&var_name).cloned()
+            {
+                *pos += 2;
+                let idx_val = self.eval_expr(tokens, pos, dom, steps);
+                if matches!(tokens.get(*pos), Some(Token::RBracket)) {
+                    *pos += 1;
+                }
+                let idx = idx_val.to_number();
+                if idx >= 0.0
+                    && let Some(JsValue::ElementRef(id)) = items.get(idx as usize)
+                {
+                    return Some(id.clone());
+                }
+                return None;
+            }
         }
 
         None
@@ -1361,10 +1389,88 @@ impl JsRuntime {
                         val = JsValue::Str(joined);
                         continue;
                     }
+                    JsValue::Array(items) if prop == "forEach" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let cb_code = args.first().map_or_else(String::new, JsValue::to_js_string);
+                        let items_owned = items.clone();
+                        for (idx, item) in items_owned.into_iter().enumerate() {
+                            if !cb_code.trim().is_empty() {
+                                self.invoke_callback(
+                                    &cb_code,
+                                    vec![item, JsValue::Number(idx as f64)],
+                                    dom,
+                                );
+                            }
+                        }
+                        val = JsValue::Undefined;
+                        continue;
+                    }
                     JsValue::Str(s) if prop == "length" && !matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
                         *pos += 2;
                         val = JsValue::Number(s.chars().count() as f64);
                         continue;
+                    }
+                    JsValue::FetchResponse {
+                        body,
+                        status,
+                        status_text,
+                        ok,
+                    } => match prop.as_str() {
+                        "status" if !matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                            let st = *status;
+                            *pos += 2;
+                            val = JsValue::Number(f64::from(st));
+                            continue;
+                        }
+                        "ok" if !matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                            let is_ok = *ok;
+                            *pos += 2;
+                            val = JsValue::Bool(is_ok);
+                            continue;
+                        }
+                        "statusText" if !matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                            let st_txt = status_text.clone();
+                            *pos += 2;
+                            val = JsValue::Str(st_txt);
+                            continue;
+                        }
+                        "body" if !matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                            let b = body.clone();
+                            *pos += 2;
+                            val = JsValue::Str(b);
+                            continue;
+                        }
+                        "length" if !matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                            let n = body.chars().count();
+                            *pos += 2;
+                            val = JsValue::Number(n as f64);
+                            continue;
+                        }
+                        "text" if matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                            let b = body.clone();
+                            *pos += 3;
+                            let _ = self.parse_call_args(tokens, pos, dom, steps);
+                            val = JsValue::Str(b);
+                            continue;
+                        }
+                        "json" if matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                            let b = body.clone();
+                            *pos += 3;
+                            let _ = self.parse_call_args(tokens, pos, dom, steps);
+                            val = parse_json_str(&b).unwrap_or(JsValue::Undefined);
+                            continue;
+                        }
+                        _ => {}
+                    },
+                    JsValue::ElementRef(target_ref) => {
+                        let ref_id = target_ref.clone();
+                        if let Some(res) =
+                            self.eval_element_member_call(dom, &ref_id, tokens, pos, steps)
+                        {
+                            val = res;
+                            continue;
+                        }
                     }
                     JsValue::Object(map) => {
                         *pos += 2;
@@ -1564,6 +1670,18 @@ impl JsRuntime {
                                 return member_val;
                             }
                             return JsValue::ElementRef(target_ref);
+                        }
+                        if prop == "querySelectorAll"
+                            && matches!(tokens.get(*pos), Some(Token::LParen))
+                        {
+                            *pos += 1;
+                            let args = self.parse_call_args(tokens, pos, dom, steps);
+                            let raw_arg = args.first().map_or_else(String::new, JsValue::to_js_string);
+                            let mut refs = Vec::new();
+                            dom.collect_selector_refs(&raw_arg, &mut self.next_created_id, &mut refs);
+                            return JsValue::Array(
+                                refs.into_iter().map(JsValue::ElementRef).collect(),
+                            );
                         }
                         if prop == "createElement"
                             && matches!(tokens.get(*pos), Some(Token::LParen))
@@ -1875,6 +1993,8 @@ impl JsRuntime {
                         }
                     } else if let Some(sel) = target_id.strip_prefix("qs:") {
                         dom.remove_by_selector(sel);
+                    } else if let Some(qsa) = target_id.strip_prefix("qsa:") {
+                        dom.remove_by_attr("data-anka-qsa", qsa);
                     } else {
                         dom.remove_by_selector(&format!("#{target_id}"));
                     }
@@ -2089,6 +2209,8 @@ impl JsRuntime {
 fn resolve_dom_node<'a>(dom: &'a mut DomNode, ref_str: &str) -> Option<&'a mut DomNode> {
     if let Some(selector) = ref_str.strip_prefix("qs:") {
         dom.find_by_selector_mut(selector)
+    } else if let Some(qsa_id) = ref_str.strip_prefix("qsa:") {
+        dom.find_by_attr_mut("data-anka-qsa", qsa_id)
     } else {
         dom.find_by_id_mut(ref_str)
     }
@@ -2380,6 +2502,7 @@ pub fn stringify_js_value(val: &JsValue) -> String {
             }
         }
         JsValue::Str(s) => format!("\"{}\"", escape_json_str(s)),
+        JsValue::FetchResponse { body, .. } => format!("\"{}\"", escape_json_str(body)),
         JsValue::Bool(b) => b.to_string(),
         JsValue::Null | JsValue::Undefined | JsValue::ElementRef(_) => "null".to_string(),
         JsValue::Array(items) => {
@@ -2889,5 +3012,57 @@ mod tests {
         let cikti = dom.find_by_id_mut("cikti").unwrap();
         assert_eq!(cikti.get_text(), "SUBMIT:Anka");
         assert_eq!(cikti.get_attribute("data-submit"), Some("durdu"));
+    }
+
+    #[test]
+    fn test_v045_query_selector_all_foreach_ve_fetch_status_ok_json() {
+        let mut dom = parse_html(concat!(
+            "<body>",
+            "<ul><li class=\"madde\">A</li><li class=\"madde\">B</li><li class=\"madde\">C</li></ul>",
+            "<p id=\"sayac_qsa\"></p>",
+            "<p id=\"api_ozet\"></p>",
+            "</body>"
+        ));
+        let mut js = JsRuntime::new();
+
+        js.eval(
+            r##"
+            let maddeler = document.querySelectorAll(".madde");
+            maddeler[1].innerText = "B_Indis";
+            let adlar = [];
+            maddeler.forEach(function(el) {
+                el.setAttribute("data-secili", "1");
+                adlar.push(el.innerText);
+            });
+            document.getElementById("sayac_qsa").innerText = maddeler.length + ":" + adlar.join(",");
+
+            fetch("http://anka.local/api-test").then(function(res) {
+                let d = res.json();
+                document.getElementById("api_ozet").innerText = res.status + "|" + res.ok + "|" + res.statusText + "|" + d.surum + "|" + res.text();
+            });
+            "##,
+            &mut dom,
+        );
+
+        assert_eq!(
+            dom.find_by_id_mut("sayac_qsa").unwrap().get_text(),
+            "3:A,B_Indis,C"
+        );
+        assert_eq!(js.pending_fetches.len(), 1);
+        let task = js.pending_fetches.remove(0);
+        js.invoke_callback(
+            &task.callback,
+            vec![JsValue::FetchResponse {
+                body: "{\"surum\":\"0.4.5\"}".to_string(),
+                status: 201,
+                status_text: "Created".to_string(),
+                ok: true,
+            }],
+            &mut dom,
+        );
+        assert_eq!(
+            dom.find_by_id_mut("api_ozet").unwrap().get_text(),
+            "201|true|Created|0.4.5|{\"surum\":\"0.4.5\"}"
+        );
     }
 }
