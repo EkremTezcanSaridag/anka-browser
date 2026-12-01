@@ -145,7 +145,7 @@ impl LoadedPage {
         };
 
         self.status_message = format!(
-            "{} {} | {} bayt | {} kutu | Telek Engine v0.4.3{}{}{}",
+            "{} {} | {} bayt | {} kutu | Telek Engine v0.4.4{}{}{}",
             protokol_etiketi,
             self.status_code,
             self.body_len,
@@ -476,6 +476,61 @@ impl LoadedPage {
         true
     }
 
+    fn update_dom_field_and_events(
+        node: &mut DomNode,
+        target_name: &str,
+        new_val: Option<&str>,
+    ) -> Option<(Option<String>, Option<String>, Option<String>)> {
+        if let NodeType::Element(tag) = &node.node_type {
+            if tag == "input" {
+                let t = node
+                    .get_attribute("type")
+                    .unwrap_or("text")
+                    .trim()
+                    .to_ascii_lowercase();
+                if !matches!(t.as_str(), "checkbox" | "radio" | "submit" | "button" | "hidden") {
+                    let name = node
+                        .get_attribute("name")
+                        .map(|n| n.trim().to_string())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| "q".to_string());
+                    if name == target_name {
+                        if let Some(val) = new_val {
+                            node.set_attribute("value", val);
+                        }
+                        return Some((
+                            node.get_attribute("onkeydown").map(str::to_string),
+                            node.get_attribute("onkeyup").map(str::to_string),
+                            node.get_attribute("oninput").map(str::to_string),
+                        ));
+                    }
+                }
+            } else if tag == "textarea" {
+                let name = node
+                    .get_attribute("name")
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| "mesaj".to_string());
+                if name == target_name {
+                    if let Some(val) = new_val {
+                        node.set_text(val);
+                    }
+                    return Some((
+                        node.get_attribute("onkeydown").map(str::to_string),
+                        node.get_attribute("onkeyup").map(str::to_string),
+                        node.get_attribute("oninput").map(str::to_string),
+                    ));
+                }
+            }
+        }
+        for ch in &mut node.children {
+            if let Some(found) = Self::update_dom_field_and_events(ch, target_name, new_val) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     /// Odaklı metin `<input>` / `<textarea>` değeri değiştiğinde canlı DOM'u günceller ve `oninput` olayını yürütür.
     pub fn dispatch_input_value(
         &mut self,
@@ -483,12 +538,97 @@ impl LoadedPage {
         new_value: &str,
         viewport_width: u32,
     ) -> bool {
-        fn walk_update(
-            node: &mut DomNode,
-            target_name: &str,
-            val: &str,
-            out_js: &mut Option<String>,
-        ) -> bool {
+        let Some(dom) = self.dom.as_mut() else {
+            return false;
+        };
+        let Some((_, _, oninput_opt)) =
+            Self::update_dom_field_and_events(dom, input_name, Some(new_value))
+        else {
+            return false;
+        };
+        if let Some(js) = oninput_opt
+            && let Some(dom_mut) = self.dom.as_mut()
+        {
+            self.js_runtime
+                .invoke_event_handler("input", &js, None, Some(new_value), dom_mut);
+        }
+        let _ = self.pump_async_tasks(0);
+        self.re_render(viewport_width);
+        true
+    }
+
+    /// Klavye tuş olaylarını (`keydown` -> `preventDefault` kontrolü -> değer güncelleme -> `input` -> `keyup`) yürütür.
+    /// `event.preventDefault()` çağrıldıysa veya `false` döndüyse `true` döner.
+    pub fn dispatch_key_input(
+        &mut self,
+        input_name: &str,
+        key_name: &str,
+        candidate_val: &str,
+        run_input: bool,
+        viewport_width: u32,
+    ) -> bool {
+        let Some(dom) = self.dom.as_mut() else {
+            return false;
+        };
+        let Some((onkeydown_opt, onkeyup_opt, oninput_opt)) =
+            Self::update_dom_field_and_events(dom, input_name, None)
+        else {
+            return false;
+        };
+        if let Some(kd) = onkeydown_opt
+            && let Some(dom_mut) = self.dom.as_mut()
+            && self.js_runtime.invoke_event_handler(
+                "keydown",
+                &kd,
+                Some(key_name),
+                Some(candidate_val),
+                dom_mut,
+            )
+        {
+            let _ = self.pump_async_tasks(0);
+            self.re_render(viewport_width);
+            return true;
+        }
+        if let Some(dom_mut) = self.dom.as_mut() {
+            let _ = Self::update_dom_field_and_events(dom_mut, input_name, Some(candidate_val));
+        }
+        if run_input
+            && let Some(oi) = oninput_opt
+            && let Some(dom_mut) = self.dom.as_mut()
+        {
+            self.js_runtime.invoke_event_handler(
+                "input",
+                &oi,
+                Some(key_name),
+                Some(candidate_val),
+                dom_mut,
+            );
+        }
+        if let Some(ku) = onkeyup_opt
+            && let Some(dom_mut) = self.dom.as_mut()
+        {
+            self.js_runtime.invoke_event_handler(
+                "keyup",
+                &ku,
+                Some(key_name),
+                Some(candidate_val),
+                dom_mut,
+            );
+        }
+        let _ = self.pump_async_tasks(0);
+        self.re_render(viewport_width);
+        false
+    }
+
+    /// `<form>` içindeki canlı alanları (`<input>`, `<textarea>`) senkronize edip `onsubmit` olayını yürütür.
+    /// `event.preventDefault()` veya `return false` verildiyse `true` döner (gezinmeyi durdurur).
+    pub fn dispatch_form_submit(
+        &mut self,
+        action: &str,
+        fields: &[(String, String)],
+        viewport_width: u32,
+    ) -> bool {
+        fn sync_form_children(node: &mut DomNode, fields: &[(String, String)]) {
             if let NodeType::Element(tag) = &node.node_type {
                 if tag == "input" {
                     let t = node
@@ -496,16 +636,15 @@ impl LoadedPage {
                         .unwrap_or("text")
                         .trim()
                         .to_ascii_lowercase();
-                    if !matches!(t.as_str(), "checkbox" | "radio" | "submit" | "button" | "hidden") {
+                    if !matches!(t.as_str(), "checkbox" | "radio" | "submit" | "button" | "hidden")
+                    {
                         let name = node
                             .get_attribute("name")
                             .map(|n| n.trim().to_string())
                             .filter(|n| !n.is_empty())
                             .unwrap_or_else(|| "q".to_string());
-                        if name == target_name {
+                        if let Some((_, val)) = fields.iter().rfind(|(k, _)| k == &name) {
                             node.set_attribute("value", val);
-                            *out_js = node.get_attribute("oninput").map(str::to_string);
-                            return true;
                         }
                     }
                 } else if tag == "textarea" {
@@ -514,36 +653,58 @@ impl LoadedPage {
                         .map(|n| n.trim().to_string())
                         .filter(|n| !n.is_empty())
                         .unwrap_or_else(|| "mesaj".to_string());
-                    if name == target_name {
+                    if let Some((_, val)) = fields.iter().rfind(|(k, _)| k == &name) {
                         node.set_text(val);
-                        *out_js = node.get_attribute("oninput").map(str::to_string);
-                        return true;
                     }
                 }
             }
             for ch in &mut node.children {
-                if walk_update(ch, target_name, val, out_js) {
-                    return true;
+                sync_form_children(ch, fields);
+            }
+        }
+
+        fn find_form_and_sync(
+            node: &mut DomNode,
+            target_action: &str,
+            fields: &[(String, String)],
+        ) -> Option<Option<String>> {
+            if let NodeType::Element(tag) = &node.node_type
+                && tag == "form"
+            {
+                let a = node.get_attribute("action").unwrap_or("").trim();
+                if target_action.is_empty() || a == target_action {
+                    sync_form_children(node, fields);
+                    return Some(node.get_attribute("onsubmit").map(str::to_string));
                 }
             }
-            false
+            for ch in &mut node.children {
+                if let Some(found) = find_form_and_sync(ch, target_action, fields) {
+                    return Some(found);
+                }
+            }
+            None
         }
 
         let Some(dom) = self.dom.as_mut() else {
             return false;
         };
-        let mut js_opt = None;
-        if !walk_update(dom, input_name, new_value, &mut js_opt) {
+        let target_action = action.trim();
+        let Some(onsubmit_opt) = find_form_and_sync(dom, target_action, fields)
+            .or_else(|| (!target_action.is_empty()).then(|| find_form_and_sync(dom, "", fields)).flatten())
+        else {
             return false;
-        }
-        if let Some(js) = js_opt
+        };
+        let prevented = if let Some(sub_js) = onsubmit_opt
             && let Some(dom_mut) = self.dom.as_mut()
         {
-            self.js_runtime.eval(&js, dom_mut);
-        }
+            self.js_runtime
+                .invoke_event_handler("submit", &sub_js, None, None, dom_mut)
+        } else {
+            false
+        };
         let _ = self.pump_async_tasks(0);
         self.re_render(viewport_width);
-        true
+        prevented
     }
 }
 
@@ -1103,12 +1264,12 @@ fn dahili_anka_local_http_with_headers(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.4.3 (Epoch: {secs})"
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.4.4 (Epoch: {secs})"
         )
     } else if url.path == "/durum-json" {
         concat!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n",
-            "{\"motor\":\"Telek v0.4.3\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"HTTP ETag 304\",\"CSS Tablo+SVG Path\",\":not/:focus+inline-flex\",\"classList+innerHTML\"]}"
+            "{\"motor\":\"Telek v0.4.4\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"HTTP ETag 304\",\"CSS Tablo+SVG Path\",\"CSS var()+border-*+white-space\",\"DOM Attr+key/submit Olayi\"]}"
         )
         .to_string()
     } else if url.path == "/onbellek" {
@@ -1178,21 +1339,23 @@ fn dahili_anka_local_http_with_headers(
             "HTTP/1.1 200 OK\r\n",
             "Content-Type: text/html\r\n\r\n",
             "<html><head><title>Yeni Sekme</title><style>",
+            ":root { --anka-vurgu: #2563eb; --anka-yuzey: #ffffff; --anka-ipucu: #eff6ff; }",
             "body { background-color: #f1f5f9; font-family: sans-serif; margin: 0; padding: 16px; }",
             ".shell { box-sizing: border-box; max-width: 860px; margin: 0 auto; }",
             ".hero { background: linear-gradient(135deg, #0f172a, #1e40af); border-radius: 14px; box-shadow: 0 2px 6px rgba(15,23,42,0.12), 0 8px 20px rgba(15,23,42,0.16); padding: 18px 20px; margin-bottom: 14px; }",
             ".hero h1 { color: #ffffff; font-size: 24px; text-align: center; margin: 0 0 6px 0; }",
             ".hero p { color: #cbd5e1; font-size: 13px; text-align: center; font-family: monospace; margin: 0; }",
-            ".card { box-sizing: border-box; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; box-shadow: 0 1px 4px rgba(15,23,42,0.05), 0 6px 14px rgba(15,23,42,0.06); padding: 14px 16px; margin-bottom: 14px; }",
+            ".card { box-sizing: border-box; background-color: var(--anka-yuzey); border: 1px solid #e2e8f0; border-radius: 12px; box-shadow: 0 1px 4px rgba(15,23,42,0.05), 0 6px 14px rgba(15,23,42,0.06); padding: 14px 16px; margin-bottom: 14px; }",
             "h2 { color: #0f172a; font-size: 17px; margin: 0 0 10px 0; }",
             "p  { color: #334155; font-size: 15px; line-height: 22px; }",
             "li { color: #0f766e; font-size: 15px; }",
-            ".pill { display: inline-block; color: #1e293b; background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; padding: 6px 10px; margin: 3px 4px 3px 0; }",
+            ".pill { display: inline-block; color: #1e293b; background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; padding: 6px 10px; margin: 3px 4px 3px 0; text-decoration: none; }",
             ".pill:not(.pasif) { font-weight: bold; }",
-            "a.pill:hover { color: #ffffff; background-color: #2563eb; border: 1px solid #1d4ed8; }",
-            "input[type=\"text\"]:focus { background-color: #eff6ff; border: 2px solid #2563eb; }",
-            ".inline-chip { display: inline-flex; gap: 10px; background-color: #eff6ff; border: 1px solid #bfdbfe; border-radius: 8px; padding: 5px 10px; margin-bottom: 8px; font-size: 13px; color: #1e40af; }",
-            ".inline-chip span { font-size: 13px; color: #1e40af; }",
+            "a.pill:hover { color: #ffffff; background-color: var(--anka-vurgu); border: 1px solid #1d4ed8; }",
+            "input[type=\"text\"]:focus { background-color: var(--anka-ipucu); border: 2px solid var(--anka-vurgu); }",
+            ".inline-chip { display: inline-flex; gap: 10px; background-color: var(--anka-ipucu); border: 1px solid #bfdbfe; border-radius: 8px; padding: 5px 10px; margin-bottom: 8px; font-size: 13px; color: #1e40af; }",
+            ".inline-chip span { font-size: 13px; color: #1e40af; white-space: nowrap; }",
+            ".eski { color: #94a3b8; font-size: 13px; text-decoration: line-through; }",
             ".hazir { border: 1px solid #86efac; background-color: #f0fdf4; border-radius: 6px; padding: 6px 8px; margin-top: 6px; color: #166534; font-size: 13px; }",
             ".hazir b { font-size: 13px; color: #166534; }",
             ".jsbtn { color: #ffffff; background-color: #16a34a; border: 1px solid #15803d; border-radius: 8px; font-weight: bold; font-size: 13px; padding: 6px 10px; margin-right: 6px; }",
@@ -1201,31 +1364,31 @@ fn dahili_anka_local_http_with_headers(
             ".satir { display: flex; gap: 14px; margin-bottom: 14px; }",
             ".grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 14px; }",
             ".kart { position: relative; color: #065f46; background-color: #ecfdf5; border: 1px solid #6ee7b7; border-radius: 8px; box-shadow: 0 2px 8px rgba(15,23,42,0.06); padding: 12px; font-size: 14px; line-height: 22px; }",
-            ".gkart { color: #1e293b; background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 12px; font-size: 14px; line-height: 20px; }",
+            ".gkart { color: #1e293b; background-color: var(--anka-yuzey); border: 1px solid #cbd5e1; border-radius: 12px; padding: 12px; font-size: 14px; line-height: 20px; }",
             ".soluk { opacity: 0.88; background-color: #f5f3ff; border: 1px solid #ddd6fe; color: #4c1d95; }",
             ".kirp { overflow: hidden; max-height: 92px; background-color: #fffbeb; border: 1px solid #fde68a; color: #92400e; }",
             ".mono { font-family: monospace; color: #0f172a; background-color: #f1f5f9; border-radius: 6px; padding: 6px; font-size: 12px; margin-top: 6px; }",
             "@media (max-width: 720px) { .grid3 { grid-template-columns: 1fr; } .satir { display: block; } }",
-            "[data-rol=\"rozet\"] { position: absolute; top: 8px; right: 10px; z-index: 20; color: #ffffff; background-color: #2563eb; border-radius: 6px; padding: 3px 7px; font-size: 11px; font-weight: bold; line-height: 16px; }",
+            "[data-rol=\"rozet\"] { position: absolute; top: 8px; right: 10px; z-index: 20; color: #ffffff; background-color: var(--anka-vurgu); border-radius: 6px; padding: 3px 7px; font-size: 11px; font-weight: bold; line-height: 16px; }",
             "[data-rol=\"rozet\"] p { color: #ffffff; font-size: 11px; font-weight: bold; line-height: 16px; margin: 0; }",
-            "#duyuru { color: #334155; background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; box-shadow: 0 2px 8px rgba(15,23,42,0.06); font-style: italic; padding: 12px; font-size: 14px; line-height: 22px; }",
+            "#duyuru { color: #334155; background-color: var(--anka-yuzey); border: 1px solid #cbd5e1; border-left: 4px solid var(--anka-vurgu); border-radius: 8px; box-shadow: 0 2px 8px rgba(15,23,42,0.06); font-style: italic; padding: 12px; font-size: 14px; line-height: 22px; }",
             "tbody tr:nth-child(even) { background-color: #f8fafc; }",
             "</style></head><body>",
             "<div class=\"shell\">",
             "<div class=\"hero\">",
-            "<h1>Anka Browser v0.4.3</h1>",
+            "<h1>Anka Browser v0.4.4</h1>",
             "<p id=\"json_ozet\">Telek Engine durumu yukleniyor...</p>",
             "</div>",
             "<div class=\"card\">",
             "<h2>Web'de Ara</h2>",
             "<form action=\"https://tr.wikipedia.org/w/index.php\">",
-            "<input type=\"text\" name=\"search\" placeholder=\"Vikipedi TR'de arayin veya adres cubuguna URL yazin...\">",
+            "<input type=\"text\" name=\"search\" placeholder=\"Vikipedi TR'de arayin veya adres cubuguna sorgu/URL yazin...\">",
             "<input type=\"submit\" value=\"Vikipedi Ara\">",
             "</form>",
             "</div>",
             "<div class=\"card\">",
             "<h2>Hizli Erisim &amp; Tarayici Araclari</h2>",
-            "<div class=\"inline-chip\"><span>Motor: Telek v0.4.3</span><span>CSS: inline-flex + :not + :focus</span></div>",
+            "<div class=\"inline-chip\"><span>Motor: Telek v0.4.4</span><span>CSS: var() + text-decoration + border-left</span><span class=\"eski\">v0.4.3</span></div>",
             "<nav>",
             "<svg width=\"36\" height=\"36\" viewBox=\"0 0 36 36\" aria-label=\"Anka SVG Rozet\">",
             "<rect x=\"2\" y=\"2\" width=\"32\" height=\"32\" rx=\"8\" fill=\"#0f172a\" stroke=\"#38bdf8\" stroke-width=\"2\"/>",
@@ -1238,6 +1401,7 @@ fn dahili_anka_local_http_with_headers(
             "<a class=\"pill\" href=\"http://anka.local/yer-imleri\">Yer Imleri</a>",
             "<a class=\"pill\" href=\"http://anka.local/gecmis\">Gecmis (Ctrl+H)</a>",
             "<a class=\"pill\" href=\"http://anka.local/indirilenler\">Indirilenler (Ctrl+J)</a>",
+            "<a class=\"pill\" href=\"http://anka.local/ayarlar\">Ayarlar</a>",
             "<a class=\"pill\" href=\"http://anka.local/onbellek\">ETag 304 Testi</a>",
             "<a class=\"pill\" href=\"http://anka.local/oturum\">Oturum (POST/Cookie)</a>",
             "<a class=\"pill\" href=\"http://anka.local/not\">Not Formu</a>",
@@ -1254,27 +1418,30 @@ fn dahili_anka_local_http_with_headers(
             "</div>",
             "<div class=\"satir\">",
             "<div class=\"kart\">",
-            "<div data-rol=\"rozet\"><p>v0.4.3</p></div>",
+            "<div data-rol=\"rozet\"><p>v0.4.4</p></div>",
             "<p id=\"js_sayac\">Yukleniyor...</p>",
             "<button class=\"jsbtn\" onclick=\"artir()\">+1 Artir (JS)</button>",
             "<button class=\"jsbtn\" onclick=\"not_ekle()\">+ DOM Ekle</button>",
             "<button class=\"jsreset\">Sifirla</button>",
-            "<input type=\"text\" name=\"canli_not\" id=\"canli_not\" placeholder=\"Canli yaz (oninput)...\" oninput=\"canli_yazi()\">",
+            "<form onsubmit=\"vitrin_gonder()\">",
+            "<input type=\"text\" name=\"canli_not\" id=\"canli_not\" placeholder=\"Canli yaz (oninput/onkeydown)...\" oninput=\"canli_yazi()\" onkeydown=\"tus_yakala()\">",
+            "<input type=\"submit\" value=\"Olay Test Et\">",
+            "</form>",
             "<div id=\"canli_onizleme\"></div>",
             "<ul id=\"dom_liste\"></ul>",
             "</div>",
-            "<div id=\"duyuru\"><p>Telek v0.4.3: :not(...) ve :focus CSS Secicileri, display: inline-flex, Cok Katmanli box-shadow, classList/innerHTML/clearTimeout + Canli input Olaylari ve Sekme Menusu + Omnibox Onerileri aktif.</p></div>",
+            "<div id=\"duyuru\"><p>Telek v0.4.4: CSS Custom Properties (--* / var()), Kismi border-left, white-space: nowrap, text-decoration: line-through, DOM get/setAttribute + keydown/submit Olaylari ve Ayarlar Paneli aktif.</p></div>",
             "</div>",
             "<div class=\"card\">",
-            "<h2>v0.4.3 Motor Yetenek Tablosu &amp; SVG Vektor Vitrini</h2>",
+            "<h2>v0.4.4 Motor Yetenek Tablosu &amp; SVG Vektor Vitrini</h2>",
             "<svg width=\"48\" height=\"40\" viewBox=\"0 0 48 40\" aria-label=\"Anka Vector Vitrin\">",
             "<ellipse cx=\"24\" cy=\"34\" rx=\"14\" ry=\"4\" fill=\"#cbd5e1\"/>",
             "<polygon points=\"24,4 38,28 10,28\" fill=\"#2563eb\" stroke=\"#0f172a\" stroke-width=\"1.5\"/>",
             "</svg>",
             "<table border=\"1\">",
             "<thead><tr><th>Alt Sistem</th><th>Yetenek</th><th>Durum</th></tr></thead>",
-            "<tbody><tr><td>Stil &amp; Tablo</td><td>:not/:focus + inline-flex + Multi-Shadow</td><td>Aktif</td></tr>",
-            "<tr><td>DOM &amp; Olaylar</td><td>innerHTML + classList + clearTimeout + oninput</td><td>Aktif</td></tr></tbody>",
+            "<tbody><tr><td>Stil &amp; Duzen</td><td>CSS var() + border-* + text-decoration + white-space</td><td>Aktif</td></tr>",
+            "<tr><td>DOM &amp; Tarayici</td><td>get/setAttribute + key/submit + Ayarlar + Sekme Tasima</td><td>Aktif</td></tr></tbody>",
             "</table>",
             "</div>",
             "<div class=\"card\"><img src=\"http://anka.local/anka-logo.bmp\" alt=\"Anka Telek Engine Piksel Amblemi\" width=\"380\" height=\"110\"></div>",
@@ -1282,9 +1449,10 @@ fn dahili_anka_local_http_with_headers(
             "<script>",
             "let tiklama = 0;",
             "document.getElementById(\"js_sayac\").innerText = \"Anka JS Hazir! Tiklama Sayisi: 0\";",
-            "document.getElementById(\"canli_onizleme\").innerHTML = \"<b>classList + innerHTML:</b> Hazir\";",
+            "document.getElementById(\"canli_onizleme\").innerHTML = \"<b>Olay + Attribute API:</b> Hazir\";",
             "document.getElementById(\"canli_onizleme\").classList.add(\"hazir\");",
-            "console.log(\"Anka JS v0.4.3 baslatildi!\");",
+            "document.getElementById(\"canli_onizleme\").setAttribute(\"data-durum\", \"hazir\");",
+            "console.log(\"Anka JS v0.4.4 baslatildi!\");",
             "let onceki = localStorage.getItem(\"anka_ziyaret\");",
             "let ziyaret = 1;",
             "if (onceki != null) { ziyaret = (onceki - 0) + 1; }",
@@ -1333,6 +1501,14 @@ fn dahili_anka_local_http_with_headers(
             "function canli_yazi() {",
             "  let metin = document.getElementById(\"canli_not\").value;",
             "  document.getElementById(\"canli_onizleme\").innerHTML = \"<b>Canli Yazi:</b> \" + metin;",
+            "}",
+            "function tus_yakala() {",
+            "  document.getElementById(\"canli_onizleme\").setAttribute(\"data-tus\", \"aktif\");",
+            "}",
+            "function vitrin_gonder() {",
+            "  event.preventDefault();",
+            "  let deger = document.getElementById(\"canli_not\").value;",
+            "  document.getElementById(\"canli_onizleme\").innerHTML = \"<b>Submit Engellendi (DOM):</b> \" + deger;",
             "}",
             "let iptal_t = setTimeout(sifirla, 5000);",
             "clearTimeout(iptal_t);",
@@ -1653,7 +1829,7 @@ fn main() {
     // Ekransız (Headless / `--headless` / CI) ortamda terminal önizlemesi çalışır
     let sayfa = motoru_calistir(&baslangic_adresi, 860);
     println!(
-        "Anka Browser v0.4.3 ({}) [{}] | page_bg={:?} -> {}",
+        "Anka Browser v0.4.4 ({}) [{}] | page_bg={:?} -> {}",
         baslangic_adresi,
         sayfa.page_title.as_deref().unwrap_or("Adsız"),
         sayfa.page_bg,

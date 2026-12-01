@@ -37,6 +37,7 @@ pub struct RenderSnapshot {
     pub local_storage_dirty: bool,
     pub favicon_href: Option<String>,
     pub select_menus: Vec<(usize, Vec<String>, usize)>,
+    pub event_prevented: bool,
 }
 
 impl RenderSnapshot {
@@ -59,6 +60,7 @@ impl RenderSnapshot {
             local_storage_dirty: false,
             favicon_href: None,
             select_menus: Vec::new(),
+            event_prevented: false,
         }
     }
 
@@ -96,6 +98,7 @@ impl RenderSnapshot {
             local_storage_dirty: dirty,
             favicon_href: page.favicon_href.clone(),
             select_menus: page.collect_select_menus(),
+            event_prevented: false,
         }
     }
 
@@ -248,7 +251,7 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             ("0".to_string(), String::new())
         };
         out.push_str(&format!(
-            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             cmd.x,
             cmd.y,
             cmd.width,
@@ -288,6 +291,10 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             encode_opt_rgb(cmd.focus_border_color),
             encode_opt_rgb(cmd.focus_bg_color),
             u8::from(cmd.has_oninput),
+            cmd.text_decoration,
+            cmd.border_sides,
+            u8::from(cmd.has_onkey),
+            u8::from(cmd.has_onsubmit),
         ));
     }
     for cookie in &snap.set_cookies {
@@ -307,6 +314,9 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             .collect::<Vec<_>>()
             .join(",");
         out.push_str(&format!("SELMENU\t{ord}\t{active}\t{joined}\n"));
+    }
+    if snap.event_prevented {
+        out.push_str("EVPREV\t1\n");
     }
     if snap.local_storage_dirty {
         out.push_str(&format!(
@@ -428,6 +438,13 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
             focus_border_color: p.get(37).and_then(|s| decode_opt_rgb(s)),
             focus_bg_color: p.get(38).and_then(|s| decode_opt_rgb(s)),
             has_oninput: p.get(39).is_some_and(|s| *s == "1"),
+            text_decoration: p.get(40).and_then(|s| s.parse::<u8>().ok()).unwrap_or(0),
+            border_sides: p
+                .get(41)
+                .and_then(|s| s.parse::<u8>().ok())
+                .unwrap_or_else(|| if decode_opt_rgb(p[10]).is_some() { 15 } else { 0 }),
+            has_onkey: p.get(42).is_some_and(|s| *s == "1"),
+            has_onsubmit: p.get(43).is_some_and(|s| *s == "1"),
         });
     }
 
@@ -473,6 +490,7 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
     let mut local_storage_dirty = false;
     let mut favicon_href = None;
     let mut select_menus = Vec::new();
+    let mut event_prevented = false;
 
     loop {
         let mut line = String::new();
@@ -488,6 +506,8 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
         }
         if let Some(async_flag) = tr.strip_prefix("ASYNC\t") {
             has_pending_async = async_flag == "1";
+        } else if let Some(evp_flag) = tr.strip_prefix("EVPREV\t") {
+            event_prevented = evp_flag == "1";
         } else if let Some(fav_hex) = tr.strip_prefix("FAV\t") {
             favicon_href = decode_hex_string(fav_hex);
         } else if let Some(sel_rest) = tr.strip_prefix("SELMENU\t") {
@@ -550,6 +570,7 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
         local_storage_dirty,
         favicon_href,
         select_menus,
+        event_prevented,
     })
 }
 
@@ -761,6 +782,46 @@ impl WorkerState {
                     &mut self.session_storage_by_origin,
                     pid,
                 ))
+            }
+            ["KEY", vw_s, name_hex, key_hex, val_hex, run_inp_s] => {
+                let vw = vw_s.parse::<u32>().unwrap_or(860);
+                let name = decode_hex_string(name_hex).unwrap_or_default();
+                let key_name = decode_hex_string(key_hex).unwrap_or_default();
+                let val = decode_hex_string(val_hex).unwrap_or_default();
+                let run_inp = *run_inp_s == "1";
+                let page = self.current_page.as_mut()?;
+                let prevented = page.dispatch_key_input(&name, &key_name, &val, run_inp, vw);
+                let mut snap = Self::sync_and_snapshot(
+                    page,
+                    &mut self.local_storage_by_origin,
+                    &mut self.session_storage_by_origin,
+                    pid,
+                );
+                snap.event_prevented = prevented;
+                Some(snap)
+            }
+            ["SUB", vw_s, action_hex, fields_raw] => {
+                let vw = vw_s.parse::<u32>().unwrap_or(860);
+                let action = decode_hex_string(action_hex).unwrap_or_default();
+                let mut fields = Vec::new();
+                for pair in fields_raw.split('&') {
+                    if let Some((kh, vh)) = pair.split_once('=')
+                        && let (Some(k), Some(v)) =
+                            (decode_hex_string(kh), decode_hex_string(vh))
+                    {
+                        fields.push((k, v));
+                    }
+                }
+                let page = self.current_page.as_mut()?;
+                let prevented = page.dispatch_form_submit(&action, &fields, vw);
+                let mut snap = Self::sync_and_snapshot(
+                    page,
+                    &mut self.local_storage_by_origin,
+                    &mut self.session_storage_by_origin,
+                    pid,
+                );
+                snap.event_prevented = prevented;
+                Some(snap)
             }
             ["TICK", vw_s, ms_s] => {
                 let vw = vw_s.parse::<u32>().unwrap_or(860);
@@ -1109,6 +1170,55 @@ impl TabWorkerClient {
         );
         self.send_command_line(&cmd, false)
     }
+
+    pub fn dispatch_key_event(
+        &mut self,
+        viewport_width: u32,
+        name: &str,
+        key_name: &str,
+        candidate_value: &str,
+        run_input: bool,
+    ) -> RenderSnapshot {
+        let cmd = format!(
+            "KEY\t{}\t{}\t{}\t{}\t{}\n",
+            viewport_width,
+            encode_hex(name.as_bytes()),
+            encode_hex(key_name.as_bytes()),
+            encode_hex(candidate_value.as_bytes()),
+            u8::from(run_input)
+        );
+        self.send_command_line(&cmd, false)
+    }
+
+    pub fn dispatch_form_submit_event(
+        &mut self,
+        viewport_width: u32,
+        action: &str,
+        fields: &[(String, String)],
+    ) -> RenderSnapshot {
+        let encoded_fields = if fields.is_empty() {
+            "-".to_string()
+        } else {
+            fields
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}={}",
+                        encode_hex(k.as_bytes()),
+                        encode_hex(v.as_bytes())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("&")
+        };
+        let cmd = format!(
+            "SUB\t{}\t{}\t{}\n",
+            viewport_width,
+            encode_hex(action.as_bytes()),
+            encoded_fields
+        );
+        self.send_command_line(&cmd, false)
+    }
 }
 
 impl Drop for TabWorkerClient {
@@ -1330,7 +1440,7 @@ mod tests {
         let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
 
         assert!(dec.display_list.iter().any(|c| {
-            c.text.contains("Telek v0.4.3")
+            c.text.contains("Telek v0.4.4")
                 && c.text.contains("JS Dizi+Dongu+JSON")
                 && c.text.contains("CSS Tablo+SVG Path")
         }));
@@ -1435,5 +1545,88 @@ mod tests {
                 .iter()
                 .any(|c| c.text == "Yazilan:SelamAnka")
         );
+    }
+
+    #[test]
+    fn test_v044_ipc_text_decoration_borders_key_ve_submit_olaylari() {
+        let mut worker = WorkerState::new();
+        let html = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+            "<html><head><style>",
+            ":root { --vu: #2563eb; }",
+            ".sol { border-left: 3px solid var(--vu); padding: 6px; }",
+            "a.duz { text-decoration: none; }",
+            ".ust { text-decoration: line-through; }",
+            "</style></head><body>",
+            "<div class=\"sol\"><p id=\"durum\">Bekliyor</p></div>",
+            "<a class=\"duz\" href=\"http://anka.local/hosgeldiniz\">DuzLink</a>",
+            "<span class=\"ust\">Cizili</span>",
+            "<form action=\"http://anka.local/gitme\" onsubmit=\"sub_yakala()\">",
+            "  <input id=\"isim\" name=\"isim\" type=\"text\" value=\"Ilk\" onkeydown=\"key_yakala()\">",
+            "  <textarea id=\"govde\" name=\"govde\">Metin</textarea>",
+            "  <button type=\"submit\">Yolla</button>",
+            "</form>",
+            "<script>",
+            "function key_yakala() {",
+            "  document.getElementById(\"durum\").innerText = \"KEY:\" + event.key;",
+            "  if (event.key == \"!\") { event.preventDefault(); }",
+            "}",
+            "function sub_yakala() {",
+            "  event.preventDefault();",
+            "  document.getElementById(\"durum\").innerText = \"SUB:\" + document.getElementById(\"isim\").value + \"|\" + document.getElementById(\"govde\").value;",
+            "}",
+            "</script>",
+            "</body></html>"
+        );
+        let load_req = format!(
+            "LOAD_HTML\t860\t1\t{}\t{}\n",
+            encode_hex(b"http://anka.local/ipc-v044"),
+            encode_hex(html.as_bytes())
+        );
+        let snap = worker.process_request_line(&load_req).unwrap();
+        let wire = serialize_snapshot(&snap);
+        let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
+
+        assert!(dec.display_list.iter().any(|c| c.border_sides == 8));
+        let duz = dec.display_list.iter().find(|c| c.text == "DuzLink").unwrap();
+        assert_eq!(duz.text_decoration, 1);
+        let ust = dec.display_list.iter().find(|c| c.text == "Cizili").unwrap();
+        assert_eq!(ust.text_decoration, 4);
+
+        let inp = dec
+            .display_list
+            .iter()
+            .find(|c| c.input_name.as_deref() == Some("isim"))
+            .unwrap();
+        assert!(inp.has_onkey);
+        assert!(inp.has_onsubmit);
+
+        // `KEY` eventi: `!` tusu `event.preventDefault()` tetiklemeli ve IPC'den tasinmali:
+        let key_req = format!(
+            "KEY\t860\t{}\t{}\t{}\t1\n",
+            encode_hex(b"isim"),
+            encode_hex(b"!"),
+            encode_hex(b"Ilk!")
+        );
+        let key_snap = worker.process_request_line(&key_req).unwrap();
+        let key_wire = serialize_snapshot(&key_snap);
+        let key_dec = deserialize_snapshot(&mut Cursor::new(key_wire.into_bytes())).unwrap();
+        assert!(key_dec.event_prevented);
+        assert!(key_dec.display_list.iter().any(|c| c.text == "KEY:!"));
+
+        // `SUB` eventi: form alanlari guncellenip `onsubmit` calismali ve `event_prevented == true` donmeli:
+        let sub_req = format!(
+            "SUB\t860\t{}\t{}={}&{}={}\n",
+            encode_hex(b"http://anka.local/gitme"),
+            encode_hex(b"isim"),
+            encode_hex(b"Ali"),
+            encode_hex(b"govde"),
+            encode_hex(b"Not2")
+        );
+        let sub_snap = worker.process_request_line(&sub_req).unwrap();
+        let sub_wire = serialize_snapshot(&sub_snap);
+        let sub_dec = deserialize_snapshot(&mut Cursor::new(sub_wire.into_bytes())).unwrap();
+        assert!(sub_dec.event_prevented);
+        assert!(sub_dec.display_list.iter().any(|c| c.text == "SUB:Ali|Not2"));
     }
 }

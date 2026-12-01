@@ -83,6 +83,10 @@ pub struct LayoutBox {
     pub is_fixed: bool,
     pub sticky_top: Option<i32>,
     pub has_oninput: bool,
+    pub text_decoration: u8,
+    pub border_sides: u8,
+    pub has_onkey: bool,
+    pub has_onsubmit: bool,
 }
 
 /// CSS `line-height` ölçüsü (`px` veya yazı boyutuna göre çarpan x100):
@@ -154,6 +158,7 @@ struct ResolvedStyle {
     color: String,
     bg_color: Option<String>,
     border_color: Option<String>,
+    border_sides: u8,
     border_radius: u32,
     has_shadow: bool,
     shadow_layers: u8,
@@ -161,6 +166,9 @@ struct ResolvedStyle {
     font_italic: Option<bool>,
     font_family: Option<String>,
     font_size: u32,
+    text_decoration: u8,
+    white_space: Option<String>,
+    css_vars: HashMap<String, String>,
     hover_color: Option<String>,
     hover_bg_color: Option<String>,
     focus_border_color: Option<String>,
@@ -202,6 +210,7 @@ impl Default for ResolvedStyle {
             color: "black".to_string(),
             bg_color: None,
             border_color: None,
+            border_sides: 0,
             border_radius: 0,
             has_shadow: false,
             shadow_layers: 0,
@@ -209,6 +218,9 @@ impl Default for ResolvedStyle {
             font_italic: None,
             font_family: None,
             font_size: 16,
+            text_decoration: 0,
+            white_space: None,
+            css_vars: HashMap::new(),
             hover_color: None,
             hover_bg_color: None,
             focus_border_color: None,
@@ -265,6 +277,7 @@ struct NodeContext {
     onclick: Option<String>,
     form_action: Option<String>,
     form_method_post: bool,
+    form_has_onsubmit: bool,
     text_align: Option<String>,
     inherited_color: Option<String>,
     inherited_bold: Option<bool>,
@@ -273,6 +286,9 @@ struct NodeContext {
     inherited_line_height: Option<LineHeightSpec>,
     inherited_opacity_pct: Option<u8>,
     inherited_z_index: i32,
+    inherited_text_decoration: u8,
+    inherited_white_space: Option<String>,
+    inherited_css_vars: HashMap<String, String>,
     /// En yakın `position: relative` / `absolute` kapsayıcının `(x, y, width, height)` alanı
     containing_block: Option<(u32, u32, u32, u32)>,
     viewport_width: u32,
@@ -614,6 +630,7 @@ fn single_selector_matches_opts(
         let (base, pseudos) = split_top_level_pseudos(&base_buf);
         for pseudo in pseudos {
             let ok = match pseudo {
+                "root" => tag == "html",
                 "link" | "visited" => true,
                 "hover" => flags.hover,
                 "focus" | "focus-visible" => flags.focus,
@@ -806,14 +823,117 @@ pub fn selector_matches(selector: &str, tag: &str, id: Option<&str>, classes: &[
     selector_matches_with_ancestors(selector, tag, id, classes, &[])
 }
 
-/// CSS `border: 1px solid #cbd5e1` veya `border-color: red` değerinden rengi ayıklar.
+/// CSS `border: 1px solid #cbd5e1` veya `border-color: rgb(...)` değerinden rengi ayıklar.
 fn extract_border_color(val: &str) -> Option<String> {
-    let last_token = val.split_whitespace().last()?.trim();
-    if last_token.is_empty() || last_token == "none" || last_token == "0" {
+    let trimmed = val
+        .trim()
+        .strip_suffix("!important")
+        .unwrap_or(val.trim())
+        .trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "none" | "0" | "transparent" | "hidden"
+        )
+    {
+        return None;
+    }
+    if (trimmed.contains("rgb(") || trimmed.contains("rgba("))
+        && let Some(start) = trimmed.find("rgb")
+    {
+        let color_expr = trimmed[start..].trim();
+        return (!color_expr.is_empty()).then(|| color_expr.to_string());
+    }
+    let last_token = trimmed.split_whitespace().last()?.trim();
+    if last_token.is_empty()
+        || matches!(
+            last_token.to_ascii_lowercase().as_str(),
+            "none" | "0" | "transparent" | "hidden" | "solid" | "dashed" | "dotted" | "double"
+        )
+    {
         None
     } else {
         Some(last_token.to_string())
     }
+}
+
+/// CSS Özel Değişkenlerini (`var(--name, fallback)`) geçerli kapsama (`vars`) göre çözer.
+fn resolve_css_var_expr(raw: &str, vars: &HashMap<String, String>, depth: u8) -> String {
+    if depth > 8 || !raw.contains("var(") {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+
+    while let Some(vidx) = rest.find("var(") {
+        out.push_str(&rest[..vidx]);
+        let after_start = &rest[vidx + 4..];
+        let mut pdepth = 1usize;
+        let mut close_pos = None;
+        for (idx, ch) in after_start.char_indices() {
+            match ch {
+                '(' => pdepth += 1,
+                ')' => {
+                    pdepth -= 1;
+                    if pdepth == 0 {
+                        close_pos = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end_idx) = close_pos else {
+            out.push_str(&rest[vidx..]);
+            return out;
+        };
+
+        let inner = &after_start[..end_idx];
+        let mut parts = split_top_level(inner, ',');
+        let var_name = parts
+            .first()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let fallback_opt = (parts.len() > 1).then(|| parts.drain(1..).collect::<Vec<_>>().join(","));
+
+        if let Some(val) = vars.get(&var_name).filter(|v| !v.trim().is_empty()) {
+            out.push_str(&resolve_css_var_expr(val.trim(), vars, depth + 1));
+        } else if let Some(fb) = fallback_opt {
+            out.push_str(&resolve_css_var_expr(fb.trim(), vars, depth + 1));
+        } else {
+            out.push_str(&rest[vidx..vidx + 4 + end_idx + 1]);
+        }
+        rest = &after_start[end_idx + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_root_css_vars(rules: &[CssRule], viewport_width: u32) -> HashMap<String, String> {
+    let mut vars = HashMap::new();
+    for rule in rules {
+        if !rule.matches_viewport(viewport_width) {
+            continue;
+        }
+        let targets_root = split_top_level(&rule.selector, ',')
+            .into_iter()
+            .any(|p| matches!(p.trim(), ":root" | "html"));
+        if targets_root {
+            for decl in &rule.declarations {
+                if decl.property.starts_with("--") {
+                    let clean = decl
+                        .value
+                        .trim()
+                        .strip_suffix("!important")
+                        .unwrap_or(decl.value.trim())
+                        .trim();
+                    let resolved = resolve_css_var_expr(clean, &vars, 0);
+                    vars.insert(decl.property.clone(), resolved.trim().to_string());
+                }
+            }
+        }
+    }
+    vars
 }
 
 /// CSS piksel değerini (`"12px"`, `"16"`, `"10px 20px"` -> ilk sayı `10`) güvenli şekilde `u32` olarak çözer.
@@ -998,9 +1118,25 @@ fn clip_overflow_children(boxes: &mut Vec<LayoutBox>, container_idx: usize) {
 
 /// Tek bir CSS bildirimini (`Declaration`) `ResolvedStyle` yapısına uygular.
 fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
+    if decl.property.starts_with("--") {
+        let clean = decl
+            .value
+            .trim()
+            .strip_suffix("!important")
+            .unwrap_or(decl.value.trim())
+            .trim();
+        let resolved = resolve_css_var_expr(clean, &style.css_vars, 0);
+        style
+            .css_vars
+            .insert(decl.property.clone(), resolved.trim().to_string());
+        return;
+    }
+    let resolved_buf = resolve_css_var_expr(&decl.value, &style.css_vars, 0);
+    let raw_val = resolved_buf.as_str();
+
     match decl.property.as_str() {
         "color" => {
-            let trimmed = decl.value.trim();
+            let trimmed = raw_val.trim();
             let lower = trimmed.to_lowercase();
             let clean = lower.strip_suffix("!important").unwrap_or(&lower).trim();
             if !matches!(clean, "inherit" | "initial" | "unset" | "currentcolor") {
@@ -1008,7 +1144,7 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             }
         }
         "background-color" | "background" => {
-            let trimmed = decl.value.trim();
+            let trimmed = raw_val.trim();
             let lower = trimmed.to_lowercase();
             let clean = lower.strip_suffix("!important").unwrap_or(&lower).trim();
             if matches!(clean, "transparent" | "none" | "initial" | "unset") {
@@ -1043,11 +1179,61 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
                 style.bg_color = Some(first_color.to_string());
             }
         }
-        "border" | "border-color" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
-            style.border_color = extract_border_color(&decl.value);
+        "border" | "border-color" => {
+            if let Some(c) = extract_border_color(raw_val) {
+                style.border_color = Some(c);
+                style.border_sides = 15;
+            } else {
+                style.border_color = None;
+                style.border_sides = 0;
+            }
+        }
+        "border-top" | "border-top-color" => {
+            if let Some(c) = extract_border_color(raw_val) {
+                style.border_color = Some(c);
+                style.border_sides |= 1;
+            } else {
+                style.border_sides &= !1;
+                if style.border_sides == 0 {
+                    style.border_color = None;
+                }
+            }
+        }
+        "border-right" | "border-right-color" => {
+            if let Some(c) = extract_border_color(raw_val) {
+                style.border_color = Some(c);
+                style.border_sides |= 2;
+            } else {
+                style.border_sides &= !2;
+                if style.border_sides == 0 {
+                    style.border_color = None;
+                }
+            }
+        }
+        "border-bottom" | "border-bottom-color" => {
+            if let Some(c) = extract_border_color(raw_val) {
+                style.border_color = Some(c);
+                style.border_sides |= 4;
+            } else {
+                style.border_sides &= !4;
+                if style.border_sides == 0 {
+                    style.border_color = None;
+                }
+            }
+        }
+        "border-left" | "border-left-color" => {
+            if let Some(c) = extract_border_color(raw_val) {
+                style.border_color = Some(c);
+                style.border_sides |= 8;
+            } else {
+                style.border_sides &= !8;
+                if style.border_sides == 0 {
+                    style.border_color = None;
+                }
+            }
         }
         "box-sizing" => {
-            let v = decl.value.trim().to_lowercase();
+            let v = raw_val.trim().to_lowercase();
             let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
             if clean == "border-box" {
                 style.box_sizing_border_box = true;
@@ -1056,44 +1242,43 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             }
         }
         "border-radius" => {
-            if let Some(px) = parse_px(&decl.value) {
+            if let Some(px) = parse_px(raw_val) {
                 style.border_radius = px.min(32);
             }
         }
         "font-size" => {
-            if let Some(px) = parse_px(&decl.value) {
+            if let Some(px) = parse_px(raw_val) {
                 style.font_size = px.clamp(10, 64);
             }
         }
         "line-height" => {
-            if let Some(lh) = LineHeightSpec::parse(&decl.value) {
+            if let Some(lh) = LineHeightSpec::parse(raw_val) {
                 style.line_height = Some(lh);
             }
         }
         "position" => {
-            let v = decl.value.trim().to_lowercase();
+            let v = raw_val.trim().to_lowercase();
             let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
             if matches!(clean, "static" | "relative" | "absolute" | "fixed" | "sticky") {
                 style.position = clean.to_string();
             }
         }
-        "top" => style.top = parse_signed_px(&decl.value),
-        "left" => style.left = parse_signed_px(&decl.value),
-        "right" => style.right = parse_signed_px(&decl.value),
-        "bottom" => style.bottom = parse_signed_px(&decl.value),
+        "top" => style.top = parse_signed_px(raw_val),
+        "left" => style.left = parse_signed_px(raw_val),
+        "right" => style.right = parse_signed_px(raw_val),
+        "bottom" => style.bottom = parse_signed_px(raw_val),
         "z-index" => {
-            let clean = decl
-                .value
+            let clean = raw_val
                 .trim()
                 .strip_suffix("!important")
-                .unwrap_or(decl.value.trim())
+                .unwrap_or(raw_val.trim())
                 .trim();
             if let Ok(z) = clean.parse::<i32>() {
                 style.z_index = z;
             }
         }
         "padding" => {
-            if let Some((t, r, b, l)) = parse_box_shorthand_px(&decl.value) {
+            if let Some((t, r, b, l)) = parse_box_shorthand_px(raw_val) {
                 style.padding_top = t;
                 style.padding_right = r;
                 style.padding_bottom = b;
@@ -1103,64 +1288,64 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             }
         }
         "padding-top" => {
-            if let Some(px) = parse_px(&decl.value) {
+            if let Some(px) = parse_px(raw_val) {
                 style.padding_top = px.min(48);
                 style.padding = style.padding_left.max(style.padding_top);
                 style.has_explicit_padding = true;
             }
         }
         "padding-right" => {
-            if let Some(px) = parse_px(&decl.value) {
+            if let Some(px) = parse_px(raw_val) {
                 style.padding_right = px.min(48);
                 style.has_explicit_padding = true;
             }
         }
         "padding-bottom" => {
-            if let Some(px) = parse_px(&decl.value) {
+            if let Some(px) = parse_px(raw_val) {
                 style.padding_bottom = px.min(48);
                 style.has_explicit_padding = true;
             }
         }
         "padding-left" => {
-            if let Some(px) = parse_px(&decl.value) {
+            if let Some(px) = parse_px(raw_val) {
                 style.padding_left = px.min(48);
                 style.padding = style.padding_left.max(style.padding_top);
                 style.has_explicit_padding = true;
             }
         }
         "margin" => {
-            let (t, _r, b, _l, auto_x) = parse_margin_shorthand(&decl.value);
+            let (t, _r, b, _l, auto_x) = parse_margin_shorthand(raw_val);
             style.margin_top = t;
             style.margin_bottom = b;
             style.margin = t.max(b);
             style.margin_auto_x = auto_x;
         }
         "margin-top" => {
-            if let Some(px) = parse_px(&decl.value) {
+            if let Some(px) = parse_px(raw_val) {
                 style.margin_top = px.min(64);
                 style.margin = style.margin_top.max(style.margin_bottom);
             }
         }
         "margin-bottom" => {
-            if let Some(px) = parse_px(&decl.value) {
+            if let Some(px) = parse_px(raw_val) {
                 style.margin_bottom = px.min(64);
                 style.margin = style.margin_top.max(style.margin_bottom);
             }
         }
         "gap" => {
-            if let Some(px) = parse_px(&decl.value) {
+            if let Some(px) = parse_px(raw_val) {
                 style.gap = px.min(48);
             }
         }
-        "width" => style.width = SizeSpec::parse(&decl.value),
-        "max-width" => style.max_width = SizeSpec::parse(&decl.value),
-        "height" => style.height = SizeSpec::parse(&decl.value),
-        "min-height" => style.min_height = SizeSpec::parse(&decl.value),
-        "max-height" => style.max_height = SizeSpec::parse(&decl.value),
-        "display" => style.display = decl.value.trim().to_lowercase(),
-        "grid-template-columns" => style.grid_template_columns = Some(decl.value.trim().to_string()),
+        "width" => style.width = SizeSpec::parse(raw_val),
+        "max-width" => style.max_width = SizeSpec::parse(raw_val),
+        "height" => style.height = SizeSpec::parse(raw_val),
+        "min-height" => style.min_height = SizeSpec::parse(raw_val),
+        "max-height" => style.max_height = SizeSpec::parse(raw_val),
+        "display" => style.display = raw_val.trim().to_lowercase(),
+        "grid-template-columns" => style.grid_template_columns = Some(raw_val.trim().to_string()),
         "overflow" | "overflow-x" | "overflow-y" => {
-            let v = decl.value.trim().to_lowercase();
+            let v = raw_val.trim().to_lowercase();
             if v == "hidden" {
                 style.overflow_hidden = true;
             } else if matches!(v.as_str(), "visible" | "auto") {
@@ -1168,19 +1353,54 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             }
         }
         "opacity" => {
-            let clean = decl
-                .value
+            let clean = raw_val
                 .trim()
                 .strip_suffix("!important")
-                .unwrap_or(decl.value.trim())
+                .unwrap_or(raw_val.trim())
                 .trim();
             if let Ok(op) = clean.parse::<f32>() {
                 style.opacity_pct = Some((op.clamp(0.0, 1.0) * 100.0).round() as u8);
             }
         }
-        "text-align" => style.text_align = decl.value.trim().to_lowercase(),
+        "text-align" => style.text_align = raw_val.trim().to_lowercase(),
+        "text-decoration" | "text-decoration-line" => {
+            let clean = raw_val
+                .trim()
+                .strip_suffix("!important")
+                .unwrap_or(raw_val.trim())
+                .trim()
+                .to_lowercase();
+            if clean.contains("none") {
+                style.text_decoration = 1;
+            } else {
+                let mut mask = 0u8;
+                if clean.contains("underline") {
+                    mask |= 2;
+                }
+                if clean.contains("line-through") {
+                    mask |= 4;
+                }
+                if mask != 0 {
+                    style.text_decoration = mask;
+                }
+            }
+        }
+        "white-space" => {
+            let clean = raw_val
+                .trim()
+                .strip_suffix("!important")
+                .unwrap_or(raw_val.trim())
+                .trim()
+                .to_lowercase();
+            if matches!(
+                clean.as_str(),
+                "normal" | "nowrap" | "pre" | "pre-wrap" | "pre-line"
+            ) {
+                style.white_space = Some(clean);
+            }
+        }
         "box-shadow" => {
-            let layers = split_top_level(&decl.value, ',')
+            let layers = split_top_level(raw_val, ',')
                 .into_iter()
                 .filter(|part| {
                     let lc = part.trim().to_ascii_lowercase();
@@ -1191,7 +1411,7 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             style.has_shadow = style.shadow_layers > 0;
         }
         "font-weight" => {
-            let v = decl.value.trim().to_lowercase();
+            let v = raw_val.trim().to_lowercase();
             let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
             if matches!(clean, "bold" | "bolder" | "600" | "700" | "800" | "900") {
                 style.font_bold = Some(true);
@@ -1200,7 +1420,7 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             }
         }
         "font-style" => {
-            let v = decl.value.trim().to_lowercase();
+            let v = raw_val.trim().to_lowercase();
             let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
             if matches!(clean, "italic" | "oblique") {
                 style.font_italic = Some(true);
@@ -1209,7 +1429,7 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             }
         }
         "font-family" => {
-            if let Some(fam) = normalize_font_family(&decl.value) {
+            if let Some(fam) = normalize_font_family(raw_val) {
                 style.font_family = Some(fam);
             }
         }
@@ -1329,6 +1549,7 @@ fn resolve_element_style(
     inline_decls: &[Declaration],
     rules: &[CssRule],
     viewport_width: u32,
+    parent_vars: &HashMap<String, String>,
 ) -> ResolvedStyle {
     resolve_element_style_pos(
         tag,
@@ -1341,6 +1562,7 @@ fn resolve_element_style(
         inline_decls,
         rules,
         viewport_width,
+        parent_vars,
     )
 }
 
@@ -1356,6 +1578,7 @@ fn resolve_element_style_pos(
     inline_decls: &[Declaration],
     rules: &[CssRule],
     viewport_width: u32,
+    parent_vars: &HashMap<String, String>,
 ) -> ResolvedStyle {
     let mut style = ResolvedStyle {
         font_size: match tag {
@@ -1366,6 +1589,8 @@ fn resolve_element_style_pos(
             _ => 16,
         },
         font_family: matches!(tag, "code" | "pre" | "kbd").then(|| "monospace".to_string()),
+        white_space: (tag == "pre").then(|| "pre".to_string()),
+        css_vars: parent_vars.clone(),
         display: if is_inline_html_tag(tag) {
             "inline".to_string()
         } else {
@@ -1454,11 +1679,25 @@ fn resolve_element_style_pos(
         }
     }
 
-    // CSS Kaskadı: Düşük özgüllükten yükseğe, eşit özgüllükte kaynak sırasıyla uygula!
+    // CSS Kaskadı: Önce özel değişken (--*) kapsamını güncelle, sonra normal bildirileri uygula!
     normal_matches.sort_by_key(|&(spec, idx, _)| (spec, idx));
+    for &(_, _, rule) in &normal_matches {
+        for decl in &rule.declarations {
+            if decl.property.starts_with("--") {
+                apply_declaration(decl, &mut style);
+            }
+        }
+    }
+    for decl in inline_decls {
+        if decl.property.starts_with("--") {
+            apply_declaration(decl, &mut style);
+        }
+    }
     for (_, _, rule) in normal_matches {
         for decl in &rule.declarations {
-            apply_declaration(decl, &mut style);
+            if !decl.property.starts_with("--") {
+                apply_declaration(decl, &mut style);
+            }
         }
     }
 
@@ -1490,7 +1729,8 @@ fn resolve_element_style_pos(
                 decl.property.as_str(),
                 "border" | "border-color" | "outline-color" | "outline"
             ) {
-                if let Some(col) = extract_border_color(&decl.value) {
+                let resolved_b = resolve_css_var_expr(&decl.value, &style.css_vars, 0);
+                if let Some(col) = extract_border_color(&resolved_b) {
                     style.focus_border_color = Some(col);
                 }
             } else if matches!(decl.property.as_str(), "background-color" | "background") {
@@ -1504,7 +1744,9 @@ fn resolve_element_style_pos(
     }
 
     for decl in inline_decls {
-        apply_declaration(decl, &mut style);
+        if !decl.property.starts_with("--") {
+            apply_declaration(decl, &mut style);
+        }
     }
 
     style
@@ -1592,6 +1834,7 @@ pub fn resolve_body_background_for_viewport(
     rules: &[CssRule],
     viewport_width: u32,
 ) -> Option<String> {
+    let root_vars = extract_root_css_vars(rules, viewport_width);
     let html_ancestors = vec![AncestorInfo {
         tag: "html".to_string(),
         id: None,
@@ -1611,6 +1854,7 @@ pub fn resolve_body_background_for_viewport(
             &own.inline_decls,
             rules,
             viewport_width,
+            &root_vars,
         );
         if style.bg_color.is_some() {
             return style.bg_color;
@@ -1631,6 +1875,7 @@ pub fn resolve_body_background_for_viewport(
         &[],
         rules,
         viewport_width,
+        &root_vars,
     );
     style.bg_color
 }
@@ -1670,9 +1915,11 @@ pub fn compute_layout_with_images(
     let mut inline_x: u32 = base_x;
     let mut last_inline_height: u32 = 0;
 
+    let root_vars = extract_root_css_vars(rules, viewport_width);
     let initial_ctx = NodeContext {
         tag: "body".to_string(),
         viewport_width,
+        inherited_css_vars: root_vars,
         ..Default::default()
     };
 
@@ -1801,6 +2048,10 @@ fn layout_node(
                     is_fixed: false,
                     sticky_top: None,
                     has_oninput: false,
+                    text_decoration: 0,
+                    border_sides: 15,
+                    has_onkey: false,
+                    has_onsubmit: ctx.form_has_onsubmit,
                 });
 
                 *inline_x += box_w + 10;
@@ -1866,6 +2117,10 @@ fn layout_node(
                     is_fixed: false,
                     sticky_top: None,
                     has_oninput: false,
+                    text_decoration: 0,
+                    border_sides: 0,
+                    has_onkey: false,
+                    has_onsubmit: false,
                 });
                 *current_y += 18;
                 return;
@@ -1921,6 +2176,10 @@ fn layout_node(
                     is_fixed: false,
                     sticky_top: None,
                     has_oninput: false,
+                    text_decoration: 0,
+                    border_sides: 0,
+                    has_onkey: false,
+                    has_onsubmit: false,
                 });
                 *inline_x += svg_w + 10;
                 *last_inline_height = (*last_inline_height).max(svg_h);
@@ -2015,6 +2274,10 @@ fn layout_node(
                     is_fixed: false,
                     sticky_top: None,
                     has_oninput: false,
+                    text_decoration: 0,
+                    border_sides: 15,
+                    has_onkey: false,
+                    has_onsubmit: ctx.form_has_onsubmit,
                 });
 
                 *current_y += img_h + 14;
@@ -2097,6 +2360,10 @@ fn layout_node(
                         is_fixed: false,
                         sticky_top: None,
                         has_oninput: false,
+                        text_decoration: 0,
+                        border_sides: 15,
+                        has_onkey: false,
+                        has_onsubmit: ctx.form_has_onsubmit,
                     });
                     *inline_x += box_size + 8;
                     *last_inline_height = (*last_inline_height).max(box_size + 4);
@@ -2124,6 +2391,7 @@ fn layout_node(
                     &ctrl_own.inline_decls,
                     rules,
                     ctx.viewport_width,
+                    &ctx.inherited_css_vars,
                 );
 
                 let display_text = if !value_attr.is_empty() {
@@ -2158,6 +2426,14 @@ fn layout_node(
                 } else {
                     ctrl_style.shadow_layers
                 };
+                let has_custom_ctrl_border = ctrl_style.border_color.is_some();
+                let ctrl_border_sides = if has_custom_ctrl_border {
+                    ctrl_style.border_sides
+                } else {
+                    15
+                };
+                let ctrl_has_onkey =
+                    node.get_attribute("onkeydown").is_some() || node.get_attribute("onkeyup").is_some();
                 boxes.push(LayoutBox {
                     tag: if is_submit {
                         "button".to_string()
@@ -2207,7 +2483,11 @@ fn layout_node(
                     is_post_form: ctx.form_method_post,
                     is_multiline: false,
                     is_checked: false,
-                    control_value: None,
+                    control_value: if is_submit || value_attr.is_empty() {
+                        None
+                    } else {
+                        Some(value_attr.to_string())
+                    },
                     border_radius: ctrl_style.border_radius.max(5),
                     has_shadow: shadow_layers > 0,
                     shadow_layers,
@@ -2223,6 +2503,10 @@ fn layout_node(
                     is_fixed: false,
                     sticky_top: None,
                     has_oninput: node.get_attribute("oninput").is_some(),
+                    text_decoration: ctrl_style.text_decoration,
+                    border_sides: ctrl_border_sides,
+                    has_onkey: ctrl_has_onkey,
+                    has_onsubmit: ctx.form_has_onsubmit,
                 });
 
                 *inline_x += box_w + 10;
@@ -2277,6 +2561,7 @@ fn layout_node(
                     &ctrl_own.inline_decls,
                     rules,
                     ctx.viewport_width,
+                    &ctx.inherited_css_vars,
                 );
                 let box_h = rows * 20 + 14;
                 let max_ta_w = avail_width.max(48);
@@ -2284,6 +2569,13 @@ fn layout_node(
                     .clamp(avail_width.min(200), 460)
                     .min(max_ta_w);
 
+                let ta_border_sides = if ctrl_style.border_color.is_some() {
+                    ctrl_style.border_sides
+                } else {
+                    15
+                };
+                let ta_has_onkey =
+                    node.get_attribute("onkeydown").is_some() || node.get_attribute("onkeyup").is_some();
                 boxes.push(LayoutBox {
                     tag: "textarea".to_string(),
                     text: display_text,
@@ -2309,7 +2601,7 @@ fn layout_node(
                     is_post_form: ctx.form_method_post,
                     is_multiline: true,
                     is_checked: false,
-                    control_value: None,
+                    control_value: (!inner_default.is_empty()).then_some(inner_default),
                     border_radius: ctrl_style.border_radius.max(6),
                     has_shadow: ctrl_style.shadow_layers > 0,
                     shadow_layers: ctrl_style.shadow_layers,
@@ -2325,6 +2617,10 @@ fn layout_node(
                     is_fixed: false,
                     sticky_top: None,
                     has_oninput: node.get_attribute("oninput").is_some(),
+                    text_decoration: ctrl_style.text_decoration,
+                    border_sides: ta_border_sides,
+                    has_onkey: ta_has_onkey,
+                    has_onsubmit: ctx.form_has_onsubmit,
                 });
 
                 *current_y += box_h + 12;
@@ -2346,6 +2642,7 @@ fn layout_node(
                 &own.inline_decls,
                 rules,
                 ctx.viewport_width,
+                &ctx.inherited_css_vars,
             );
             if own_style.display == "none" {
                 return;
@@ -2407,7 +2704,21 @@ fn layout_node(
                 next_ctx.form_method_post = node
                     .get_attribute("method")
                     .is_some_and(|m| m.trim().eq_ignore_ascii_case("post"));
+                next_ctx.form_has_onsubmit = node.get_attribute("onsubmit").is_some();
             }
+            next_ctx.inherited_css_vars = own_style.css_vars.clone();
+            if own_style.text_decoration == 0 {
+                own_style.text_decoration = ctx.inherited_text_decoration & 6;
+            }
+            next_ctx.inherited_text_decoration = own_style.text_decoration & 6;
+            if own_style.white_space.is_none() {
+                own_style.white_space = if tag_name == "pre" {
+                    Some("pre".to_string())
+                } else {
+                    ctx.inherited_white_space.clone()
+                };
+            }
+            next_ctx.inherited_white_space = own_style.white_space.clone();
             if own_style.text_align != "left" {
                 next_ctx.text_align = Some(own_style.text_align.clone());
             }
@@ -2532,7 +2843,7 @@ fn layout_node(
                     "div" | "section" | "article" | "header" | "footer" | "main" | "nav" | "span"
                 )
                 && (own_style.bg_color.is_some()
-                    || own_style.border_color.is_some()
+                    || (own_style.border_color.is_some() && own_style.border_sides != 0)
                     || own_style.shadow_layers > 0);
 
             if is_table {
@@ -2580,6 +2891,7 @@ fn layout_node(
                             &c_own.inline_decls,
                             rules,
                             ctx.viewport_width,
+                            &next_ctx.inherited_css_vars,
                         );
                         c_style
                             .width
@@ -2642,6 +2954,10 @@ fn layout_node(
                         is_fixed: false,
                         sticky_top: None,
                         has_oninput: false,
+                        text_decoration: 0,
+                        border_sides: own_style.border_sides,
+                        has_onkey: false,
+                        has_onsubmit: false,
                     });
                     next_ctx.container_painted_bg = true;
                     Some(ci)
@@ -2759,6 +3075,10 @@ fn layout_node(
                         is_fixed: false,
                         sticky_top: None,
                         has_oninput: false,
+                        text_decoration: 0,
+                        border_sides: own_style.border_sides,
+                        has_onkey: false,
+                        has_onsubmit: false,
                     });
                     next_ctx.container_painted_bg = true;
                     (pt, pr, pb, pl, Some((ci, box_start_y)))
@@ -2884,6 +3204,10 @@ fn layout_node(
                         is_fixed: false,
                         sticky_top: None,
                         has_oninput: false,
+                        text_decoration: 0,
+                        border_sides: own_style.border_sides,
+                        has_onkey: false,
+                        has_onsubmit: false,
                     });
                     next_ctx.container_painted_bg = true;
                     (pt, pr, pb, pl, Some((ci, box_start_y)))
@@ -2916,6 +3240,7 @@ fn layout_node(
                             &c_own.inline_decls,
                             rules,
                             ctx.viewport_width,
+                            &next_ctx.inherited_css_vars,
                         );
                         if let Some(w_spec) = c_style.width {
                             let resolved = w_spec.resolve(usable_w);
@@ -3045,6 +3370,10 @@ fn layout_node(
                     is_fixed: false,
                     sticky_top: None,
                     has_oninput: false,
+                    text_decoration: 0,
+                    border_sides: own_style.border_sides,
+                    has_onkey: false,
+                    has_onsubmit: false,
                 });
 
                 next_ctx.container_painted_bg = true;
@@ -3208,6 +3537,7 @@ fn layout_node(
             {
                 style.bg_color = None;
                 style.border_color = None;
+                style.border_sides = 0;
                 style.hover_bg_color = None;
                 style.has_shadow = false;
             }
@@ -3217,6 +3547,12 @@ fn layout_node(
             let text_is_italic = style
                 .font_italic
                 .unwrap_or(matches!(current_tag, "em" | "i"));
+            let ws = style
+                .white_space
+                .as_deref()
+                .unwrap_or(if current_tag == "pre" { "pre" } else { "normal" });
+            let is_nowrap = ws == "nowrap";
+            let is_pre = ws == "pre" || ws == "pre-wrap";
 
             let pad_t = style.padding_top;
             let pad_l = style.padding_left;
@@ -3233,12 +3569,13 @@ fn layout_node(
             // GERÇEK SATIR İÇİ (INLINE) AKIŞ:
             // Uzun/kısa tüm inline öğeler (`a`, `span`, `b`, `em`, `code`, `button`, `inline-block`)
             // ve karma `<p>`/`<li>`/`<div>` içindeki metin düğümleri mevcut satır genişliğine göre
-            // kelimelerle akıp gerektiğinde bir alt satıra taşar!
-            let is_inline_flow = (is_inline_html_tag(current_tag) && style.display != "block")
+            // kelimelerle akıp gerektiğinde bir alt satıra taşar (`white-space: nowrap` hariç)!
+            let is_inline_flow = ((is_inline_html_tag(current_tag) && style.display != "block")
                 || style.display == "inline-block"
                 || style.display == "inline"
                 || (matches!(current_tag, "p" | "li" | "div" | "td")
-                    && (*inline_x > base_x || ctx.parent_has_inline_children));
+                    && (*inline_x > base_x || ctx.parent_has_inline_children)))
+                && !is_pre;
 
             if is_inline_flow {
                 let is_pill_or_btn = current_tag == "button"
@@ -3247,6 +3584,71 @@ fn layout_node(
                 let extra_w = if is_pill_or_btn { 16 } else { 4 } + pad_l + pad_r;
                 let row_gap = if is_pill_or_btn { 10 } else { 6 };
                 let words: Vec<&str> = text.split_whitespace().collect();
+
+                if is_nowrap && !words.is_empty() {
+                    let single_line = words.join(" ");
+                    let single_w = ((single_line.chars().count() as u32 * char_w) + extra_w).max(40);
+                    if *inline_x + single_w > base_x + avail_width && *inline_x > base_x {
+                        *current_y += (*last_inline_height).max(line_height) + 6;
+                        *inline_x = base_x;
+                        *last_inline_height = 0;
+                    }
+                    let clamped_w = single_w.min(ctx.viewport_width.max(avail_width));
+                    boxes.push(LayoutBox {
+                        tag: current_tag.to_string(),
+                        text: single_line,
+                        x: *inline_x,
+                        y: *current_y,
+                        width: clamped_w,
+                        height: line_height,
+                        color: style.color.clone(),
+                        bg_color: style.bg_color.clone(),
+                        border_color: style.border_color.clone(),
+                        font_size: style.font_size,
+                        padding: pad,
+                        text_align: style.text_align.clone(),
+                        href: ctx.href.clone(),
+                        image_src: None,
+                        onclick: ctx.onclick.clone(),
+                        input_name: None,
+                        form_action: if current_tag == "button" {
+                            ctx.form_action.clone()
+                        } else {
+                            None
+                        },
+                        is_submit: current_tag == "button"
+                            && ctx.form_action.is_some()
+                            && ctx.onclick.is_none(),
+                        is_password: false,
+                        is_post_form: ctx.form_method_post,
+                        is_multiline: false,
+                        is_checked: false,
+                        control_value: None,
+                        border_radius: style.border_radius,
+                        has_shadow: style.has_shadow,
+                        shadow_layers: style.shadow_layers,
+                        is_bold: text_is_bold,
+                        is_italic: text_is_italic,
+                        z_index: style.z_index,
+                        opacity_pct: style.opacity_pct.unwrap_or(100),
+                        font_family: style.font_family.clone(),
+                        hover_color: style.hover_color.clone(),
+                        hover_bg_color: style.hover_bg_color.clone(),
+                        focus_border_color: None,
+                        focus_bg_color: None,
+                        is_fixed: false,
+                        sticky_top: None,
+                        has_oninput: false,
+                        text_decoration: style.text_decoration,
+                        border_sides: style.border_sides,
+                        has_onkey: false,
+                        has_onsubmit: current_tag == "button" && ctx.form_has_onsubmit,
+                    });
+                    *inline_x += clamped_w + row_gap;
+                    *last_inline_height = (*last_inline_height).max(line_height);
+                    return;
+                }
+
                 let mut wi = 0usize;
 
                 while wi < words.len() {
@@ -3317,6 +3719,10 @@ fn layout_node(
                         is_fixed: false,
                         sticky_top: None,
                         has_oninput: false,
+                        text_decoration: style.text_decoration,
+                        border_sides: style.border_sides,
+                        has_onkey: false,
+                        has_onsubmit: current_tag == "button" && ctx.form_has_onsubmit,
                     });
 
                     *inline_x += item_w + row_gap;
@@ -3347,12 +3753,27 @@ fn layout_node(
             };
 
             let inner_wrap_w = width.saturating_sub(pad * 2 + 12).max(60);
-            let lines = wrap_text(&formatted_text, inner_wrap_w, style.font_size);
+            let lines: Vec<String> = if is_pre {
+                let raw_lines: Vec<String> = formatted_text
+                    .split('\n')
+                    .map(|l| l.trim_end_matches('\r').to_string())
+                    .collect();
+                if raw_lines.is_empty() {
+                    vec![formatted_text]
+                } else {
+                    raw_lines
+                }
+            } else if is_nowrap {
+                vec![formatted_text.split_whitespace().collect::<Vec<_>>().join(" ")]
+            } else {
+                wrap_text(&formatted_text, inner_wrap_w, style.font_size)
+            };
             let line_count = lines.len();
 
             // Eğer çok satırlı bir paragrafın kendi bg/border'ı varsa onu da tek bir arka plan kutusunda birleştir:
-            let has_own_frame =
-                line_count > 1 && (style.bg_color.is_some() || style.border_color.is_some());
+            let has_own_frame = line_count > 1
+                && (style.bg_color.is_some()
+                    || (style.border_color.is_some() && style.border_sides != 0));
             if has_own_frame {
                 let total_frame_h =
                     (line_count as u32) * (base_line_h + 4) + pad * 2;
@@ -3395,6 +3816,10 @@ fn layout_node(
                     is_fixed: false,
                     sticky_top: None,
                     has_oninput: false,
+                    text_decoration: 0,
+                    border_sides: style.border_sides,
+                    has_onkey: false,
+                    has_onsubmit: false,
                 });
                 *current_y += pad;
             }
@@ -3402,6 +3827,11 @@ fn layout_node(
             for (idx, line) in lines.into_iter().enumerate() {
                 let y = *current_y;
                 let h = if has_own_frame { base_line_h } else { line_height };
+                let box_w = if is_nowrap {
+                    ((line.chars().count() as u32 * char_w) + pad * 2 + 16).max(width)
+                } else {
+                    width
+                };
                 boxes.push(LayoutBox {
                     tag: current_tag.to_string(),
                     text: line,
@@ -3410,7 +3840,7 @@ fn layout_node(
                     width: if has_own_frame {
                         width.saturating_sub(pad * 2)
                     } else {
-                        width
+                        box_w
                     },
                     height: h,
                     color: style.color.clone(),
@@ -3461,6 +3891,10 @@ fn layout_node(
                     is_fixed: false,
                     sticky_top: None,
                     has_oninput: false,
+                    text_decoration: style.text_decoration,
+                    border_sides: if has_own_frame { 0 } else { style.border_sides },
+                    has_onkey: false,
+                    has_onsubmit: false,
                 });
 
                 if idx + 1 < line_count {
@@ -3706,6 +4140,7 @@ fn compute_table_column_widths(
                     &c_own.inline_decls,
                     rules,
                     parent_ctx.viewport_width,
+                    &parent_ctx.inherited_css_vars,
                 );
                 if let Some(w_spec) = c_style.width {
                     fixed_w[ci] = Some(w_spec.resolve(usable_w).clamp(40, usable_w));
@@ -3857,6 +4292,7 @@ fn layout_table_element(
             &tr_own.inline_decls,
             rules,
             row_ctx.viewport_width,
+            &row_ctx.inherited_css_vars,
         );
         let mut cell_parent_ctx = row_ctx.clone();
         cell_parent_ctx.ancestors = tr_ancestors;
@@ -3902,6 +4338,7 @@ fn layout_table_element(
                 &cell_own.inline_decls,
                 rules,
                 cell_parent_ctx.viewport_width,
+                &cell_parent_ctx.inherited_css_vars,
             );
             if tr_style.bg_color.is_some() && cell_style.bg_color.is_none() {
                 cell_style.bg_color = tr_style.bg_color.clone();
@@ -3987,6 +4424,16 @@ fn layout_table_element(
                     is_fixed: false,
                     sticky_top: None,
                     has_oninput: false,
+                    text_decoration: cell_style.text_decoration,
+                    border_sides: if cell_style.border_color.is_some() {
+                        cell_style.border_sides
+                    } else if table_has_border {
+                        15
+                    } else {
+                        0
+                    },
+                    has_onkey: false,
+                    has_onsubmit: false,
                 });
                 row_cell_box_indices.push(frame_idx);
                 inner_ctx.container_painted_bg = true;
@@ -4745,5 +5192,80 @@ mod tests {
         assert_eq!(inp.focus_border_color.as_deref(), Some("#dc2626"));
         assert_eq!(inp.focus_bg_color.as_deref(), Some("#fef2f2"));
         assert!(inp.width <= 120, "Ic ice tablo hucresinde input genisligi sigmali: {}", inp.width);
+    }
+
+    #[test]
+    fn test_v044_css_vars_text_decoration_white_space_ve_kismi_kenarlik() {
+        let css = concat!(
+            ":root { --tema-yazi: #dc2626; --tema-arka: #f0fdf4; }",
+            ".yerel-kapsam { --tema-yazi: #1d4ed8; }",
+            ".vurgulu { color: var(--tema-yazi); background-color: var(--olmayan-renk, #fef3c7); border-left: 4px solid #2563eb; border-bottom: 2px solid #059669; padding: 8px; }",
+            "a.duz { text-decoration: none; }",
+            ".cizili { text-decoration: line-through; }",
+            ".tek-satir { white-space: nowrap; }",
+            ".onceden-bicimli { white-space: pre; }"
+        );
+        let html = concat!(
+            "<body>",
+            "<div class=\"yerel-kapsam\">",
+            "  <p class=\"vurgulu\">YerelVarMetin</p>",
+            "</div>",
+            "<a class=\"duz\" href=\"https://example.com\">AltCizgisiz</a>",
+            "<span class=\"cizili\">UstuCizili</span>",
+            "<div style=\"width: 110px;\"><p class=\"tek-satir\">Bu uzun metin hic kirilmadan tek satirda kalmalidir</p></div>",
+            "<div class=\"onceden-bicimli\">IlkPreSatir\nIkinciPreSatir</div>",
+            "<form onsubmit=\"kontrol()\">",
+            "  <input type=\"text\" name=\"ad\" value=\"Baslangic\" onkeydown=\"tus()\">",
+            "  <textarea name=\"aciklama\">NotSatiri</textarea>",
+            "  <button type=\"submit\">Gonder</button>",
+            "</form>",
+            "</body>"
+        );
+        let boxes = compute_layout(&parse_html(html), &parse_css(css), 860);
+
+        let vurgulu = boxes
+            .iter()
+            .find(|b| b.text == "YerelVarMetin")
+            .expect("YerelVarMetin kutusu bulunmali");
+        assert_eq!(vurgulu.color, "#1d4ed8");
+        assert_eq!(vurgulu.bg_color.as_deref(), Some("#fef3c7"));
+        // border-bottom (4) | border-left (8) = 12
+        assert_eq!(vurgulu.border_sides, 12);
+
+        let duz_link = boxes.iter().find(|b| b.text == "AltCizgisiz").unwrap();
+        assert_eq!(duz_link.text_decoration, 1);
+
+        let ustu = boxes.iter().find(|b| b.text == "UstuCizili").unwrap();
+        assert_eq!(ustu.text_decoration, 4);
+
+        let nowrap_sayisi = boxes
+            .iter()
+            .filter(|b| b.text.contains("Bu uzun metin"))
+            .count();
+        assert_eq!(nowrap_sayisi, 1, "white-space: nowrap tek satirda kalmali");
+
+        assert!(boxes.iter().any(|b| b.text == "IlkPreSatir"));
+        assert!(boxes.iter().any(|b| b.text == "IkinciPreSatir"));
+
+        let inp = boxes
+            .iter()
+            .find(|b| b.tag == "input" && b.input_name.as_deref() == Some("ad"))
+            .unwrap();
+        assert!(inp.has_onkey);
+        assert!(inp.has_onsubmit);
+        assert_eq!(inp.control_value.as_deref(), Some("Baslangic"));
+
+        let ta = boxes
+            .iter()
+            .find(|b| b.tag == "textarea" && b.input_name.as_deref() == Some("aciklama"))
+            .unwrap();
+        assert!(ta.has_onsubmit);
+        assert_eq!(ta.control_value.as_deref(), Some("NotSatiri"));
+
+        let btn = boxes
+            .iter()
+            .find(|b| b.tag == "button" && b.text == "Gonder")
+            .unwrap();
+        assert!(btn.has_onsubmit);
     }
 }
