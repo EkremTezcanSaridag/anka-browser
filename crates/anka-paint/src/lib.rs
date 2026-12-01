@@ -1171,6 +1171,10 @@ pub struct PaintCommand {
     pub is_fixed: bool,
     pub sticky_top: Option<i32>,
     pub has_oninput: bool,
+    pub text_decoration: u8,
+    pub border_sides: u8,
+    pub has_onkey: bool,
+    pub has_onsubmit: bool,
 }
 
 /// `is_fixed` ve `sticky_top` konumlandırmasını dikkate alarak çizim Y koordinatını hesaplar.
@@ -1370,6 +1374,10 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             is_fixed: b.is_fixed,
             sticky_top: b.sticky_top,
             has_oninput: b.has_oninput,
+            text_decoration: b.text_decoration,
+            border_sides: if border_color.is_some() { b.border_sides } else { 0 },
+            has_onkey: b.has_onkey,
+            has_onsubmit: b.has_onsubmit,
         });
     }
 
@@ -1422,6 +1430,10 @@ mod tests {
                 is_fixed: false,
                 sticky_top: None,
                 has_oninput: false,
+                text_decoration: 0,
+                border_sides: 0,
+                has_onkey: false,
+                has_onsubmit: false,
             },
             LayoutBox {
                 tag: "h1".to_string(),
@@ -1462,6 +1474,10 @@ mod tests {
                 is_fixed: false,
                 sticky_top: None,
                 has_oninput: false,
+                text_decoration: 0,
+                border_sides: 15,
+                has_onkey: false,
+                has_onsubmit: false,
             },
         ];
 
@@ -1676,6 +1692,10 @@ mod tests {
                 has_oninput: false,
                 is_fixed: true,
                 sticky_top: None,
+                text_decoration: 0,
+                border_sides: 0,
+                has_onkey: false,
+                has_onsubmit: false,
             },
             LayoutBox {
                 tag: "div".to_string(),
@@ -1716,6 +1736,10 @@ mod tests {
                 is_fixed: false,
                 sticky_top: Some(12),
                 has_oninput: false,
+                text_decoration: 0,
+                border_sides: 0,
+                has_onkey: false,
+                has_onsubmit: false,
             },
         ]);
         assert_eq!(effective_draw_y(&cmds[1], 300), 24);

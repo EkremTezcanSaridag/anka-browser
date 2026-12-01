@@ -415,6 +415,8 @@ pub struct JsRuntime {
     pub local_storage_dirty: bool,
     /// Sayfa içinde `sessionStorage` güncellendiyse işçi sekme deposu yenilenir
     pub session_storage_dirty: bool,
+    /// Olay dinleyicisi `event.preventDefault()` çağırdıysa veya `false` döndürdüyse `true` olur
+    pub event_default_prevented: bool,
 }
 
 impl JsRuntime {
@@ -473,6 +475,44 @@ impl JsRuntime {
             return self.call_function_by_name(bare, args, dom, &mut steps);
         }
         self.eval(trimmed, dom)
+    }
+
+    /// DOM olayı (`keydown`, `keyup`, `submit`, vb.) için `event` nesnesini bağlayıp dinleyiciyi yürütür.
+    /// Dinleyici `event.preventDefault()` çağırır veya `false` döndürürse `true` döner.
+    pub fn invoke_event_handler(
+        &mut self,
+        event_type: &str,
+        handler: &str,
+        key: Option<&str>,
+        target_value: Option<&str>,
+        dom: &mut DomNode,
+    ) -> bool {
+        let mut ev_map = BTreeMap::new();
+        ev_map.insert("type".to_string(), JsValue::Str(event_type.to_string()));
+        if let Some(k) = key {
+            ev_map.insert("key".to_string(), JsValue::Str(k.to_string()));
+        }
+        if let Some(v) = target_value {
+            ev_map.insert("value".to_string(), JsValue::Str(v.to_string()));
+        }
+        let ev_obj = JsValue::Object(ev_map);
+        let prev_event = self.variables.insert("event".to_string(), ev_obj.clone());
+        self.event_default_prevented = false;
+
+        let ret = self.invoke_callback(handler, vec![ev_obj], dom);
+        if matches!(ret, JsValue::Bool(false)) {
+            self.event_default_prevented = true;
+        }
+
+        match prev_event {
+            Some(old) => {
+                self.variables.insert("event".to_string(), old);
+            }
+            None => {
+                self.variables.remove("event");
+            }
+        }
+        self.event_default_prevented
     }
 
     /// Belirtilen süre (`elapsed_ms`) dolan bekleyen `setTimeout` görevlerini yürütür.
@@ -542,6 +582,10 @@ impl JsRuntime {
             "value" => {
                 let val = self
                     .with_target_node_mut(dom, target_id, |n| {
+                        if matches!(&n.node_type, NodeType::Element(t) if t.eq_ignore_ascii_case("textarea"))
+                        {
+                            return n.get_text();
+                        }
                         if matches!(&n.node_type, NodeType::Element(t) if t.eq_ignore_ascii_case("select"))
                         {
                             fn read_sel(node: &DomNode) -> Option<String> {
@@ -1009,103 +1053,10 @@ impl JsRuntime {
                 return val;
             }
 
-            // `.appendChild(childNode)`
-            if let (
-                Some(Token::Dot),
-                Some(Token::Ident(method_name)),
-                Some(Token::LParen),
-            ) = (tokens.get(*pos), tokens.get(*pos + 1), tokens.get(*pos + 2))
-                && method_name == "appendChild"
-            {
-                *pos += 3;
-                let args = self.parse_call_args(tokens, pos, dom, steps);
-                if let Some(JsValue::ElementRef(child_ref)) = args.first().cloned() {
-                    if let Some(uid) = child_ref.strip_prefix("created:")
-                        && let Some(child_node) = self.created_nodes.remove(uid)
-                    {
-                        self.with_target_node_mut(dom, &target_id, |parent| {
-                            parent.children.push(child_node);
-                        });
-                    }
-                    return JsValue::ElementRef(child_ref);
-                }
-                return JsValue::Undefined;
-            }
-
-            // `.remove()`
-            if let (
-                Some(Token::Dot),
-                Some(Token::Ident(method_name)),
-                Some(Token::LParen),
-            ) = (tokens.get(*pos), tokens.get(*pos + 1), tokens.get(*pos + 2))
-                && method_name == "remove"
-            {
-                *pos += 3;
-                let _ = self.parse_call_args(tokens, pos, dom, steps);
-                if let Some(uid) = target_id.strip_prefix("created:") {
-                    if self.created_nodes.remove(uid).is_none() {
-                        dom.remove_by_attr("data-anka-ref", uid);
-                    }
-                } else if let Some(sel) = target_id.strip_prefix("qs:") {
-                    dom.remove_by_selector(sel);
-                } else {
-                    dom.remove_by_selector(&format!("#{target_id}"));
-                }
-                return JsValue::Undefined;
-            }
-
-            // `.addEventListener("click" | "change" | "input", handler)`
-            if let (
-                Some(Token::Dot),
-                Some(Token::Ident(method_name)),
-                Some(Token::LParen),
-            ) = (tokens.get(*pos), tokens.get(*pos + 1), tokens.get(*pos + 2))
-                && method_name == "addEventListener"
-            {
-                *pos += 3;
-                let args = self.parse_call_args(tokens, pos, dom, steps);
-                let event_type = args.first().map_or_else(String::new, JsValue::to_js_string);
-                let raw_handler = args.get(1).map_or_else(String::new, JsValue::to_js_string);
-                let attr_opt = match event_type.to_ascii_lowercase().as_str() {
-                    "click" => Some("onclick"),
-                    "change" => Some("onchange"),
-                    "input" => Some("oninput"),
-                    _ => None,
-                };
-                if let Some(attr) = attr_opt
-                    && !raw_handler.trim().is_empty()
-                {
-                    let h = raw_handler.trim();
-                    let call_code = if h.contains('(') || h.contains(';') {
-                        h.to_string()
-                    } else {
-                        format!("{h}()")
-                    };
-                    self.with_target_node_mut(dom, &target_id, |node| {
-                        node.set_attribute(attr, &call_code);
-                    });
-                }
-                return JsValue::Undefined;
-            }
-
-            // `.setAttribute("attr", "val")`
-            if let (
-                Some(Token::Dot),
-                Some(Token::Ident(method_name)),
-                Some(Token::LParen),
-            ) = (tokens.get(*pos), tokens.get(*pos + 1), tokens.get(*pos + 2))
-                && method_name == "setAttribute"
-            {
-                *pos += 3;
-                let args = self.parse_call_args(tokens, pos, dom, steps);
-                if args.len() >= 2 {
-                    let attr = args[0].to_js_string();
-                    let val_s = args[1].to_js_string();
-                    self.with_target_node_mut(dom, &target_id, |node| {
-                        node.set_attribute(&attr, &val_s);
-                    });
-                }
-                return JsValue::Undefined;
+            // `.appendChild`, `.remove`, `.addEventListener`, `.setAttribute`, `.getAttribute`,
+            // `.removeAttribute`, `.hasAttribute`, `.classList`, ve okunabilir özellikler:
+            if let Some(res) = self.eval_element_member_call(dom, &target_id, tokens, pos, steps) {
+                return res;
             }
 
             // `.style.color = ...` veya `.style.backgroundColor = ...`
@@ -1601,25 +1552,16 @@ impl JsRuntime {
                             } else {
                                 raw_arg
                             };
-                            // Ardından `.innerText`, `.textContent`, `.innerHTML`, `.className`, `.value` veya `.classList` geliyorsa oku:
-                            if matches!(tokens.get(*pos), Some(Token::Dot))
-                                && let Some(Token::Ident(sub)) = tokens.get(*pos + 1).cloned()
-                            {
-                                if sub == "classList" {
-                                    *pos += 2;
-                                    return self.eval_classlist_access(
-                                        dom,
-                                        &target_ref,
-                                        tokens,
-                                        pos,
-                                        steps,
-                                    );
-                                }
-                                if let Some(prop_val) = self.read_element_prop(dom, &target_ref, &sub)
-                                {
-                                    *pos += 2;
-                                    return prop_val;
-                                }
+                            // Ardından `.getAttribute(...)`, `.setAttribute(...)`, `.removeAttribute(...)`,
+                            // `.hasAttribute(...)`, `.classList`, `.addEventListener(...)` veya özellik erişimi geliyorsa yürüt:
+                            if let Some(member_val) = self.eval_element_member_call(
+                                dom,
+                                &target_ref,
+                                tokens,
+                                pos,
+                                steps,
+                            ) {
+                                return member_val;
                             }
                             return JsValue::ElementRef(target_ref);
                         }
@@ -1760,20 +1702,24 @@ impl JsRuntime {
                     }
                 }
 
-                // 4. Değişken veya fonksiyon referansı okuması (+ `.innerText` / `.value` / `.classList` okuması)
+                // 4. Değişken veya fonksiyon referansı okuması (`event.preventDefault()`, DOM metod/özellikleri)
                 if let Some(val) = self.variables.get(&name).cloned() {
-                    if let JsValue::ElementRef(ref id) = val
+                    if matches!(val, JsValue::Object(_))
                         && matches!(tokens.get(*pos), Some(Token::Dot))
-                        && let Some(Token::Ident(sub)) = tokens.get(*pos + 1).cloned()
+                        && let Some(Token::Ident(m)) = tokens.get(*pos + 1).cloned()
+                        && m == "preventDefault"
+                        && matches!(tokens.get(*pos + 2), Some(Token::LParen))
                     {
-                        if sub == "classList" {
-                            *pos += 2;
-                            return self.eval_classlist_access(dom, id, tokens, pos, steps);
-                        }
-                        if let Some(prop_val) = self.read_element_prop(dom, id, &sub) {
-                            *pos += 2;
-                            return prop_val;
-                        }
+                        *pos += 3;
+                        let _ = self.parse_call_args(tokens, pos, dom, steps);
+                        self.event_default_prevented = true;
+                        return JsValue::Undefined;
+                    }
+                    if let JsValue::ElementRef(ref id) = val
+                        && let Some(member_val) =
+                            self.eval_element_member_call(dom, id, tokens, pos, steps)
+                    {
+                        return member_val;
                     }
                     return val;
                 }
@@ -1810,6 +1756,147 @@ impl JsRuntime {
             *pos += 1;
         }
         args
+    }
+
+    /// DOM öğesi üzerindeki `.getAttribute`, `.setAttribute`, `.removeAttribute`, `.hasAttribute`,
+    /// `.addEventListener`, `.appendChild`, `.remove`, `.classList` ve okunabilir özellikleri yürütür.
+    fn eval_element_member_call(
+        &mut self,
+        dom: &mut DomNode,
+        target_id: &str,
+        tokens: &[Token],
+        pos: &mut usize,
+        steps: &mut usize,
+    ) -> Option<JsValue> {
+        if !matches!(tokens.get(*pos), Some(Token::Dot)) {
+            return None;
+        }
+        let Token::Ident(member) = tokens.get(*pos + 1).cloned()? else {
+            return None;
+        };
+
+        if matches!(tokens.get(*pos + 2), Some(Token::LParen)) {
+            match member.as_str() {
+                "getAttribute" => {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let attr = args.first().map_or_else(String::new, JsValue::to_js_string);
+                    let found = self
+                        .with_target_node_mut(dom, target_id, |node| {
+                            node.get_attribute(&attr).map(str::to_string)
+                        })
+                        .flatten();
+                    return Some(found.map_or(JsValue::Null, JsValue::Str));
+                }
+                "hasAttribute" => {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let attr = args.first().map_or_else(String::new, JsValue::to_js_string);
+                    let has = self
+                        .with_target_node_mut(dom, target_id, |node| {
+                            node.get_attribute(&attr).is_some()
+                        })
+                        .unwrap_or(false);
+                    return Some(JsValue::Bool(has));
+                }
+                "setAttribute" => {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    if args.len() >= 2 {
+                        let attr = args[0].to_js_string();
+                        let val_s = args[1].to_js_string();
+                        self.with_target_node_mut(dom, target_id, |node| {
+                            node.set_attribute(&attr, &val_s);
+                        });
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                "removeAttribute" => {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    if let Some(attr_val) = args.first() {
+                        let attr = attr_val.to_js_string();
+                        self.with_target_node_mut(dom, target_id, |node| {
+                            node.remove_attribute(&attr);
+                        });
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                "addEventListener" => {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let event_type = args.first().map_or_else(String::new, JsValue::to_js_string);
+                    let raw_handler = args.get(1).map_or_else(String::new, JsValue::to_js_string);
+                    let attr_opt = match event_type.to_ascii_lowercase().as_str() {
+                        "click" => Some("onclick"),
+                        "change" => Some("onchange"),
+                        "input" => Some("oninput"),
+                        "keydown" => Some("onkeydown"),
+                        "keyup" => Some("onkeyup"),
+                        "submit" => Some("onsubmit"),
+                        _ => None,
+                    };
+                    if let Some(attr) = attr_opt
+                        && !raw_handler.trim().is_empty()
+                    {
+                        let h = raw_handler.trim();
+                        let call_code = if h.contains('(') || h.contains(';') {
+                            h.to_string()
+                        } else {
+                            format!("{h}()")
+                        };
+                        self.with_target_node_mut(dom, target_id, |node| {
+                            node.set_attribute(attr, &call_code);
+                        });
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                "appendChild" => {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    if let Some(JsValue::ElementRef(child_ref)) = args.first().cloned() {
+                        if let Some(uid) = child_ref.strip_prefix("created:")
+                            && let Some(child_node) = self.created_nodes.remove(uid)
+                        {
+                            self.with_target_node_mut(dom, target_id, |parent| {
+                                parent.children.push(child_node);
+                            });
+                        }
+                        return Some(JsValue::ElementRef(child_ref));
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                "remove" => {
+                    *pos += 3;
+                    let _ = self.parse_call_args(tokens, pos, dom, steps);
+                    if let Some(uid) = target_id.strip_prefix("created:") {
+                        if self.created_nodes.remove(uid).is_none() {
+                            dom.remove_by_attr("data-anka-ref", uid);
+                        }
+                    } else if let Some(sel) = target_id.strip_prefix("qs:") {
+                        dom.remove_by_selector(sel);
+                    } else {
+                        dom.remove_by_selector(&format!("#{target_id}"));
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                _ => return None,
+            }
+        }
+
+        if member == "classList" {
+            *pos += 2;
+            return Some(self.eval_classlist_access(dom, target_id, tokens, pos, steps));
+        }
+
+        if !matches!(tokens.get(*pos + 2), Some(Token::Eq))
+            && let Some(prop_val) = self.read_element_prop(dom, target_id, &member)
+        {
+            *pos += 2;
+            return Some(prop_val);
+        }
+
+        None
     }
 
     /// DOM öğesinin `.classList` API'sini (`.add`, `.remove`, `.toggle`, `.contains`, `.length`) yürütür.
@@ -2723,5 +2810,84 @@ mod tests {
         let girdi = dom.find_by_id_mut("girdi").unwrap();
         assert_eq!(girdi.get_attribute("oninput"), Some("girdi_degisti()"));
         assert_eq!(girdi.get_attribute("onchange"), Some("onay_is()"));
+    }
+
+    #[test]
+    fn test_v044_dom_attribute_api_textarea_value_ve_key_submit_olaylari() {
+        let mut dom = parse_html(concat!(
+            "<body>",
+            "<div id=\"kutu\" data-aktif=\"evet\">Merhaba</div>",
+            "<textarea id=\"not_alani\">IlkNot</textarea>",
+            "<input id=\"girdi\" type=\"text\" value=\"A\">",
+            "<form id=\"formum\" onsubmit=\"form_kontrol()\"><input id=\"ad\" type=\"text\" value=\"Anka\"></form>",
+            "<p id=\"cikti\"></p>",
+            "</body>"
+        ));
+        let mut js = JsRuntime::new();
+
+        js.eval(
+            r##"
+            let k = document.getElementById("kutu");
+            let ilk = k.getAttribute("data-aktif");
+            let var1 = k.hasAttribute("data-aktif");
+            k.setAttribute("data-rol", "yonetici");
+            k.removeAttribute("data-aktif");
+            let var2 = k.hasAttribute("data-aktif");
+
+            let ta = document.getElementById("not_alani");
+            let taIlk = ta.value;
+            ta.value = "GuncelNot";
+            let taSon = ta.value;
+
+            function tus_yakala() {
+                document.getElementById("cikti").innerText = event.type + ":" + event.key;
+                if (event.key == "!") {
+                    event.preventDefault();
+                }
+            }
+            document.getElementById("girdi").addEventListener("keydown", tus_yakala);
+
+            function form_kontrol() {
+                event.preventDefault();
+                document.getElementById("cikti").setAttribute("data-submit", "durdu");
+                document.getElementById("cikti").innerText = "SUBMIT:" + document.getElementById("ad").value;
+            }
+
+            document.getElementById("cikti").innerText = ilk + "|" + var1 + "|" + var2 + "|" + k.getAttribute("data-rol") + "|" + taIlk + "->" + taSon;
+            "##,
+            &mut dom,
+        );
+
+        assert_eq!(
+            dom.find_by_id_mut("cikti").unwrap().get_text(),
+            "evet|true|false|yonetici|IlkNot->GuncelNot"
+        );
+        assert_eq!(
+            dom.find_by_id_mut("not_alani").unwrap().get_text(),
+            "GuncelNot"
+        );
+
+        let key_handler = dom
+            .find_by_id_mut("girdi")
+            .unwrap()
+            .get_attribute("onkeydown")
+            .unwrap()
+            .to_string();
+        assert!(!js.invoke_event_handler("keydown", &key_handler, Some("x"), Some("Ax"), &mut dom));
+        assert_eq!(dom.find_by_id_mut("cikti").unwrap().get_text(), "keydown:x");
+
+        assert!(js.invoke_event_handler("keydown", &key_handler, Some("!"), Some("A!"), &mut dom));
+        assert_eq!(dom.find_by_id_mut("cikti").unwrap().get_text(), "keydown:!");
+
+        let sub_handler = dom
+            .find_by_id_mut("formum")
+            .unwrap()
+            .get_attribute("onsubmit")
+            .unwrap()
+            .to_string();
+        assert!(js.invoke_event_handler("submit", &sub_handler, None, None, &mut dom));
+        let cikti = dom.find_by_id_mut("cikti").unwrap();
+        assert_eq!(cikti.get_text(), "SUBMIT:Anka");
+        assert_eq!(cikti.get_attribute("data-submit"), Some("durdu"));
     }
 }

@@ -44,6 +44,7 @@ const GTK_RESPONSE_CANCEL: c_int = -6;
 // GDK Fare, Klavye ve Kaydırma Olay Maskeleri:
 const GDK_POINTER_MOTION_MASK: c_int = 1 << 2;
 const GDK_BUTTON_PRESS_MASK: c_int = 1 << 8;
+const GDK_BUTTON_RELEASE_MASK: c_int = 1 << 9;
 const GDK_KEY_PRESS_MASK: c_int = 1 << 10;
 const GDK_SCROLL_MASK: c_int = 1 << 21;
 const GDK_SMOOTH_SCROLL_MASK: c_int = 1 << 23;
@@ -634,6 +635,7 @@ static LINUX_APP: Mutex<Option<LinuxGuiApp>> = Mutex::new(None);
 static CONTEXT_MENU_TARGET: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
 static ACTIVE_SELECT_ORD: Mutex<Option<usize>> = Mutex::new(None);
 static RIGHT_CLICKED_TAB: Mutex<Option<usize>> = Mutex::new(None);
+static TAB_DRAG_PRESS: Mutex<Option<(usize, f64)>> = Mutex::new(None);
 static OMNIBOX_SUGGEST_URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static SUPPRESS_URL_SUGGESTIONS: AtomicBool = AtomicBool::new(false);
 
@@ -841,6 +843,20 @@ fn adres_yukle(hedef: &str, gecmise_ekle: bool) {
     istegi_yukle(hedef, None, gecmise_ekle);
 }
 
+fn omnibox_yukle(girdi: &str) {
+    let hedef = LINUX_APP
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref()
+                .map(|app| app.state.resolve_omnibox_address(girdi))
+        })
+        .unwrap_or_default();
+    if !hedef.is_empty() {
+        adres_yukle(&hedef, true);
+    }
+}
+
 fn sayfa_eylemi_uygula(action: ClickAction) {
     match action {
         ClickAction::Navigate(yeni_url) => istegi_yukle(&yeni_url, None, true),
@@ -878,7 +894,7 @@ unsafe extern "C" fn on_new_tab_clicked(_widget: *mut GtkWidget, _data: *mut c_v
         && let Some(app) = guard.as_mut()
         && app.state.tabs.len() < MAX_TAB_SLOTS
     {
-        app.state.new_tab("http://anka.local/hosgeldiniz");
+        app.state.new_tab_home();
         arayuzu_guncelle(api, app);
     }
 }
@@ -889,6 +905,30 @@ unsafe extern "C" fn on_tab_ctx_duplicate(_widget: *mut GtkWidget, _data: *mut c
     if let Ok(mut guard) = LINUX_APP.lock()
         && let Some(app) = guard.as_mut()
         && app.state.duplicate_tab_at(idx)
+    {
+        arayuzu_guncelle(api, app);
+    }
+}
+
+unsafe extern "C" fn on_tab_ctx_move_left(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    let idx = RIGHT_CLICKED_TAB.lock().ok().and_then(|g| *g).unwrap_or(0);
+    if idx > 0
+        && let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+        && app.state.move_tab(idx, idx - 1)
+    {
+        arayuzu_guncelle(api, app);
+    }
+}
+
+unsafe extern "C" fn on_tab_ctx_move_right(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    let idx = RIGHT_CLICKED_TAB.lock().ok().and_then(|g| *g).unwrap_or(0);
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+        && idx + 1 < app.state.tabs.len()
+        && app.state.move_tab(idx, idx + 1)
     {
         arayuzu_guncelle(api, app);
     }
@@ -925,6 +965,16 @@ unsafe extern "C" fn on_tab_button_press(
     let mut button: u32 = 1;
     let _ = unsafe { (api.gdk_event_get_button)(event, &mut button) };
     let tab_index = data as usize;
+    if button == 1 {
+        let mut px = 0.0;
+        let mut py = 0.0;
+        if unsafe { (api.gdk_event_get_coords)(event, &mut px, &mut py) } != 0
+            && let Ok(mut g) = TAB_DRAG_PRESS.lock()
+        {
+            *g = Some((tab_index, px));
+        }
+        return 0;
+    }
     if button == 2 {
         if let Ok(mut guard) = LINUX_APP.lock()
             && let Some(app) = guard.as_mut()
@@ -938,17 +988,44 @@ unsafe extern "C" fn on_tab_button_press(
         if let Ok(mut g) = RIGHT_CLICKED_TAB.lock() {
             *g = Some(tab_index);
         }
+        let tab_count = LINUX_APP
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.state.tabs.len()))
+            .unwrap_or(1);
         unsafe {
             let menu = (api.gtk_menu_new)();
             let item_dup = (api.gtk_menu_item_new_with_label)(to_cstr("Sekmeyi Cogalt").as_ptr());
+            (api.gtk_menu_shell_append)(menu, item_dup);
+            connect_signal(api, item_dup, "activate", on_tab_ctx_duplicate as GCallback);
+            if tab_index > 0 {
+                let item_left =
+                    (api.gtk_menu_item_new_with_label)(to_cstr("Sekmeyi Sola Tasi").as_ptr());
+                (api.gtk_menu_shell_append)(menu, item_left);
+                connect_signal(
+                    api,
+                    item_left,
+                    "activate",
+                    on_tab_ctx_move_left as GCallback,
+                );
+            }
+            if tab_index + 1 < tab_count {
+                let item_right =
+                    (api.gtk_menu_item_new_with_label)(to_cstr("Sekmeyi Saga Tasi").as_ptr());
+                (api.gtk_menu_shell_append)(menu, item_right);
+                connect_signal(
+                    api,
+                    item_right,
+                    "activate",
+                    on_tab_ctx_move_right as GCallback,
+                );
+            }
             let item_others =
                 (api.gtk_menu_item_new_with_label)(to_cstr("Diger Sekmeleri Kapat").as_ptr());
             let item_close =
                 (api.gtk_menu_item_new_with_label)(to_cstr("Sekmeyi Kapat").as_ptr());
-            (api.gtk_menu_shell_append)(menu, item_dup);
             (api.gtk_menu_shell_append)(menu, item_others);
             (api.gtk_menu_shell_append)(menu, item_close);
-            connect_signal(api, item_dup, "activate", on_tab_ctx_duplicate as GCallback);
             connect_signal(
                 api,
                 item_others,
@@ -960,6 +1037,54 @@ unsafe extern "C" fn on_tab_button_press(
             (api.gtk_menu_popup_at_pointer)(menu, event);
         }
         return 1;
+    }
+    0
+}
+
+unsafe extern "C" fn on_tab_button_release(
+    _widget: *mut GtkWidget,
+    event: *const GdkEvent,
+    data: *mut c_void,
+) -> c_int {
+    let Some(api) = gtk_api() else { return 0 };
+    let mut button: u32 = 1;
+    let _ = unsafe { (api.gdk_event_get_button)(event, &mut button) };
+    if button != 1 {
+        return 0;
+    }
+    let press = TAB_DRAG_PRESS.lock().ok().and_then(|mut g| g.take());
+    let tab_index = data as usize;
+    let Some((press_idx, press_x)) = press else {
+        return 0;
+    };
+    if press_idx != tab_index {
+        return 0;
+    }
+    let mut rel_x = 0.0;
+    let mut rel_y = 0.0;
+    if unsafe { (api.gdk_event_get_coords)(event, &mut rel_x, &mut rel_y) } == 0 {
+        return 0;
+    }
+    let dx = rel_x - press_x;
+    if dx.abs() < 60.0 {
+        return 0;
+    }
+    let slot_delta = (dx / 140.0).round() as isize;
+    let step = if slot_delta == 0 {
+        if dx > 0.0 { 1 } else { -1 }
+    } else {
+        slot_delta
+    };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+        && !app.state.tabs.is_empty()
+    {
+        let max_idx = (app.state.tabs.len() - 1) as isize;
+        let to_idx = (tab_index as isize + step).clamp(0, max_idx) as usize;
+        if app.state.move_tab(tab_index, to_idx) {
+            arayuzu_guncelle(api, app);
+            return 1;
+        }
     }
     0
 }
@@ -1114,7 +1239,7 @@ unsafe extern "C" fn on_navigate_triggered(_widget: *mut GtkWidget, _data: *mut 
     };
 
     if !girilen_adres.trim().is_empty() {
-        adres_yukle(&girilen_adres, true);
+        omnibox_yukle(&girilen_adres);
     }
 }
 
@@ -1149,7 +1274,12 @@ unsafe extern "C" fn on_reload_clicked(_widget: *mut GtkWidget, _data: *mut c_vo
 }
 
 unsafe extern "C" fn on_home_clicked(_widget: *mut GtkWidget, _data: *mut c_void) {
-    adres_yukle("http://anka.local/hosgeldiniz", true);
+    let home = LINUX_APP
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|a| a.state.home_url().to_string()))
+        .unwrap_or_else(|| "http://anka.local/hosgeldiniz".to_string());
+    adres_yukle(&home, true);
 }
 
 unsafe extern "C" fn on_chrome_menu_clicked(widget: *mut GtkWidget, _data: *mut c_void) {
@@ -1176,6 +1306,13 @@ unsafe extern "C" fn on_chrome_menu_clicked(widget: *mut GtkWidget, _data: *mut 
             "Indirilenler (Ctrl+J)",
             on_ctx_open_route as GCallback,
             0,
+        );
+        append_context_item(
+            api,
+            menu,
+            "Ayarlar",
+            on_ctx_open_route as GCallback,
+            3,
         );
         append_context_item(
             api,
@@ -1393,6 +1530,8 @@ unsafe extern "C" fn on_ctx_open_file(_widget: *mut GtkWidget, _data: *mut c_voi
 unsafe extern "C" fn on_ctx_open_route(_widget: *mut GtkWidget, data: *mut c_void) {
     let route = match data as usize {
         1 => "http://anka.local/gelistirici",
+        2 => "http://anka.local/gecmis",
+        3 => "http://anka.local/ayarlar",
         _ => "http://anka.local/indirilenler",
     };
     adres_yukle(route, true);
@@ -1960,6 +2099,28 @@ unsafe extern "C" fn on_window_key_press(
         return 1;
     }
 
+    if ctrl && (mod_state & GDK_SHIFT_MASK) != 0 && keyval == GDK_KEY_PAGE_UP {
+        if let Ok(mut guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_mut()
+            && app.state.active_tab > 0
+            && app.state.move_tab(app.state.active_tab, app.state.active_tab - 1)
+        {
+            arayuzu_guncelle(api, app);
+        }
+        return 1;
+    }
+
+    if ctrl && (mod_state & GDK_SHIFT_MASK) != 0 && keyval == GDK_KEY_PAGE_DOWN {
+        if let Ok(mut guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_mut()
+            && app.state.active_tab + 1 < app.state.tabs.len()
+            && app.state.move_tab(app.state.active_tab, app.state.active_tab + 1)
+        {
+            arayuzu_guncelle(api, app);
+        }
+        return 1;
+    }
+
     if ctrl && (mod_state & GDK_SHIFT_MASK) != 0 && matches!(keyval, 0x0074 | 0x0054) {
         if let Ok(mut guard) = LINUX_APP.lock()
             && let Some(app) = guard.as_mut()
@@ -1975,7 +2136,7 @@ unsafe extern "C" fn on_window_key_press(
             && let Some(app) = guard.as_mut()
             && app.state.tabs.len() < MAX_TAB_SLOTS
         {
-            app.state.new_tab("http://anka.local/hosgeldiniz");
+            app.state.new_tab_home();
             arayuzu_guncelle(api, app);
         }
         return 1;
@@ -2391,24 +2552,49 @@ unsafe extern "C" fn on_canvas_draw(
                         komut.border_radius,
                     );
                     (api.cairo_stroke)(cr);
-                } else if let Some(border) = &komut.border_color {
+                } else if let Some(border) = &komut.border_color
+                    && komut.border_sides != 0
+                {
                     (api.cairo_set_source_rgb)(
                         cr,
                         border.r as c_double / 255.0,
                         border.g as c_double / 255.0,
                         border.b as c_double / 255.0,
                     );
-                    (api.cairo_set_line_width)(cr, 1.0);
-                    cairo_draw_box_path(
-                        api,
-                        cr,
-                        draw_x - 4.0,
-                        draw_y - 2.0,
-                        box_w,
-                        box_h,
-                        komut.border_radius,
-                    );
-                    (api.cairo_stroke)(cr);
+                    if komut.border_sides == 15 {
+                        (api.cairo_set_line_width)(cr, 1.0);
+                        cairo_draw_box_path(
+                            api,
+                            cr,
+                            draw_x - 4.0,
+                            draw_y - 2.0,
+                            box_w,
+                            box_h,
+                            komut.border_radius,
+                        );
+                        (api.cairo_stroke)(cr);
+                    } else {
+                        let bx = draw_x - 4.0;
+                        let by = draw_y - 2.0;
+                        let t_side = 1.5;
+                        let left_w = if komut.border_sides == 8 { 3.0 } else { 1.5 };
+                        if (komut.border_sides & 1) != 0 {
+                            (api.cairo_rectangle)(cr, bx, by, box_w, t_side);
+                            (api.cairo_fill)(cr);
+                        }
+                        if (komut.border_sides & 2) != 0 {
+                            (api.cairo_rectangle)(cr, bx + box_w - t_side, by, t_side, box_h);
+                            (api.cairo_fill)(cr);
+                        }
+                        if (komut.border_sides & 4) != 0 {
+                            (api.cairo_rectangle)(cr, bx, by + box_h - t_side, box_w, t_side);
+                            (api.cairo_fill)(cr);
+                        }
+                        if (komut.border_sides & 8) != 0 {
+                            (api.cairo_rectangle)(cr, bx, by, left_w, box_h);
+                            (api.cairo_fill)(cr);
+                        }
+                    }
                 }
 
                 // 3.5. `Ctrl+F` sayfa içi arama eşleşmesi vurgusu (aktif turuncu, diğerleri sarı)
@@ -2495,6 +2681,9 @@ unsafe extern "C" fn on_canvas_draw(
                                 komut.tag.as_str(),
                                 "img" | "svg" | "button" | "input" | "select"
                             ));
+                    let has_underline = (komut.text_decoration & 2) != 0
+                        || ((komut.text_decoration & 1) == 0 && is_link_text);
+                    let has_line_through = (komut.text_decoration & 4) != 0;
 
                     (api.cairo_set_source_rgb)(
                         cr,
@@ -2573,12 +2762,16 @@ unsafe extern "C" fn on_canvas_draw(
                                 (api.cairo_move_to)(cr, text_x, top_y);
                                 (pango.pango_cairo_show_layout)(cr, layout);
 
-                                if is_link_text && !komut.is_multiline {
-                                    let underline_y = top_y
-                                        + (th as c_double).max(komut.font_size as c_double)
-                                        - 1.0;
+                                let line_h = (th as c_double).max(komut.font_size as c_double);
+                                if has_underline && !komut.is_multiline {
+                                    let underline_y = top_y + line_h - 1.0;
                                     (api.cairo_set_line_width)(cr, 1.0);
                                     (api.cairo_rectangle)(cr, text_x, underline_y, real_w, 1.0);
+                                    (api.cairo_fill)(cr);
+                                }
+                                if has_line_through && !komut.is_multiline {
+                                    let strike_y = top_y + line_h * 0.54;
+                                    (api.cairo_rectangle)(cr, text_x, strike_y, real_w, 1.2);
                                     (api.cairo_fill)(cr);
                                 }
                             }
@@ -2660,9 +2853,14 @@ unsafe extern "C" fn on_canvas_draw(
                             (api.cairo_move_to)(cr, text_x, baseline_y);
                             (api.cairo_show_text)(cr, c_line.as_ptr());
 
-                            if is_link_text && !komut.is_multiline {
+                            if has_underline && !komut.is_multiline {
                                 (api.cairo_set_line_width)(cr, 1.0);
                                 (api.cairo_rectangle)(cr, text_x, baseline_y + 2.0, approx_text_w, 1.0);
+                                (api.cairo_fill)(cr);
+                            }
+                            if has_line_through && !komut.is_multiline {
+                                let strike_y = baseline_y - (komut.font_size as c_double) * 0.34;
+                                (api.cairo_rectangle)(cr, text_x, strike_y, approx_text_w, 1.2);
                                 (api.cairo_fill)(cr);
                             }
                         }
@@ -2743,7 +2941,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             let lbl = to_cstr(&state.tab_label(idx));
             let btn = (api.gtk_button_new_with_label)(lbl.as_ptr());
             tag_chrome_widget(api, btn, None, Some("anka-tab"), None);
-            (api.gtk_widget_add_events)(btn, GDK_BUTTON_PRESS_MASK);
+            (api.gtk_widget_add_events)(btn, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK);
             let btn_x = (api.gtk_button_new_with_label)(to_cstr("×").as_ptr());
             tag_chrome_widget(
                 api,
@@ -2761,6 +2959,13 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
                 btn,
                 "button-press-event",
                 on_tab_button_press as GCallback,
+                idx,
+            );
+            connect_signal_with_data(
+                api,
+                btn,
+                "button-release-event",
+                on_tab_button_release as GCallback,
                 idx,
             );
             connect_signal_with_data(

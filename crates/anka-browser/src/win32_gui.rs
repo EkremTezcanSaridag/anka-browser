@@ -136,6 +136,9 @@ const ID_CTX_HISTORY: usize = 309;
 const ID_TAB_CTX_DUPLICATE: usize = 310;
 const ID_TAB_CTX_CLOSE_OTHERS: usize = 311;
 const ID_TAB_CTX_CLOSE: usize = 312;
+const ID_CTX_SETTINGS: usize = 313;
+const ID_TAB_CTX_MOVE_LEFT: usize = 314;
+const ID_TAB_CTX_MOVE_RIGHT: usize = 315;
 const ID_SELECT_OPT_BASE: usize = 400;
 
 const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
@@ -835,6 +838,9 @@ fn win32_execute_menu_cmd(
         }
         ID_CTX_DEVTOOLS => {
             sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/gelistirici", true);
+        }
+        ID_CTX_SETTINGS => {
+            sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/ayarlar", true);
         }
         _ => {}
     }
@@ -1595,8 +1601,13 @@ unsafe extern "system" fn wnd_proc(
                             String::new()
                         }
                     };
-                    if !adres.trim().is_empty() {
-                        sayfayi_yukle_ve_yenile(hwnd, &adres, true);
+                    let hedef = DURUM
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|s| s.state.resolve_omnibox_address(&adres)))
+                        .unwrap_or_default();
+                    if !hedef.is_empty() {
+                        sayfayi_yukle_ve_yenile(hwnd, &hedef, true);
                     }
                 }
                 ID_BTN_BACK => {
@@ -1623,7 +1634,14 @@ unsafe extern "system" fn wnd_proc(
                         pencereyi_yenile(hwnd, st);
                     }
                 }
-                ID_BTN_HOME => sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/hosgeldiniz", true),
+                ID_BTN_HOME => {
+                    let home = DURUM
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|s| s.state.home_url().to_string()))
+                        .unwrap_or_else(|| "http://anka.local/hosgeldiniz".to_string());
+                    sayfayi_yukle_ve_yenile(hwnd, &home, true);
+                }
                 ID_BTN_MENU => {
                     let chosen = unsafe {
                         let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -1634,6 +1652,7 @@ unsafe extern "system" fn wnd_proc(
                         AppendMenuW(menu, MF_STRING, ID_BTN_BOOKMARKS_PAGE, to_wide("Yer Imlerim").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_HISTORY, to_wide("Gecmis (Ctrl+H)").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_DOWNLOADS, to_wide("Indirilenler (Ctrl+J)").as_ptr());
+                        AppendMenuW(menu, MF_STRING, ID_CTX_SETTINGS, to_wide("Ayarlar").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_OPEN_FILE, to_wide("Yerel Dosya Ac... (Ctrl+O)").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_SAVE_PAGE, to_wide("Sayfayi Farkli Kaydet... (Ctrl+S)").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_VIEW_SOURCE, to_wide("Sayfa Kaynagini Gor (Ctrl+U)").as_ptr());
@@ -1652,7 +1671,7 @@ unsafe extern "system" fn wnd_proc(
                         && let Some(st) = guard.as_mut()
                         && st.state.tabs.len() < MAX_TAB_SLOTS
                     {
-                        st.state.new_tab("http://anka.local/hosgeldiniz");
+                        st.state.new_tab_home();
                         pencereyi_yenile(hwnd, st);
                     }
                 }
@@ -1866,16 +1885,25 @@ unsafe extern "system" fn wnd_proc(
                     x = pt.x;
                     y = pt.y;
                 }
-                let can_close = DURUM
+                let tab_count = DURUM
                     .lock()
                     .ok()
-                    .and_then(|g| g.as_ref().map(|st| st.state.tabs.len() > 1))
-                    .unwrap_or(false);
+                    .and_then(|g| g.as_ref().map(|st| st.state.tabs.len()))
+                    .unwrap_or(1);
+                let can_close = tab_count > 1;
                 let chosen = unsafe {
                     let menu = CreatePopupMenu();
                     let l_dup = to_wide("Sekmeyi Cogalt");
+                    let l_left = to_wide("Sekmeyi Sola Tasi");
+                    let l_right = to_wide("Sekmeyi Saga Tasi");
                     let l_others = to_wide("Diger Sekmeleri Kapat");
                     AppendMenuW(menu, MF_STRING, ID_TAB_CTX_DUPLICATE, l_dup.as_ptr());
+                    if idx > 0 {
+                        AppendMenuW(menu, MF_STRING, ID_TAB_CTX_MOVE_LEFT, l_left.as_ptr());
+                    }
+                    if idx + 1 < tab_count {
+                        AppendMenuW(menu, MF_STRING, ID_TAB_CTX_MOVE_RIGHT, l_right.as_ptr());
+                    }
                     AppendMenuW(menu, MF_STRING, ID_TAB_CTX_CLOSE_OTHERS, l_others.as_ptr());
                     if can_close {
                         let l_close = to_wide("Sekmeyi Kapat");
@@ -1899,6 +1927,12 @@ unsafe extern "system" fn wnd_proc(
                     let changed = match chosen {
                         ID_TAB_CTX_DUPLICATE => {
                             st.state.tabs.len() < MAX_TAB_SLOTS && st.state.duplicate_tab_at(idx)
+                        }
+                        ID_TAB_CTX_MOVE_LEFT => {
+                            idx > 0 && st.state.move_tab(idx, idx - 1)
+                        }
+                        ID_TAB_CTX_MOVE_RIGHT => {
+                            idx + 1 < st.state.tabs.len() && st.state.move_tab(idx, idx + 1)
                         }
                         ID_TAB_CTX_CLOSE_OTHERS => st.state.close_other_tabs(idx),
                         ID_TAB_CTX_CLOSE => st.state.close_tab_at(idx),
@@ -2350,12 +2384,20 @@ unsafe extern "system" fn wnd_proc(
                         } else {
                             0
                         };
-                        let underline = if komut.tag == "a"
+                        let is_link_text = komut.tag == "a"
                             || (komut.href.is_some()
                                 && !matches!(
                                     komut.tag.as_str(),
                                     "img" | "svg" | "button" | "input" | "select"
-                                )) {
+                                ));
+                        let underline = if (komut.text_decoration & 2) != 0
+                            || ((komut.text_decoration & 1) == 0 && is_link_text)
+                        {
+                            1
+                        } else {
+                            0
+                        };
+                        let strikeout = if (komut.text_decoration & 4) != 0 {
                             1
                         } else {
                             0
@@ -2388,7 +2430,7 @@ unsafe extern "system" fn wnd_proc(
                             weight,
                             italic,
                             underline,
-                            0,
+                            strikeout,
                             DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS,
                             CLIP_DEFAULT_PRECIS,
@@ -2640,7 +2682,9 @@ unsafe extern "system" fn wnd_proc(
                                     DeleteObject(halo_brush as HGDIOBJ);
                                 }
                             }
-                            if is_focused_input || komut.border_color.is_some() {
+                            if is_focused_input
+                                || (komut.border_color.is_some() && komut.border_sides != 0)
+                            {
                                 let (border_c, pen_w) = if is_focused_input {
                                     (focus_ring, 2)
                                 } else if let Some(b) = &komut.border_color {
@@ -2648,25 +2692,69 @@ unsafe extern "system" fn wnd_proc(
                                 } else {
                                     (0, 1)
                                 };
-                                if rad_dia > 0 {
-                                    let pen = CreatePen(PS_SOLID, pen_w, border_c);
-                                    let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-                                    let old_p = SelectObject(hdc, pen);
-                                    RoundRect(
-                                        hdc,
-                                        box_rect.left,
-                                        box_rect.top,
-                                        box_rect.right,
-                                        box_rect.bottom,
-                                        rad_dia,
-                                        rad_dia,
-                                    );
-                                    SelectObject(hdc, old_p);
-                                    SelectObject(hdc, old_b);
-                                    DeleteObject(pen);
+                                let eff_sides = if is_focused_input { 15 } else { komut.border_sides };
+                                if eff_sides == 15 {
+                                    if rad_dia > 0 {
+                                        let pen = CreatePen(PS_SOLID, pen_w, border_c);
+                                        let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                                        let old_p = SelectObject(hdc, pen);
+                                        RoundRect(
+                                            hdc,
+                                            box_rect.left,
+                                            box_rect.top,
+                                            box_rect.right,
+                                            box_rect.bottom,
+                                            rad_dia,
+                                            rad_dia,
+                                        );
+                                        SelectObject(hdc, old_p);
+                                        SelectObject(hdc, old_b);
+                                        DeleteObject(pen);
+                                    } else {
+                                        let border_brush = CreateSolidBrush(border_c);
+                                        FrameRect(hdc, &box_rect, border_brush);
+                                        DeleteObject(border_brush as HGDIOBJ);
+                                    }
                                 } else {
                                     let border_brush = CreateSolidBrush(border_c);
-                                    FrameRect(hdc, &box_rect, border_brush);
+                                    let thick = 2;
+                                    let left_w = if eff_sides == 8 { 3 } else { 2 };
+                                    if (eff_sides & 1) != 0 {
+                                        let r = RECT {
+                                            left: box_rect.left,
+                                            top: box_rect.top,
+                                            right: box_rect.right,
+                                            bottom: (box_rect.top + thick).min(box_rect.bottom),
+                                        };
+                                        FillRect(hdc, &r, border_brush);
+                                    }
+                                    if (eff_sides & 2) != 0 {
+                                        let r = RECT {
+                                            left: (box_rect.right - thick).max(box_rect.left),
+                                            top: box_rect.top,
+                                            right: box_rect.right,
+                                            bottom: box_rect.bottom,
+                                        };
+                                        FillRect(hdc, &r, border_brush);
+                                    }
+                                    if (eff_sides & 4) != 0 {
+                                        let r = RECT {
+                                            left: box_rect.left,
+                                            top: (box_rect.bottom - thick).max(box_rect.top),
+                                            right: box_rect.right,
+                                            bottom: box_rect.bottom,
+                                        };
+                                        FillRect(hdc, &r, border_brush);
+                                    }
+                                    if (eff_sides & 8) != 0 {
+                                        let r = RECT {
+                                            left: box_rect.left,
+                                            top: box_rect.top,
+                                            right: (box_rect.left + left_w).min(box_rect.right),
+                                            bottom: box_rect.bottom,
+                                        };
+                                        FillRect(hdc, &r, border_brush);
+                                    }
                                     DeleteObject(border_brush as HGDIOBJ);
                                 }
                             }
@@ -3052,6 +3140,24 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                         }
                     }
                     InvalidateRect(hwnd, null(), 1);
+                    continue;
+                } else if ctrl && shift && msg.wParam == VK_PRIOR {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                        && st.state.active_tab > 0
+                        && st.state.move_tab(st.state.active_tab, st.state.active_tab - 1)
+                    {
+                        pencereyi_yenile(hwnd, st);
+                    }
+                    continue;
+                } else if ctrl && shift && msg.wParam == VK_NEXT {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                        && st.state.active_tab + 1 < st.state.tabs.len()
+                        && st.state.move_tab(st.state.active_tab, st.state.active_tab + 1)
+                    {
+                        pencereyi_yenile(hwnd, st);
+                    }
                     continue;
                 } else if ctrl && msg.wParam == VK_TAB {
                     if let Ok(mut guard) = DURUM.lock()
