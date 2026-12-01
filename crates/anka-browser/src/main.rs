@@ -145,7 +145,7 @@ impl LoadedPage {
         };
 
         self.status_message = format!(
-            "{} {} | {} bayt | {} kutu | Telek Engine v0.4.2{}{}{}",
+            "{} {} | {} bayt | {} kutu | Telek Engine v0.4.3{}{}{}",
             protokol_etiketi,
             self.status_code,
             self.body_len,
@@ -446,6 +446,7 @@ impl LoadedPage {
                         }
                         *out_js = node
                             .get_attribute("onchange")
+                            .or_else(|| node.get_attribute("oninput"))
                             .or_else(|| node.get_attribute("onclick"))
                             .map(str::to_string);
                         return true;
@@ -466,6 +467,76 @@ impl LoadedPage {
             return false;
         }
         if let Some(js) = changed_js
+            && let Some(dom_mut) = self.dom.as_mut()
+        {
+            self.js_runtime.eval(&js, dom_mut);
+        }
+        let _ = self.pump_async_tasks(0);
+        self.re_render(viewport_width);
+        true
+    }
+
+    /// Odaklı metin `<input>` / `<textarea>` değeri değiştiğinde canlı DOM'u günceller ve `oninput` olayını yürütür.
+    pub fn dispatch_input_value(
+        &mut self,
+        input_name: &str,
+        new_value: &str,
+        viewport_width: u32,
+    ) -> bool {
+        fn walk_update(
+            node: &mut DomNode,
+            target_name: &str,
+            val: &str,
+            out_js: &mut Option<String>,
+        ) -> bool {
+            if let NodeType::Element(tag) = &node.node_type {
+                if tag == "input" {
+                    let t = node
+                        .get_attribute("type")
+                        .unwrap_or("text")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if !matches!(t.as_str(), "checkbox" | "radio" | "submit" | "button" | "hidden") {
+                        let name = node
+                            .get_attribute("name")
+                            .map(|n| n.trim().to_string())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| "q".to_string());
+                        if name == target_name {
+                            node.set_attribute("value", val);
+                            *out_js = node.get_attribute("oninput").map(str::to_string);
+                            return true;
+                        }
+                    }
+                } else if tag == "textarea" {
+                    let name = node
+                        .get_attribute("name")
+                        .map(|n| n.trim().to_string())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| "mesaj".to_string());
+                    if name == target_name {
+                        node.set_text(val);
+                        *out_js = node.get_attribute("oninput").map(str::to_string);
+                        return true;
+                    }
+                }
+            }
+            for ch in &mut node.children {
+                if walk_update(ch, target_name, val, out_js) {
+                    return true;
+                }
+            }
+            false
+        }
+
+        let Some(dom) = self.dom.as_mut() else {
+            return false;
+        };
+        let mut js_opt = None;
+        if !walk_update(dom, input_name, new_value, &mut js_opt) {
+            return false;
+        }
+        if let Some(js) = js_opt
             && let Some(dom_mut) = self.dom.as_mut()
         {
             self.js_runtime.eval(&js, dom_mut);
@@ -1032,12 +1103,12 @@ fn dahili_anka_local_http_with_headers(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.4.2 (Epoch: {secs})"
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.4.3 (Epoch: {secs})"
         )
     } else if url.path == "/durum-json" {
         concat!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n",
-            "{\"motor\":\"Telek v0.4.2\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"HTTP ETag 304\",\"CSS Tablo+SVG Path\",\"Fixed+Sticky+NthChild\"]}"
+            "{\"motor\":\"Telek v0.4.3\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"HTTP ETag 304\",\"CSS Tablo+SVG Path\",\":not/:focus+inline-flex\",\"classList+innerHTML\"]}"
         )
         .to_string()
     } else if url.path == "/onbellek" {
@@ -1109,15 +1180,21 @@ fn dahili_anka_local_http_with_headers(
             "<html><head><title>Yeni Sekme</title><style>",
             "body { background-color: #f1f5f9; font-family: sans-serif; margin: 0; padding: 16px; }",
             ".shell { box-sizing: border-box; max-width: 860px; margin: 0 auto; }",
-            ".hero { background: linear-gradient(135deg, #0f172a, #1e40af); border-radius: 14px; box-shadow: 0 6px 18px rgba(15,23,42,0.16); padding: 18px 20px; margin-bottom: 14px; }",
+            ".hero { background: linear-gradient(135deg, #0f172a, #1e40af); border-radius: 14px; box-shadow: 0 2px 6px rgba(15,23,42,0.12), 0 8px 20px rgba(15,23,42,0.16); padding: 18px 20px; margin-bottom: 14px; }",
             ".hero h1 { color: #ffffff; font-size: 24px; text-align: center; margin: 0 0 6px 0; }",
             ".hero p { color: #cbd5e1; font-size: 13px; text-align: center; font-family: monospace; margin: 0; }",
-            ".card { box-sizing: border-box; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; box-shadow: 0 2px 6px rgba(15,23,42,0.05); padding: 14px 16px; margin-bottom: 14px; }",
+            ".card { box-sizing: border-box; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; box-shadow: 0 1px 4px rgba(15,23,42,0.05), 0 6px 14px rgba(15,23,42,0.06); padding: 14px 16px; margin-bottom: 14px; }",
             "h2 { color: #0f172a; font-size: 17px; margin: 0 0 10px 0; }",
             "p  { color: #334155; font-size: 15px; line-height: 22px; }",
             "li { color: #0f766e; font-size: 15px; }",
-            ".pill { display: inline-block; color: #1e293b; background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; font-weight: bold; font-size: 13px; padding: 6px 10px; margin: 3px 4px 3px 0; }",
+            ".pill { display: inline-block; color: #1e293b; background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; padding: 6px 10px; margin: 3px 4px 3px 0; }",
+            ".pill:not(.pasif) { font-weight: bold; }",
             "a.pill:hover { color: #ffffff; background-color: #2563eb; border: 1px solid #1d4ed8; }",
+            "input[type=\"text\"]:focus { background-color: #eff6ff; border: 2px solid #2563eb; }",
+            ".inline-chip { display: inline-flex; gap: 10px; background-color: #eff6ff; border: 1px solid #bfdbfe; border-radius: 8px; padding: 5px 10px; margin-bottom: 8px; font-size: 13px; color: #1e40af; }",
+            ".inline-chip span { font-size: 13px; color: #1e40af; }",
+            ".hazir { border: 1px solid #86efac; background-color: #f0fdf4; border-radius: 6px; padding: 6px 8px; margin-top: 6px; color: #166534; font-size: 13px; }",
+            ".hazir b { font-size: 13px; color: #166534; }",
             ".jsbtn { color: #ffffff; background-color: #16a34a; border: 1px solid #15803d; border-radius: 8px; font-weight: bold; font-size: 13px; padding: 6px 10px; margin-right: 6px; }",
             ".jsbtn:hover { color: #ffffff; background-color: #15803d; }",
             ".jsreset { color: #ffffff; background-color: #dc2626; border: 1px solid #b91c1c; border-radius: 8px; font-weight: bold; font-size: 13px; padding: 6px 10px; }",
@@ -1136,7 +1213,7 @@ fn dahili_anka_local_http_with_headers(
             "</style></head><body>",
             "<div class=\"shell\">",
             "<div class=\"hero\">",
-            "<h1>Anka Browser v0.4.2</h1>",
+            "<h1>Anka Browser v0.4.3</h1>",
             "<p id=\"json_ozet\">Telek Engine durumu yukleniyor...</p>",
             "</div>",
             "<div class=\"card\">",
@@ -1148,6 +1225,7 @@ fn dahili_anka_local_http_with_headers(
             "</div>",
             "<div class=\"card\">",
             "<h2>Hizli Erisim &amp; Tarayici Araclari</h2>",
+            "<div class=\"inline-chip\"><span>Motor: Telek v0.4.3</span><span>CSS: inline-flex + :not + :focus</span></div>",
             "<nav>",
             "<svg width=\"36\" height=\"36\" viewBox=\"0 0 36 36\" aria-label=\"Anka SVG Rozet\">",
             "<rect x=\"2\" y=\"2\" width=\"32\" height=\"32\" rx=\"8\" fill=\"#0f172a\" stroke=\"#38bdf8\" stroke-width=\"2\"/>",
@@ -1176,25 +1254,27 @@ fn dahili_anka_local_http_with_headers(
             "</div>",
             "<div class=\"satir\">",
             "<div class=\"kart\">",
-            "<div data-rol=\"rozet\"><p>v0.4.2</p></div>",
+            "<div data-rol=\"rozet\"><p>v0.4.3</p></div>",
             "<p id=\"js_sayac\">Yukleniyor...</p>",
             "<button class=\"jsbtn\" onclick=\"artir()\">+1 Artir (JS)</button>",
             "<button class=\"jsbtn\" onclick=\"not_ekle()\">+ DOM Ekle</button>",
             "<button class=\"jsreset\">Sifirla</button>",
+            "<input type=\"text\" name=\"canli_not\" id=\"canli_not\" placeholder=\"Canli yaz (oninput)...\" oninput=\"canli_yazi()\">",
+            "<div id=\"canli_onizleme\"></div>",
             "<ul id=\"dom_liste\"></ul>",
             "</div>",
-            "<div id=\"duyuru\"><p>Telek v0.4.2: Fixed/Sticky Konumlandirma, :nth-child Tablo Stili, SVG Ellipse/Polygon, Canli JS Form .checked/.value ve Sekme/HTTPS Rozeti aktif.</p></div>",
+            "<div id=\"duyuru\"><p>Telek v0.4.3: :not(...) ve :focus CSS Secicileri, display: inline-flex, Cok Katmanli box-shadow, classList/innerHTML/clearTimeout + Canli input Olaylari ve Sekme Menusu + Omnibox Onerileri aktif.</p></div>",
             "</div>",
             "<div class=\"card\">",
-            "<h2>v0.4.2 Motor Yetenek Tablosu &amp; SVG Vektor Vitrini</h2>",
+            "<h2>v0.4.3 Motor Yetenek Tablosu &amp; SVG Vektor Vitrini</h2>",
             "<svg width=\"48\" height=\"40\" viewBox=\"0 0 48 40\" aria-label=\"Anka Vector Vitrin\">",
             "<ellipse cx=\"24\" cy=\"34\" rx=\"14\" ry=\"4\" fill=\"#cbd5e1\"/>",
             "<polygon points=\"24,4 38,28 10,28\" fill=\"#2563eb\" stroke=\"#0f172a\" stroke-width=\"1.5\"/>",
             "</svg>",
             "<table border=\"1\">",
             "<thead><tr><th>Alt Sistem</th><th>Yetenek</th><th>Durum</th></tr></thead>",
-            "<tbody><tr><td>Stil &amp; Tablo</td><td>Fixed/Sticky + :nth-child + Harici CSS</td><td>Aktif</td></tr>",
-            "<tr><td>Form &amp; Vektor</td><td>Canli JS .checked/.value + SVG Ellipse/Polygon</td><td>Aktif</td></tr></tbody>",
+            "<tbody><tr><td>Stil &amp; Tablo</td><td>:not/:focus + inline-flex + Multi-Shadow</td><td>Aktif</td></tr>",
+            "<tr><td>DOM &amp; Olaylar</td><td>innerHTML + classList + clearTimeout + oninput</td><td>Aktif</td></tr></tbody>",
             "</table>",
             "</div>",
             "<div class=\"card\"><img src=\"http://anka.local/anka-logo.bmp\" alt=\"Anka Telek Engine Piksel Amblemi\" width=\"380\" height=\"110\"></div>",
@@ -1202,7 +1282,9 @@ fn dahili_anka_local_http_with_headers(
             "<script>",
             "let tiklama = 0;",
             "document.getElementById(\"js_sayac\").innerText = \"Anka JS Hazir! Tiklama Sayisi: 0\";",
-            "console.log(\"Anka JS v0.4.2 baslatildi!\");",
+            "document.getElementById(\"canli_onizleme\").innerHTML = \"<b>classList + innerHTML:</b> Hazir\";",
+            "document.getElementById(\"canli_onizleme\").classList.add(\"hazir\");",
+            "console.log(\"Anka JS v0.4.3 baslatildi!\");",
             "let onceki = localStorage.getItem(\"anka_ziyaret\");",
             "let ziyaret = 1;",
             "if (onceki != null) { ziyaret = (onceki - 0) + 1; }",
@@ -1248,6 +1330,12 @@ fn dahili_anka_local_http_with_headers(
             "  document.getElementById(\"js_sayac\").style.color = \"#065f46\";",
             "  console.log(\"Sayac sifirlandi\");",
             "}",
+            "function canli_yazi() {",
+            "  let metin = document.getElementById(\"canli_not\").value;",
+            "  document.getElementById(\"canli_onizleme\").innerHTML = \"<b>Canli Yazi:</b> \" + metin;",
+            "}",
+            "let iptal_t = setTimeout(sifirla, 5000);",
+            "clearTimeout(iptal_t);",
             "document.querySelector(\".jsreset\").addEventListener(\"click\", sifirla);",
             "</script>",
             "</body></html>"
@@ -1565,7 +1653,7 @@ fn main() {
     // Ekransız (Headless / `--headless` / CI) ortamda terminal önizlemesi çalışır
     let sayfa = motoru_calistir(&baslangic_adresi, 860);
     println!(
-        "Anka Browser v0.4.2 ({}) [{}] | page_bg={:?} -> {}",
+        "Anka Browser v0.4.3 ({}) [{}] | page_bg={:?} -> {}",
         baslangic_adresi,
         sayfa.page_title.as_deref().unwrap_or("Adsız"),
         sayfa.page_bg,

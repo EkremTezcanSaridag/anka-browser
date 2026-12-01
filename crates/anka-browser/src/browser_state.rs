@@ -134,6 +134,8 @@ pub struct BrowserState {
     downloads_dir: Option<PathBuf>,
     /// Kalıcı `localStorage` verilerinin kaydedileceği TSV dosyası (`None` ise diske yazılmaz)
     local_storage_file: Option<PathBuf>,
+    /// Son indirilen dosya bildirimi (kapatılana dek gösterilir)
+    pub download_notice: Option<String>,
 }
 
 fn default_config_file(filename: &str) -> Option<PathBuf> {
@@ -584,6 +586,7 @@ impl BrowserState {
             downloads_file,
             downloads_dir,
             local_storage_file,
+            download_notice: None,
         };
         state.persist_cookies();
         state.open_request(initial_address, None, false);
@@ -704,7 +707,19 @@ impl BrowserState {
         self.downloads.insert(0, entry.clone());
         self.downloads.truncate(MAX_DOWNLOADS);
         self.persist_downloads();
+        self.download_notice = Some(format!(
+            "✓ Indirildi: {} ({} bayt)",
+            entry.filename, entry.size_bytes
+        ));
         Ok(entry)
+    }
+
+    pub fn download_notice(&self) -> Option<&str> {
+        self.download_notice.as_deref()
+    }
+
+    pub fn dismiss_download_notice(&mut self) {
+        self.download_notice = None;
     }
 
     fn save_bytes_download(
@@ -884,6 +899,55 @@ impl BrowserState {
         }
     }
 
+    /// Adres çubuğuna yazılan sorgu için yer imleri, geçmiş ve dahili sayfalardan otomatik tamamlama önerileri üretir.
+    pub fn omnibox_suggestions(
+        &self,
+        raw_query: &str,
+        limit: usize,
+    ) -> Vec<(String, String, &'static str)> {
+        let q = raw_query.trim().to_lowercase();
+        if q.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let cur_url = self.current_url();
+        let mut results: Vec<(String, String, &'static str)> = Vec::new();
+        let mut push_if_match = |url: &str, title: &str, kind: &'static str| {
+            if results.len() >= limit || url == cur_url {
+                return;
+            }
+            if results.iter().any(|(u, _, _)| u == url) {
+                return;
+            }
+            let ul = url.to_lowercase();
+            let tl = title.to_lowercase();
+            if ul.contains(&q) || tl.contains(&q) {
+                results.push((url.to_string(), title.to_string(), kind));
+            }
+        };
+
+        for bm in &self.bookmarks {
+            push_if_match(&bm.url, &bm.title, "Yer Imi");
+        }
+        for h in &self.history_entries {
+            push_if_match(&h.url, &h.title, "Gecmis");
+        }
+        for (url, title) in [
+            ("http://anka.local/hosgeldiniz", "Anka Ana Sayfa"),
+            ("http://anka.local/yer-imleri", "Yer Imleri"),
+            ("http://anka.local/gecmis", "Gezinme Gecmisi"),
+            ("http://anka.local/indirilenler", "Indirilenler"),
+            ("http://anka.local/oturum", "Oturum ve Cerez Testi"),
+            ("http://anka.local/not", "Cok Satirli Not Formu"),
+            ("http://anka.local/onbellek", "ETag 304 Onbellek Testi"),
+            ("http://anka.local/kalkan", "Anka Kalkan Testi"),
+            ("http://anka.local/gelistirici", "Gelistirici Araclari (DevTools)"),
+        ] {
+            push_if_match(url, title, "Dahili");
+        }
+
+        results
+    }
+
     pub fn scroll_y(&self) -> i32 {
         self.active().scroll_y
     }
@@ -972,8 +1036,8 @@ impl BrowserState {
     pub fn window_title(&self) -> String {
         let tab_info = format!("[Sekme {}/{}]", self.active_tab + 1, self.tabs.len());
         match &self.active().page.page_title {
-            Some(t) => format!("{t} {tab_info} — Anka Browser v0.4.2"),
-            None => format!("Anka Browser v0.4.2 {tab_info} — Telek Engine"),
+            Some(t) => format!("{t} {tab_info} — Anka Browser v0.4.3"),
+            None => format!("Anka Browser v0.4.3 {tab_info} — Telek Engine"),
         }
     }
 
@@ -1160,6 +1224,57 @@ impl BrowserState {
         } else if self.active_tab > index {
             self.active_tab -= 1;
         }
+        true
+    }
+
+    /// Belirtilen indeksteki sekmeyi çoğaltır (`MAX_TAB_SLOTS` sınırına kadar).
+    pub fn duplicate_tab_at(&mut self, index: usize) -> bool {
+        if self.tabs.len() >= 5 {
+            return false;
+        }
+        let Some((url, scroll_y, zoom_percent)) = self
+            .tabs
+            .get(index)
+            .map(|t| (t.current_url.clone(), t.scroll_y, t.zoom_percent))
+        else {
+            return false;
+        };
+        let target = if url.is_empty() {
+            "http://anka.local/hosgeldiniz".to_string()
+        } else {
+            url
+        };
+        self.new_tab(&target);
+        let tab = self.active_mut();
+        tab.scroll_y = scroll_y;
+        tab.zoom_percent = zoom_percent;
+        true
+    }
+
+    /// Belirtilen indeks dışındaki diğer tüm açık sekmeleri kapatıp arşive ekler.
+    pub fn close_other_tabs(&mut self, keep_index: usize) -> bool {
+        if self.tabs.len() <= 1 || keep_index >= self.tabs.len() {
+            return false;
+        }
+        let kept = self.tabs.remove(keep_index);
+        for tab in self.tabs.drain(..) {
+            if !tab.current_url.is_empty()
+                && tab.current_url != "http://anka.local/hosgeldiniz"
+            {
+                if self.closed_tabs.len() >= MAX_CLOSED_TABS {
+                    self.closed_tabs.remove(0);
+                }
+                self.closed_tabs.push(ClosedTabRecord {
+                    url: tab.current_url,
+                    history: tab.history,
+                    forward_history: tab.forward_history,
+                    scroll_y: tab.scroll_y,
+                    zoom_percent: tab.zoom_percent,
+                });
+            }
+        }
+        self.tabs.push(kept);
+        self.active_tab = 0;
         true
     }
 
@@ -2059,13 +2174,37 @@ impl BrowserState {
         }
     }
 
+    fn dispatch_active_input_event(&mut self, name: &str, new_val: &str) {
+        let has_oninput = self
+            .active()
+            .page
+            .display_list
+            .iter()
+            .any(|k| k.input_name.as_deref() == Some(name) && k.has_oninput);
+        if !has_oninput {
+            return;
+        }
+        let vw = self.viewport_width;
+        let snap = {
+            let tab = self.active_mut();
+            let s = tab.worker.dispatch_input_value(vw, name, new_val);
+            tab.page = s.clone();
+            s
+        };
+        self.sync_snapshot_storage(&snap);
+    }
+
     /// Odaklı bir `<input>` kutusuna tek bir karakter yazar.
     pub fn type_char(&mut self, ch: char) -> bool {
         let Some(name) = self.active().focused_input.clone() else {
             return false;
         };
-        let entry = self.active_mut().input_values.entry(name).or_default();
-        entry.push(ch);
+        let new_val = {
+            let entry = self.active_mut().input_values.entry(name.clone()).or_default();
+            entry.push(ch);
+            entry.clone()
+        };
+        self.dispatch_active_input_event(&name, &new_val);
         true
     }
 
@@ -2074,9 +2213,13 @@ impl BrowserState {
         let Some(name) = self.active().focused_input.clone() else {
             return false;
         };
-        if let Some(val) = self.active_mut().input_values.get_mut(&name) {
+        let new_val = if let Some(val) = self.active_mut().input_values.get_mut(&name) {
             val.pop();
-        }
+            val.clone()
+        } else {
+            String::new()
+        };
+        self.dispatch_active_input_event(&name, &new_val);
         true
     }
 
@@ -2800,7 +2943,7 @@ mod tests {
             state
                 .display_list()
                 .iter()
-                .any(|b| b.text.contains("Anka JS v0.4.2 baslatildi"))
+                .any(|b| b.text.contains("Anka JS v0.4.3 baslatildi"))
         );
 
         // view-source: sayfanin ham HTML kaynağını satır numaralarıyla göstermeli:
@@ -3340,15 +3483,15 @@ mod tests {
     #[test]
     fn test_v041_ozellik_vitrin_ve_svg_hover_kontrol() {
         let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 900);
-        assert!(state.window_title().contains("Anka Browser v0.4.2"));
+        assert!(state.window_title().contains("Anka Browser v0.4.3"));
 
         // `fetch("http://anka.local/durum-json")` + `JSON.parse` + `for` dongusu calismis olmali:
         assert!(state.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.4.2") && c.text.contains("CSS Tablo+SVG Path")
+            c.text.contains("Telek v0.4.3") && c.text.contains("CSS Tablo+SVG Path")
         }));
 
         // `[data-rol="rozet"]`, gradient, monospace ve `<svg>` bulunmali:
-        assert!(state.display_list().iter().any(|c| c.text == "v0.4.2"));
+        assert!(state.display_list().iter().any(|c| c.text == "v0.4.3"));
         assert!(state.display_list().iter().any(|c| c.bg_gradient.is_some()));
         assert!(
             state
@@ -3718,5 +3861,83 @@ mod tests {
                 .iter()
                 .any(|c| c.text.contains("false|b"))
         );
+    }
+
+    #[test]
+    fn test_v043_sekme_menusu_autocomp_indirme_bildirimi_ve_canli_oninput() {
+        let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 860);
+        state.new_tab("http://anka.local/gecmis");
+        assert_eq!(state.tabs.len(), 2);
+
+        // Sekme cogaltma ve digerlerini kapatma:
+        assert!(state.duplicate_tab_at(1));
+        assert_eq!(state.tabs.len(), 3);
+        assert_eq!(state.active_tab, 2);
+        assert!(state.close_other_tabs(1));
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.current_url(), "http://anka.local/gecmis");
+
+        // Omnibox tamamlama onerileri (yerlesik + gecmis, aktif sekme haric):
+        let sugg = state.omnibox_suggestions("otur", 4);
+        assert!(
+            sugg.iter()
+                .any(|(url, title, _)| url == "http://anka.local/oturum"
+                    && title.contains("Oturum"))
+        );
+
+        // Indirme bildirimi ve kapatma:
+        let tmp_dir = std::env::temp_dir().join("anka-v043-dl-test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let target_file = tmp_dir.join("ornek.txt");
+        let entry = state
+            .save_bytes_download_to(
+                "ornek.txt",
+                "http://anka.local/ornek.txt",
+                b"AnkaTest",
+                Some(target_file),
+            )
+            .unwrap();
+        assert_eq!(entry.filename, "ornek.txt");
+        assert!(
+            state
+                .download_notice()
+                .is_some_and(|n| n.contains("ornek.txt") && n.contains("8 bayt"))
+        );
+        state.dismiss_download_notice();
+        assert!(state.download_notice().is_none());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Odakli input yaziminda anlik `oninput` JS calismasi:
+        let html = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+            "<html><body>",
+            "<input id=\"kutu\" name=\"arama\" type=\"text\" value=\"\" oninput=\"yansit()\">",
+            "<p id=\"sonuc\">Bos</p>",
+            "<script>function yansit() { document.getElementById(\"sonuc\").innerText = \"Anlik:\" + document.getElementById(\"kutu\").value; }</script>",
+            "</body></html>"
+        );
+        let loaded = state
+            .active_mut()
+            .worker
+            .load_html("http://anka.local/oninput-test", html, 860, true);
+        state.active_mut().current_url = "http://anka.local/oninput-test".to_string();
+        state.active_mut().page = loaded;
+
+        let inp = state
+            .display_list()
+            .iter()
+            .find(|c| c.input_name.as_deref() == Some("arama"))
+            .unwrap()
+            .clone();
+        assert_eq!(
+            state.click_at(inp.x as i32 + 12, inp.y as i32 + 8),
+            ClickAction::Redraw
+        );
+        state.type_char('A');
+        state.type_char('B');
+        assert!(state.display_list().iter().any(|c| c.text == "Anlik:AB"));
+        state.backspace_input();
+        assert!(state.display_list().iter().any(|c| c.text == "Anlik:A"));
     }
 }

@@ -7,6 +7,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use crate::browser_state::{BrowserState, ClickAction};
@@ -53,6 +54,7 @@ const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_CONTEXTMENU: u32 = 0x007B;
 const WM_TIMER: u32 = 0x0113;
 
 const MF_STRING: u32 = 0x0000;
@@ -114,9 +116,13 @@ const ID_BTN_ZOOM_RESET: usize = 119;
 const ID_BTN_ZOOM_IN: usize = 120;
 const ID_BTN_MENU: usize = 121;
 const ID_BTN_SEC_BADGE: usize = 122;
+const ID_BTN_DL_OPEN: usize = 123;
+const ID_BTN_DL_DISMISS: usize = 124;
 const ID_BTN_TAB_BASE: usize = 200;
 const ID_BTN_TAB_CLOSE_BASE: usize = 220;
+const ID_BTN_SUGGEST_BASE: usize = 240;
 const MAX_TAB_SLOTS: usize = 5;
+const MAX_OMNIBOX_SUGGESTIONS: usize = 4;
 
 const ID_CTX_OPEN_TAB: usize = 301;
 const ID_CTX_DL_HREF: usize = 302;
@@ -127,6 +133,9 @@ const ID_CTX_VIEW_SOURCE: usize = 306;
 const ID_CTX_DEVTOOLS: usize = 307;
 const ID_CTX_OPEN_FILE: usize = 308;
 const ID_CTX_HISTORY: usize = 309;
+const ID_TAB_CTX_DUPLICATE: usize = 310;
+const ID_TAB_CTX_CLOSE_OTHERS: usize = 311;
+const ID_TAB_CTX_CLOSE: usize = 312;
 const ID_SELECT_OPT_BASE: usize = 400;
 
 const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
@@ -136,7 +145,9 @@ const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
 
 const TAB_BAR_HEIGHT: i32 = 38;
 const TOOLBAR_HEIGHT: i32 = 78;
+const SUGGEST_BAR_HEIGHT: i32 = 30;
 const FIND_BAR_HEIGHT: i32 = 34;
+const DL_TOAST_HEIGHT: i32 = 32;
 const STATUS_HEIGHT: i32 = 26;
 
 #[repr(C)]
@@ -484,6 +495,8 @@ fn win32_open_file_with_dialog(hwnd: HWND) {
 struct PencereDurumu {
     tab_buttons: [usize; MAX_TAB_SLOTS],
     tab_close_buttons: [usize; MAX_TAB_SLOTS],
+    suggest_buttons: [usize; MAX_OMNIBOX_SUGGESTIONS],
+    suggest_urls: Vec<String>,
     btn_new_tab: usize,
     btn_sec_badge: usize,
     btn_bookmark_toggle: usize,
@@ -500,10 +513,13 @@ struct PencereDurumu {
     btn_find_next: usize,
     find_info_label: usize,
     btn_find_close: usize,
+    btn_dl_toast: usize,
+    btn_dl_dismiss: usize,
     state: BrowserState,
 }
 
 static DURUM: Mutex<Option<PencereDurumu>> = Mutex::new(None);
+static SUPPRESS_WIN32_URL_CHANGE: AtomicBool = AtomicBool::new(false);
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -515,11 +531,157 @@ fn read_window_text(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len.max(0) as usize])
 }
 
-fn top_canvas_offset(state: &BrowserState) -> i32 {
-    if state.is_find_open() {
-        TOOLBAR_HEIGHT + FIND_BAR_HEIGHT
+fn top_canvas_offset(st: &PencereDurumu) -> i32 {
+    let mut top = TOOLBAR_HEIGHT;
+    if !st.suggest_urls.is_empty() {
+        top += SUGGEST_BAR_HEIGHT;
+    }
+    if st.state.is_find_open() {
+        top += FIND_BAR_HEIGHT;
+    }
+    if st.state.download_notice().is_some() {
+        top += DL_TOAST_HEIGHT;
+    }
+    top
+}
+
+unsafe fn win32_relayout_bars(hwnd: HWND, st: &PencereDurumu) {
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 900,
+        bottom: 600,
+    };
+    unsafe {
+        GetClientRect(hwnd, &mut rc);
+    }
+    let width = (rc.right - rc.left).max(320);
+    let mut cur_y = TOOLBAR_HEIGHT;
+
+    let suggest_count = st.suggest_urls.len().min(MAX_OMNIBOX_SUGGESTIONS);
+    let chip_w = if suggest_count > 0 {
+        ((width - 16 - ((suggest_count as i32 - 1) * 6)) / suggest_count as i32).max(90)
     } else {
-        TOOLBAR_HEIGHT
+        120
+    };
+    for (idx, &btn_ptr) in st.suggest_buttons.iter().enumerate() {
+        if btn_ptr == 0 {
+            continue;
+        }
+        let btn_hwnd = btn_ptr as HWND;
+        if idx < suggest_count {
+            let x = 8 + idx as i32 * (chip_w + 6);
+            unsafe {
+                MoveWindow(btn_hwnd, x, cur_y + 3, chip_w, SUGGEST_BAR_HEIGHT - 6, 1);
+                ShowWindow(btn_hwnd, 5);
+                InvalidateRect(btn_hwnd, null(), 0);
+            }
+        } else {
+            unsafe {
+                ShowWindow(btn_hwnd, 0);
+            }
+        }
+    }
+    if suggest_count > 0 {
+        cur_y += SUGGEST_BAR_HEIGHT;
+    }
+
+    let find_show = if st.state.is_find_open() { 5 } else { 0 };
+    if st.state.is_find_open() {
+        let find_edit_w = (width - 102 - 324).max(120);
+        unsafe {
+            MoveWindow(st.find_label as HWND, 8, cur_y + 6, 90, 22, 1);
+            MoveWindow(st.find_edit as HWND, 102, cur_y + 3, find_edit_w, 26, 1);
+            MoveWindow(
+                st.btn_find_prev as HWND,
+                102 + find_edit_w + 6,
+                cur_y + 3,
+                70,
+                26,
+                1,
+            );
+            MoveWindow(
+                st.btn_find_next as HWND,
+                102 + find_edit_w + 80,
+                cur_y + 3,
+                74,
+                26,
+                1,
+            );
+            MoveWindow(
+                st.find_info_label as HWND,
+                102 + find_edit_w + 160,
+                cur_y + 6,
+                92,
+                22,
+                1,
+            );
+            MoveWindow(
+                st.btn_find_close as HWND,
+                102 + find_edit_w + 256,
+                cur_y + 3,
+                64,
+                26,
+                1,
+            );
+        }
+        cur_y += FIND_BAR_HEIGHT;
+    }
+    for &ptr in &[
+        st.find_label,
+        st.find_edit,
+        st.btn_find_prev,
+        st.btn_find_next,
+        st.find_info_label,
+        st.btn_find_close,
+    ] {
+        if ptr != 0 {
+            unsafe {
+                ShowWindow(ptr as HWND, find_show);
+            }
+        }
+    }
+
+    if let Some(notice) = st.state.download_notice() {
+        let msg = format!("{}  |  Indirilenleri Gor", notice);
+        let wide_msg = to_wide(&msg);
+        if st.btn_dl_toast != 0 {
+            unsafe {
+                SetWindowTextW(st.btn_dl_toast as HWND, wide_msg.as_ptr());
+                MoveWindow(
+                    st.btn_dl_toast as HWND,
+                    8,
+                    cur_y + 3,
+                    (width - 52).max(160),
+                    DL_TOAST_HEIGHT - 6,
+                    1,
+                );
+                ShowWindow(st.btn_dl_toast as HWND, 5);
+                InvalidateRect(st.btn_dl_toast as HWND, null(), 0);
+            }
+        }
+        if st.btn_dl_dismiss != 0 {
+            unsafe {
+                MoveWindow(
+                    st.btn_dl_dismiss as HWND,
+                    width - 36,
+                    cur_y + 3,
+                    28,
+                    DL_TOAST_HEIGHT - 6,
+                    1,
+                );
+                ShowWindow(st.btn_dl_dismiss as HWND, 5);
+                InvalidateRect(st.btn_dl_dismiss as HWND, null(), 0);
+            }
+        }
+    } else {
+        for &ptr in &[st.btn_dl_toast, st.btn_dl_dismiss] {
+            if ptr != 0 {
+                unsafe {
+                    ShowWindow(ptr as HWND, 0);
+                }
+            }
+        }
     }
 }
 
@@ -531,7 +693,8 @@ fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-fn pencereyi_yenile(hwnd: HWND, st: &PencereDurumu) {
+fn pencereyi_yenile(hwnd: HWND, st: &mut PencereDurumu) {
+    st.suggest_urls.clear();
     let url_edit = st.url_edit as HWND;
     let wide_url = to_wide(st.state.current_url());
     let wide_title = to_wide(&st.state.window_title());
@@ -543,10 +706,11 @@ fn pencereyi_yenile(hwnd: HWND, st: &PencereDurumu) {
     let wide_find_info = to_wide(&st.state.find_status_text());
     let (sec_text, _) = st.state.security_badge();
     let wide_sec = to_wide(sec_text);
-    let find_show = if st.state.is_find_open() { 5 } else { 0 };
 
     unsafe {
+        SUPPRESS_WIN32_URL_CHANGE.store(true, Ordering::SeqCst);
         SetWindowTextW(url_edit, wide_url.as_ptr());
+        SUPPRESS_WIN32_URL_CHANGE.store(false, Ordering::SeqCst);
         SetWindowTextW(hwnd, wide_title.as_ptr());
         for &(btn_ptr, label_w) in &[
             (st.btn_sec_badge, wide_sec.as_ptr()),
@@ -569,18 +733,7 @@ fn pencereyi_yenile(hwnd: HWND, st: &PencereDurumu) {
                 SetWindowTextW(edit_hwnd, wide_q.as_ptr());
             }
         }
-        for &ptr in &[
-            st.find_label,
-            st.find_edit,
-            st.btn_find_prev,
-            st.btn_find_next,
-            st.find_info_label,
-            st.btn_find_close,
-        ] {
-            if ptr != 0 {
-                ShowWindow(ptr as HWND, find_show);
-            }
-        }
+        win32_relayout_bars(hwnd, st);
         let tab_w = 148;
         let show_close_x = st.state.tabs.len() > 1;
         for (idx, (&btn_ptr, &close_ptr)) in st
@@ -716,9 +869,16 @@ unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
     let is_active_tab = (is_tab && (ctl_id - ID_BTN_TAB_BASE) == active_tab_idx)
         || (is_tab_close && (ctl_id - ID_BTN_TAB_CLOSE_BASE) == active_tab_idx);
     let is_tab_action = ctl_id == ID_BTN_NEW_TAB;
+    let is_suggest =
+        (ID_BTN_SUGGEST_BASE..ID_BTN_SUGGEST_BASE + MAX_OMNIBOX_SUGGESTIONS).contains(&ctl_id);
+    let is_dl_bar = ctl_id == ID_BTN_DL_OPEN || ctl_id == ID_BTN_DL_DISMISS;
 
     let backdrop_c = if is_tab || is_tab_close || is_tab_action {
         rgb(226, 232, 240)
+    } else if is_suggest {
+        rgb(248, 250, 252)
+    } else if is_dl_bar {
+        rgb(236, 253, 245)
     } else {
         rgb(255, 255, 255)
     };
@@ -773,6 +933,27 @@ unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
             Some(rgb(226, 232, 240)),
             if bookmarked { rgb(217, 119, 6) } else { rgb(71, 85, 105) },
             10,
+        )
+    } else if is_suggest {
+        (
+            if is_pressed { rgb(219, 234, 254) } else { rgb(241, 245, 249) },
+            Some(rgb(203, 213, 225)),
+            rgb(30, 41, 59),
+            12,
+        )
+    } else if ctl_id == ID_BTN_DL_OPEN {
+        (
+            if is_pressed { rgb(209, 250, 229) } else { rgb(236, 253, 245) },
+            Some(rgb(167, 243, 208)),
+            rgb(6, 95, 70),
+            8,
+        )
+    } else if ctl_id == ID_BTN_DL_DISMISS {
+        (
+            if is_pressed { rgb(167, 243, 208) } else { rgb(209, 250, 229) },
+            None,
+            rgb(6, 95, 70),
+            6,
         )
     } else {
         (
@@ -1262,11 +1443,64 @@ unsafe extern "system" fn wnd_proc(
                 );
                 SendMessageW(btn_menu, WM_SETFONT, ui_font as WPARAM, 1);
 
+                let mut suggest_buttons = [0usize; MAX_OMNIBOX_SUGGESTIONS];
+                for (sidx, slot) in suggest_buttons.iter_mut().enumerate() {
+                    let sbtn = CreateWindowExW(
+                        0,
+                        to_wide("BUTTON").as_ptr(),
+                        to_wide("").as_ptr(),
+                        WS_CHILD | BS_OWNERDRAW,
+                        8,
+                        TOOLBAR_HEIGHT + 3,
+                        180,
+                        SUGGEST_BAR_HEIGHT - 6,
+                        hwnd,
+                        (ID_BTN_SUGGEST_BASE + sidx) as HMENU,
+                        hinst,
+                        null_mut(),
+                    );
+                    SendMessageW(sbtn, WM_SETFONT, ui_font as WPARAM, 1);
+                    *slot = sbtn as usize;
+                }
+
+                let btn_dl_toast = CreateWindowExW(
+                    0,
+                    to_wide("BUTTON").as_ptr(),
+                    to_wide("").as_ptr(),
+                    WS_CHILD | BS_OWNERDRAW,
+                    8,
+                    TOOLBAR_HEIGHT + 3,
+                    720,
+                    DL_TOAST_HEIGHT - 6,
+                    hwnd,
+                    ID_BTN_DL_OPEN as HMENU,
+                    hinst,
+                    null_mut(),
+                );
+                SendMessageW(btn_dl_toast, WM_SETFONT, ui_font as WPARAM, 1);
+
+                let btn_dl_dismiss = CreateWindowExW(
+                    0,
+                    to_wide("BUTTON").as_ptr(),
+                    to_wide("×").as_ptr(),
+                    WS_CHILD | BS_OWNERDRAW,
+                    736,
+                    TOOLBAR_HEIGHT + 3,
+                    28,
+                    DL_TOAST_HEIGHT - 6,
+                    hwnd,
+                    ID_BTN_DL_DISMISS as HMENU,
+                    hinst,
+                    null_mut(),
+                );
+                SendMessageW(btn_dl_dismiss, WM_SETFONT, ui_font as WPARAM, 1);
+
                 if let Ok(mut guard) = DURUM.lock()
                     && let Some(st) = guard.as_mut()
                 {
                     st.tab_buttons = tab_buttons;
                     st.tab_close_buttons = tab_close_buttons;
+                    st.suggest_buttons = suggest_buttons;
                     st.btn_new_tab = btn_new_tab as usize;
                     st.btn_sec_badge = btn_sec_badge as usize;
                     st.btn_bookmark_toggle = btn_bookmark_toggle as usize;
@@ -1283,6 +1517,8 @@ unsafe extern "system" fn wnd_proc(
                     st.btn_find_next = btn_find_next as usize;
                     st.find_info_label = find_info_label as usize;
                     st.btn_find_close = btn_find_close as usize;
+                    st.btn_dl_toast = btn_dl_toast as usize;
+                    st.btn_dl_dismiss = btn_dl_dismiss as usize;
                     pencereyi_yenile(hwnd, st);
                 }
                 SetTimer(hwnd, ID_TIMER_ASYNC, 200, null());
@@ -1333,49 +1569,7 @@ unsafe extern "system" fn wnd_proc(
                     if st.btn_menu != 0 {
                         MoveWindow(st.btn_menu as HWND, rx + 276, 42, 32, 28, 1);
                     }
-
-                    let find_edit_w = (width - 102 - 324).max(120);
-                    MoveWindow(st.find_label as HWND, 8, TOOLBAR_HEIGHT + 6, 90, 22, 1);
-                    MoveWindow(
-                        st.find_edit as HWND,
-                        102,
-                        TOOLBAR_HEIGHT + 3,
-                        find_edit_w,
-                        26,
-                        1,
-                    );
-                    MoveWindow(
-                        st.btn_find_prev as HWND,
-                        102 + find_edit_w + 6,
-                        TOOLBAR_HEIGHT + 3,
-                        70,
-                        26,
-                        1,
-                    );
-                    MoveWindow(
-                        st.btn_find_next as HWND,
-                        102 + find_edit_w + 80,
-                        TOOLBAR_HEIGHT + 3,
-                        74,
-                        26,
-                        1,
-                    );
-                    MoveWindow(
-                        st.find_info_label as HWND,
-                        102 + find_edit_w + 160,
-                        TOOLBAR_HEIGHT + 6,
-                        92,
-                        22,
-                        1,
-                    );
-                    MoveWindow(
-                        st.btn_find_close as HWND,
-                        102 + find_edit_w + 256,
-                        TOOLBAR_HEIGHT + 3,
-                        64,
-                        26,
-                        1,
-                    );
+                    win32_relayout_bars(hwnd, st);
                 }
                 InvalidateRect(hwnd, null(), 1);
             }
@@ -1573,9 +1767,150 @@ unsafe extern "system" fn wnd_proc(
                         pencereyi_yenile(hwnd, st);
                     }
                 }
+                ID_URL_EDIT if ((wparam >> 16) & 0xFFFF) == EN_CHANGE => {
+                    if SUPPRESS_WIN32_URL_CHANGE.load(Ordering::SeqCst) {
+                        return 0;
+                    }
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                        && st.url_edit != 0
+                    {
+                        let q = read_window_text(st.url_edit as HWND);
+                        let items = st.state.omnibox_suggestions(&q, MAX_OMNIBOX_SUGGESTIONS);
+                        st.suggest_urls.clear();
+                        for (idx, (url, title, kind)) in items.into_iter().enumerate() {
+                            if idx >= MAX_OMNIBOX_SUGGESTIONS {
+                                break;
+                            }
+                            if let Some(&ptr) = st.suggest_buttons.get(idx)
+                                && ptr != 0
+                            {
+                                let prefix = match kind {
+                                    "Yer Imi" => "★ ",
+                                    "Gecmis" => "↻ ",
+                                    _ => "⚡ ",
+                                };
+                                let short: String = format!("{prefix}{title} · {url}")
+                                    .chars()
+                                    .take(42)
+                                    .collect();
+                                let wide = to_wide(&short);
+                                unsafe {
+                                    SetWindowTextW(ptr as HWND, wide.as_ptr());
+                                }
+                            }
+                            st.suggest_urls.push(url);
+                        }
+                        unsafe {
+                            win32_relayout_bars(hwnd, st);
+                            InvalidateRect(hwnd, null(), 1);
+                        }
+                    }
+                }
+                id if (ID_BTN_SUGGEST_BASE..ID_BTN_SUGGEST_BASE + MAX_OMNIBOX_SUGGESTIONS)
+                    .contains(&id) =>
+                {
+                    let idx = id - ID_BTN_SUGGEST_BASE;
+                    let chosen_url = DURUM
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().and_then(|st| st.suggest_urls.get(idx).cloned()));
+                    if let Some(url) = chosen_url {
+                        sayfayi_yukle_ve_yenile(hwnd, &url, true);
+                    }
+                }
+                ID_BTN_DL_OPEN => {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        st.state.dismiss_download_notice();
+                    }
+                    sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/indirilenler", true);
+                }
+                ID_BTN_DL_DISMISS => {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        st.state.dismiss_download_notice();
+                        unsafe {
+                            win32_relayout_bars(hwnd, st);
+                            InvalidateRect(hwnd, null(), 1);
+                        }
+                    }
+                }
                 _ => {}
             }
             0
+        }
+
+        WM_CONTEXTMENU => {
+            let tab_idx = DURUM.lock().ok().and_then(|g| {
+                g.as_ref().and_then(|st| {
+                    st.tab_buttons
+                        .iter()
+                        .position(|&ptr| ptr != 0 && ptr == wparam)
+                        .filter(|&idx| idx < st.state.tabs.len())
+                })
+            });
+            if let Some(idx) = tab_idx {
+                let mut x = (lparam & 0xFFFF) as i16 as i32;
+                let mut y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                if x == -1 && y == -1 {
+                    let mut pt = POINT {
+                        x: 48 + (idx as i32 * 148),
+                        y: 24,
+                    };
+                    unsafe {
+                        ClientToScreen(hwnd, &mut pt);
+                    }
+                    x = pt.x;
+                    y = pt.y;
+                }
+                let can_close = DURUM
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.state.tabs.len() > 1))
+                    .unwrap_or(false);
+                let chosen = unsafe {
+                    let menu = CreatePopupMenu();
+                    let l_dup = to_wide("Sekmeyi Cogalt");
+                    let l_others = to_wide("Diger Sekmeleri Kapat");
+                    AppendMenuW(menu, MF_STRING, ID_TAB_CTX_DUPLICATE, l_dup.as_ptr());
+                    AppendMenuW(menu, MF_STRING, ID_TAB_CTX_CLOSE_OTHERS, l_others.as_ptr());
+                    if can_close {
+                        let l_close = to_wide("Sekmeyi Kapat");
+                        AppendMenuW(menu, MF_STRING, ID_TAB_CTX_CLOSE, l_close.as_ptr());
+                    }
+                    let c = TrackPopupMenu(
+                        menu,
+                        TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                        x,
+                        y,
+                        0,
+                        hwnd,
+                        null(),
+                    );
+                    DestroyMenu(menu);
+                    c as usize
+                };
+                if let Ok(mut guard) = DURUM.lock()
+                    && let Some(st) = guard.as_mut()
+                {
+                    let changed = match chosen {
+                        ID_TAB_CTX_DUPLICATE => {
+                            st.state.tabs.len() < MAX_TAB_SLOTS && st.state.duplicate_tab_at(idx)
+                        }
+                        ID_TAB_CTX_CLOSE_OTHERS => st.state.close_other_tabs(idx),
+                        ID_TAB_CTX_CLOSE => st.state.close_tab_at(idx),
+                        _ => false,
+                    };
+                    if changed {
+                        pencereyi_yenile(hwnd, st);
+                    }
+                }
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
         WM_MOUSEMOVE => {
@@ -1585,7 +1920,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut g) = DURUM.lock()
                     && let Some(st) = g.as_mut()
                 {
-                    let top_y = top_canvas_offset(&st.state);
+                    let top_y = top_canvas_offset(st);
                     if mouse_y >= top_y {
                         let cy = mouse_y - top_y;
                         (
@@ -1615,7 +1950,7 @@ unsafe extern "system" fn wnd_proc(
             let click_y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             let select_popup = DURUM.lock().ok().and_then(|g| {
                 g.as_ref().and_then(|st| {
-                    let top_y = top_canvas_offset(&st.state);
+                    let top_y = top_canvas_offset(st);
                     if click_y >= top_y {
                         st.state
                             .select_menu_at(click_x, click_y - top_y)
@@ -1670,7 +2005,7 @@ unsafe extern "system" fn wnd_proc(
             let action = {
                 let mut guard = DURUM.lock().ok();
                 if let Some(st) = guard.as_mut().and_then(|g| g.as_mut()) {
-                    let top_y = top_canvas_offset(&st.state);
+                    let top_y = top_canvas_offset(st);
                     let act = if click_y >= top_y {
                         unsafe {
                             SetFocus(hwnd);
@@ -1681,6 +2016,12 @@ unsafe extern "system" fn wnd_proc(
                     };
                     if act == ClickAction::Redraw {
                         pencereyi_yenile(hwnd, st);
+                    } else if click_y >= top_y && !st.suggest_urls.is_empty() {
+                        st.suggest_urls.clear();
+                        unsafe {
+                            win32_relayout_bars(hwnd, st);
+                            InvalidateRect(hwnd, null(), 1);
+                        }
                     }
                     act
                 } else {
@@ -1698,7 +2039,7 @@ unsafe extern "system" fn wnd_proc(
             let target = {
                 DURUM.lock().ok().and_then(|g| {
                     g.as_ref().and_then(|st| {
-                        let top_y = top_canvas_offset(&st.state);
+                        let top_y = top_canvas_offset(st);
                         if click_y >= top_y {
                             Some(st.state.inspect_at(click_x, click_y - top_y))
                         } else {
@@ -1820,7 +2161,7 @@ unsafe extern "system" fn wnd_proc(
             if let Ok(mut guard) = DURUM.lock()
                 && let Some(st) = guard.as_mut()
             {
-                let visible_h = (rc.bottom - top_canvas_offset(&st.state) - STATUS_HEIGHT).max(200);
+                let visible_h = (rc.bottom - top_canvas_offset(st) - STATUS_HEIGHT).max(200);
                 let zoom_vh = ((visible_h * 100) / st.state.zoom_percent().max(50) as i32).max(200);
                 st.state.scroll_by_clamped(-(delta / 3), zoom_vh);
             }
@@ -1875,25 +2216,57 @@ unsafe extern "system" fn wnd_proc(
                 DeleteObject(sep_brush as HGDIOBJ);
 
                 // 2. Orta web sayfası tuvali (Sayfanın kendi `<body>` arka planı veya beyaz)
-                let (canvas_top, page_bg) = DURUM
+                let (canvas_top, page_bg, has_suggest, has_find, has_dl_toast) = DURUM
                     .lock()
                     .ok()
                     .and_then(|g| {
-                        g.as_ref()
-                            .map(|st| (top_canvas_offset(&st.state), st.state.page_bg()))
+                        g.as_ref().map(|st| {
+                            (
+                                top_canvas_offset(st),
+                                st.state.page_bg(),
+                                !st.suggest_urls.is_empty(),
+                                st.state.is_find_open(),
+                                st.state.download_notice().is_some(),
+                            )
+                        })
                     })
-                    .unwrap_or((TOOLBAR_HEIGHT, None));
+                    .unwrap_or((TOOLBAR_HEIGHT, None, false, false, false));
 
-                if canvas_top > TOOLBAR_HEIGHT {
+                let mut band_y = TOOLBAR_HEIGHT;
+                if has_suggest {
+                    let suggest_rect = RECT {
+                        left: 0,
+                        top: band_y,
+                        right: client.right,
+                        bottom: band_y + SUGGEST_BAR_HEIGHT,
+                    };
+                    let s_brush = CreateSolidBrush(rgb(248, 250, 252));
+                    FillRect(hdc, &suggest_rect, s_brush);
+                    DeleteObject(s_brush as HGDIOBJ);
+                    band_y += SUGGEST_BAR_HEIGHT;
+                }
+                if has_find {
                     let find_rect = RECT {
                         left: 0,
-                        top: TOOLBAR_HEIGHT,
+                        top: band_y,
                         right: client.right,
-                        bottom: canvas_top,
+                        bottom: band_y + FIND_BAR_HEIGHT,
                     };
                     let find_brush = CreateSolidBrush(rgb(226, 232, 240));
                     FillRect(hdc, &find_rect, find_brush);
                     DeleteObject(find_brush as HGDIOBJ);
+                    band_y += FIND_BAR_HEIGHT;
+                }
+                if has_dl_toast {
+                    let dl_rect = RECT {
+                        left: 0,
+                        top: band_y,
+                        right: client.right,
+                        bottom: band_y + DL_TOAST_HEIGHT,
+                    };
+                    let dl_brush = CreateSolidBrush(rgb(236, 253, 245));
+                    FillRect(hdc, &dl_rect, dl_brush);
+                    DeleteObject(dl_brush as HGDIOBJ);
                 }
 
                 let page_rect = RECT {
@@ -1945,12 +2318,16 @@ unsafe extern "system" fn wnd_proc(
 
                     for (cmd_idx, komut) in st.state.display_list().iter().enumerate() {
                         let is_hovered = st.state.is_cmd_hovered(cmd_idx);
+                        let is_focused_input = komut.input_name.is_some()
+                            && st.state.focused_input() == komut.input_name.as_deref();
                         let eff_fg = if is_hovered {
                             komut.hover_color.unwrap_or(komut.color)
                         } else {
                             komut.color
                         };
-                        let eff_bg = if is_hovered {
+                        let eff_bg = if is_focused_input && komut.focus_bg_color.is_some() {
+                            komut.focus_bg_color
+                        } else if is_hovered {
                             komut.hover_bg_color.or(komut.bg_color)
                         } else {
                             komut.bg_color
@@ -2050,8 +2427,37 @@ unsafe extern "system" fn wnd_proc(
                                 0
                             };
 
-                            // 0. Kutunun CSS `box-shadow` golgesi varsa arka plandan once sag-alt golge ciz!
+                            // 0. Kutunun CSS `box-shadow` golgesi varsa (tek veya cok katmanli) arka plandan once ciz!
                             if komut.has_shadow {
+                                if komut.shadow_layers >= 2 {
+                                    let sh2_dx = scale_px(6, zoom).max(2);
+                                    let sh2_dy = scale_px(7, zoom).max(2);
+                                    let sh2_rect = RECT {
+                                        left: box_rect.left + sh2_dx,
+                                        top: box_rect.top + sh2_dy,
+                                        right: box_rect.right + sh2_dx,
+                                        bottom: box_rect.bottom + sh2_dy,
+                                    };
+                                    let sh2_brush = CreateSolidBrush(rgb(226, 232, 240));
+                                    if rad_dia > 0 {
+                                        let old_b = SelectObject(hdc, sh2_brush as HGDIOBJ);
+                                        let old_p = SelectObject(hdc, GetStockObject(NULL_PEN));
+                                        RoundRect(
+                                            hdc,
+                                            sh2_rect.left,
+                                            sh2_rect.top,
+                                            sh2_rect.right,
+                                            sh2_rect.bottom,
+                                            rad_dia,
+                                            rad_dia,
+                                        );
+                                        SelectObject(hdc, old_p);
+                                        SelectObject(hdc, old_b);
+                                    } else {
+                                        FillRect(hdc, &sh2_rect, sh2_brush);
+                                    }
+                                    DeleteObject(sh2_brush as HGDIOBJ);
+                                }
                                 let sh_dx = scale_px(3, zoom).max(1);
                                 let sh_dy = scale_px(4, zoom).max(1);
                                 let shadow_rect = RECT {
@@ -2190,9 +2596,21 @@ unsafe extern "system" fn wnd_proc(
                                 gorsel_cizildi = true;
                             }
 
-                            // Eğer kutunun CSS çerçevesi (`border`) varsa veya odaklı `<input>` ise çiz!
-                            let is_focused_input = komut.input_name.is_some()
-                                && st.state.focused_input() == komut.input_name.as_deref();
+                            // Eğer kutunun CSS çerçevesi (`border`) varsa veya odaklı `:focus` `<input>` ise çiz!
+                            let focus_ring = komut
+                                .focus_border_color
+                                .map(|c| rgb(c.r, c.g, c.b))
+                                .unwrap_or_else(|| rgb(37, 99, 235));
+                            let focus_halo = komut
+                                .focus_border_color
+                                .map(|c| {
+                                    rgb(
+                                        c.r.saturating_add((255 - c.r) / 2),
+                                        c.g.saturating_add((255 - c.g) / 2),
+                                        c.b.saturating_add((255 - c.b) / 2),
+                                    )
+                                })
+                                .unwrap_or_else(|| rgb(147, 197, 253));
                             if is_focused_input {
                                 let halo_rect = RECT {
                                     left: box_rect.left - 2,
@@ -2201,7 +2619,7 @@ unsafe extern "system" fn wnd_proc(
                                     bottom: box_rect.bottom + 2,
                                 };
                                 if rad_dia > 0 {
-                                    let halo_pen = CreatePen(PS_SOLID, 2, rgb(147, 197, 253));
+                                    let halo_pen = CreatePen(PS_SOLID, 2, focus_halo);
                                     let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
                                     let old_p = SelectObject(hdc, halo_pen);
                                     RoundRect(
@@ -2217,14 +2635,14 @@ unsafe extern "system" fn wnd_proc(
                                     SelectObject(hdc, old_b);
                                     DeleteObject(halo_pen);
                                 } else {
-                                    let halo_brush = CreateSolidBrush(rgb(147, 197, 253));
+                                    let halo_brush = CreateSolidBrush(focus_halo);
                                     FrameRect(hdc, &halo_rect, halo_brush);
                                     DeleteObject(halo_brush as HGDIOBJ);
                                 }
                             }
                             if is_focused_input || komut.border_color.is_some() {
                                 let (border_c, pen_w) = if is_focused_input {
-                                    (rgb(37, 99, 235), 2)
+                                    (focus_ring, 2)
                                 } else if let Some(b) = &komut.border_color {
                                     (rgb(b.r, b.g, b.b), 1)
                                 } else {
@@ -2441,6 +2859,8 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
         *guard = Some(PencereDurumu {
             tab_buttons: [0usize; MAX_TAB_SLOTS],
             tab_close_buttons: [0usize; MAX_TAB_SLOTS],
+            suggest_buttons: [0usize; MAX_OMNIBOX_SUGGESTIONS],
+            suggest_urls: Vec::new(),
             btn_new_tab: 0,
             btn_sec_badge: 0,
             btn_bookmark_toggle: 0,
@@ -2457,6 +2877,8 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
             btn_find_next: 0,
             find_info_label: 0,
             btn_find_close: 0,
+            btn_dl_toast: 0,
+            btn_dl_dismiss: 0,
             state,
         });
     }
@@ -2502,7 +2924,9 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
             && st.url_edit != 0
         {
             let wide_url = to_wide(baslangic_adresi);
+            SUPPRESS_WIN32_URL_CHANGE.store(true, Ordering::SeqCst);
             SetWindowTextW(st.url_edit as HWND, wide_url.as_ptr());
+            SUPPRESS_WIN32_URL_CHANGE.store(false, Ordering::SeqCst);
         }
 
         ShowWindow(hwnd, 5);
@@ -2542,6 +2966,16 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                         && let Some(st) = guard.as_mut()
                         && st.state.blur_input()
                     {
+                        InvalidateRect(hwnd, null(), 1);
+                        continue;
+                    }
+                } else if msg.hwnd == url_edit_hwnd && msg.wParam == VK_ESCAPE {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                        && !st.suggest_urls.is_empty()
+                    {
+                        st.suggest_urls.clear();
+                        win32_relayout_bars(hwnd, st);
                         InvalidateRect(hwnd, null(), 1);
                         continue;
                     }
@@ -2676,8 +3110,8 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                     if let Ok(mut guard) = DURUM.lock()
                         && let Some(st) = guard.as_mut()
                     {
-                        let visible_h = (rc.bottom - top_canvas_offset(&st.state) - STATUS_HEIGHT)
-                            .max(200);
+                        let visible_h =
+                            (rc.bottom - top_canvas_offset(st) - STATUS_HEIGHT).max(200);
                         let zoom_vh = ((visible_h * 100) / st.state.zoom_percent().max(50) as i32)
                             .max(200);
                         match msg.wParam {

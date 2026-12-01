@@ -248,7 +248,7 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             ("0".to_string(), String::new())
         };
         out.push_str(&format!(
-            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             cmd.x,
             cmd.y,
             cmd.width,
@@ -284,6 +284,10 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             encode_opt_str_hex(cmd.control_value.as_deref()),
             u8::from(cmd.is_fixed),
             cmd.sticky_top.map_or_else(|| "-".to_string(), |s| s.to_string()),
+            cmd.shadow_layers,
+            encode_opt_rgb(cmd.focus_border_color),
+            encode_opt_rgb(cmd.focus_bg_color),
+            u8::from(cmd.has_oninput),
         ));
     }
     for cookie in &snap.set_cookies {
@@ -417,6 +421,13 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
             control_value: p.get(33).and_then(|s| decode_opt_str_hex(s)),
             is_fixed: p.get(34).is_some_and(|s| *s == "1"),
             sticky_top: p.get(35).and_then(|s| (*s != "-").then(|| s.parse::<i32>().ok()).flatten()),
+            shadow_layers: p
+                .get(36)
+                .and_then(|s| s.parse::<u8>().ok())
+                .unwrap_or(u8::from(p[25] == "1")),
+            focus_border_color: p.get(37).and_then(|s| decode_opt_rgb(s)),
+            focus_bg_color: p.get(38).and_then(|s| decode_opt_rgb(s)),
+            has_oninput: p.get(39).is_some_and(|s| *s == "1"),
         });
     }
 
@@ -731,6 +742,19 @@ impl WorkerState {
                 let opt_idx = opt_s.parse::<i32>().unwrap_or(-1);
                 let page = self.current_page.as_mut()?;
                 let _ = page.interact_control(vw, &tag, ord, opt_idx);
+                Some(Self::sync_and_snapshot(
+                    page,
+                    &mut self.local_storage_by_origin,
+                    &mut self.session_storage_by_origin,
+                    pid,
+                ))
+            }
+            ["INP", vw_s, name_hex, val_hex] => {
+                let vw = vw_s.parse::<u32>().unwrap_or(860);
+                let name = decode_hex_string(name_hex).unwrap_or_default();
+                let val = decode_hex_string(val_hex).unwrap_or_default();
+                let page = self.current_page.as_mut()?;
+                let _ = page.dispatch_input_value(&name, &val, vw);
                 Some(Self::sync_and_snapshot(
                     page,
                     &mut self.local_storage_by_origin,
@@ -1070,6 +1094,21 @@ impl TabWorkerClient {
         );
         self.send_command_line(&cmd, false)
     }
+
+    pub fn dispatch_input_value(
+        &mut self,
+        viewport_width: u32,
+        name: &str,
+        value: &str,
+    ) -> RenderSnapshot {
+        let cmd = format!(
+            "INP\t{}\t{}\t{}\n",
+            viewport_width,
+            encode_hex(name.as_bytes()),
+            encode_hex(value.as_bytes())
+        );
+        self.send_command_line(&cmd, false)
+    }
 }
 
 impl Drop for TabWorkerClient {
@@ -1291,7 +1330,7 @@ mod tests {
         let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
 
         assert!(dec.display_list.iter().any(|c| {
-            c.text.contains("Telek v0.4.2")
+            c.text.contains("Telek v0.4.3")
                 && c.text.contains("JS Dizi+Dongu+JSON")
                 && c.text.contains("CSS Tablo+SVG Path")
         }));
@@ -1346,5 +1385,55 @@ mod tests {
             .find(|c| c.text == "YapiskanIPC")
             .unwrap();
         assert_eq!(sticky.sticky_top, Some(14));
+    }
+
+    #[test]
+    fn test_v043_ipc_focus_shadow_ve_oninput_tasima() {
+        let mut worker = WorkerState::new();
+        let html = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+            "<html><head><style>",
+            ".kart { box-shadow: 0 1px 2px rgba(0,0,0,0.08), 0 6px 14px rgba(0,0,0,0.12); padding: 8px; }",
+            "input:focus { border: 2px solid #2563eb; background-color: #eff6ff; }",
+            "</style></head><body>",
+            "<div class=\"kart\"><p id=\"onizleme\">Bos</p>",
+            "<input id=\"alan\" name=\"alan\" type=\"text\" value=\"\" oninput=\"yansit()\">",
+            "</div>",
+            "<script>function yansit() { document.getElementById(\"onizleme\").innerText = \"Yazilan:\" + document.getElementById(\"alan\").value; }</script>",
+            "</body></html>"
+        );
+        let load_req = format!(
+            "LOAD_HTML\t860\t1\t{}\t{}\n",
+            encode_hex(b"http://anka.local/ipc-v043"),
+            encode_hex(html.as_bytes())
+        );
+        let snap = worker.process_request_line(&load_req).unwrap();
+        let wire = serialize_snapshot(&snap);
+        let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
+
+        assert!(dec.display_list.iter().any(|c| c.shadow_layers >= 2));
+        let inp = dec
+            .display_list
+            .iter()
+            .find(|c| c.input_name.as_deref() == Some("alan"))
+            .unwrap();
+        assert!(inp.has_oninput);
+        assert!(inp.focus_border_color.is_some());
+        assert!(inp.focus_bg_color.is_some());
+
+        let inp_req = format!(
+            "INP\t860\t{}\t{}\n",
+            encode_hex(b"alan"),
+            encode_hex(b"SelamAnka")
+        );
+        let after_snap = worker.process_request_line(&inp_req).unwrap();
+        let after_wire = serialize_snapshot(&after_snap);
+        let after_dec = deserialize_snapshot(&mut Cursor::new(after_wire.into_bytes())).unwrap();
+        assert!(
+            after_dec
+                .display_list
+                .iter()
+                .any(|c| c.text == "Yazilan:SelamAnka")
+        );
     }
 }

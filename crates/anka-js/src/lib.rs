@@ -378,6 +378,7 @@ fn tokenize(src: &str) -> Vec<Token> {
 /// `setTimeout(callback, delayMs)` ile kuyruğa alınan zamanlayıcı görevi:
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsTimer {
+    pub id: u64,
     pub delay_ms: u64,
     pub code: String,
 }
@@ -403,6 +404,7 @@ pub struct JsRuntime {
     next_created_id: usize,
     /// `setTimeout(...)` ile bekleyen zamanlayıcı görevleri
     pub pending_timers: Vec<JsTimer>,
+    next_timer_id: u64,
     /// `fetch(...)` ile bekleyen ağ istekleri
     pub pending_fetches: Vec<JsFetchTask>,
     /// Origin'e özel kalıcı istemci deposu (`localStorage`)
@@ -517,11 +519,25 @@ impl JsRuntime {
         prop: &str,
     ) -> Option<JsValue> {
         match prop {
-            "innerText" | "textContent" | "innerHTML" => {
+            "innerText" | "textContent" => {
                 let txt = self
                     .with_target_node_mut(dom, target_id, |n| n.get_text())
                     .unwrap_or_default();
                 Some(JsValue::Str(txt))
+            }
+            "innerHTML" => {
+                let html = self
+                    .with_target_node_mut(dom, target_id, |n| n.get_inner_html())
+                    .unwrap_or_default();
+                Some(JsValue::Str(html))
+            }
+            "className" => {
+                let cls = self
+                    .with_target_node_mut(dom, target_id, |n| {
+                        n.get_attribute("class").unwrap_or("").to_string()
+                    })
+                    .unwrap_or_default();
+                Some(JsValue::Str(cls))
             }
             "value" => {
                 let val = self
@@ -892,20 +908,43 @@ impl JsRuntime {
         // veya değişken üzerinden `kutu.innerText = ...` / `kutu.style.color = ...`
         let saved_pos = *pos;
         if let Some(target_id) = self.try_parse_element_target(tokens, pos, dom, steps) {
-            // `.innerText = ...` / `.textContent = ...` / `.innerHTML = ...`
+            // `.innerText = ...` / `.textContent = ...` / `.innerHTML = ...` / `.className = ...`
             if let (Some(Token::Dot), Some(Token::Ident(prop)), Some(Token::Eq)) = (
                 tokens.get(*pos),
                 tokens.get(*pos + 1),
                 tokens.get(*pos + 2),
-            ) && (prop == "innerText" || prop == "textContent" || prop == "innerHTML")
+            ) && (prop == "innerText"
+                || prop == "textContent"
+                || prop == "innerHTML"
+                || prop == "className")
             {
+                let prop_name = prop.clone();
                 *pos += 3;
                 let val = self.eval_expr(tokens, pos, dom, steps);
                 let text = val.to_js_string();
                 self.with_target_node_mut(dom, &target_id, |node| {
-                    node.set_text(&text);
+                    if prop_name == "innerHTML" {
+                        node.set_inner_html(&text);
+                    } else if prop_name == "className" {
+                        if text.trim().is_empty() {
+                            node.remove_attribute("class");
+                        } else {
+                            node.set_attribute("class", text.trim());
+                        }
+                    } else {
+                        node.set_text(&text);
+                    }
                 });
                 return val;
+            }
+
+            // `.classList.add(...)` / `.remove(...)` / `.toggle(...)`
+            if let (Some(Token::Dot), Some(Token::Ident(sub))) =
+                (tokens.get(*pos), tokens.get(*pos + 1))
+                && sub == "classList"
+            {
+                *pos += 2;
+                return self.eval_classlist_access(dom, &target_id, tokens, pos, steps);
             }
 
             // `.checked = ...` (`<input type="checkbox|radio">` işaretini canlı güncelle)
@@ -1015,7 +1054,7 @@ impl JsRuntime {
                 return JsValue::Undefined;
             }
 
-            // `.addEventListener("click", handler)`
+            // `.addEventListener("click" | "change" | "input", handler)`
             if let (
                 Some(Token::Dot),
                 Some(Token::Ident(method_name)),
@@ -1027,7 +1066,15 @@ impl JsRuntime {
                 let args = self.parse_call_args(tokens, pos, dom, steps);
                 let event_type = args.first().map_or_else(String::new, JsValue::to_js_string);
                 let raw_handler = args.get(1).map_or_else(String::new, JsValue::to_js_string);
-                if event_type.eq_ignore_ascii_case("click") && !raw_handler.trim().is_empty() {
+                let attr_opt = match event_type.to_ascii_lowercase().as_str() {
+                    "click" => Some("onclick"),
+                    "change" => Some("onchange"),
+                    "input" => Some("oninput"),
+                    _ => None,
+                };
+                if let Some(attr) = attr_opt
+                    && !raw_handler.trim().is_empty()
+                {
                     let h = raw_handler.trim();
                     let call_code = if h.contains('(') || h.contains(';') {
                         h.to_string()
@@ -1035,7 +1082,7 @@ impl JsRuntime {
                         format!("{h}()")
                     };
                     self.with_target_node_mut(dom, &target_id, |node| {
-                        node.set_attribute("onclick", &call_code);
+                        node.set_attribute(attr, &call_code);
                     });
                 }
                 return JsValue::Undefined;
@@ -1554,13 +1601,25 @@ impl JsRuntime {
                             } else {
                                 raw_arg
                             };
-                            // Ardından `.innerText`, `.textContent`, `.innerHTML` veya `.value` geliyorsa oku:
+                            // Ardından `.innerText`, `.textContent`, `.innerHTML`, `.className`, `.value` veya `.classList` geliyorsa oku:
                             if matches!(tokens.get(*pos), Some(Token::Dot))
                                 && let Some(Token::Ident(sub)) = tokens.get(*pos + 1).cloned()
-                                && let Some(prop_val) = self.read_element_prop(dom, &target_ref, &sub)
                             {
-                                *pos += 2;
-                                return prop_val;
+                                if sub == "classList" {
+                                    *pos += 2;
+                                    return self.eval_classlist_access(
+                                        dom,
+                                        &target_ref,
+                                        tokens,
+                                        pos,
+                                        steps,
+                                    );
+                                }
+                                if let Some(prop_val) = self.read_element_prop(dom, &target_ref, &sub)
+                                {
+                                    *pos += 2;
+                                    return prop_val;
+                                }
                             }
                             return JsValue::ElementRef(target_ref);
                         }
@@ -1593,10 +1652,12 @@ impl JsRuntime {
                     return JsValue::Undefined;
                 }
 
-                // 2.5. `setTimeout(fnOrCode, delayMs)`
+                // 2.5. `setTimeout(fnOrCode, delayMs)` ve `clearTimeout(id)`
                 if name == "setTimeout" && matches!(tokens.get(*pos), Some(Token::LParen)) {
                     *pos += 1;
                     let args = self.parse_call_args(tokens, pos, dom, steps);
+                    self.next_timer_id += 1;
+                    let id = self.next_timer_id;
                     if let Some(cb) = args.first() {
                         let raw_cb = cb.to_js_string();
                         let h = raw_cb.trim();
@@ -1607,10 +1668,21 @@ impl JsRuntime {
                                 format!("{h}()")
                             };
                             let delay_ms = args.get(1).map_or(0, |v| v.to_number().max(0.0) as u64);
-                            self.pending_timers.push(JsTimer { delay_ms, code });
+                            self.pending_timers.push(JsTimer { id, delay_ms, code });
                         }
                     }
-                    return JsValue::Number(self.pending_timers.len() as f64);
+                    return JsValue::Number(id as f64);
+                }
+                if (name == "clearTimeout" || name == "clearInterval")
+                    && matches!(tokens.get(*pos), Some(Token::LParen))
+                {
+                    *pos += 1;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let id = args.first().map_or(0, |v| v.to_number().max(0.0) as u64);
+                    if id > 0 {
+                        self.pending_timers.retain(|t| t.id != id);
+                    }
+                    return JsValue::Undefined;
                 }
 
                 // 2.6. `fetch(url).then(cb)` veya `fetch(url, cb)`
@@ -1688,15 +1760,20 @@ impl JsRuntime {
                     }
                 }
 
-                // 4. Değişken veya fonksiyon referansı okuması (+ `.innerText` / `.value` okuması)
+                // 4. Değişken veya fonksiyon referansı okuması (+ `.innerText` / `.value` / `.classList` okuması)
                 if let Some(val) = self.variables.get(&name).cloned() {
                     if let JsValue::ElementRef(ref id) = val
                         && matches!(tokens.get(*pos), Some(Token::Dot))
                         && let Some(Token::Ident(sub)) = tokens.get(*pos + 1).cloned()
-                        && let Some(prop_val) = self.read_element_prop(dom, id, &sub)
                     {
-                        *pos += 2;
-                        return prop_val;
+                        if sub == "classList" {
+                            *pos += 2;
+                            return self.eval_classlist_access(dom, id, tokens, pos, steps);
+                        }
+                        if let Some(prop_val) = self.read_element_prop(dom, id, &sub) {
+                            *pos += 2;
+                            return prop_val;
+                        }
                     }
                     return val;
                 }
@@ -1733,6 +1810,112 @@ impl JsRuntime {
             *pos += 1;
         }
         args
+    }
+
+    /// DOM öğesinin `.classList` API'sini (`.add`, `.remove`, `.toggle`, `.contains`, `.length`) yürütür.
+    fn eval_classlist_access(
+        &mut self,
+        dom: &mut DomNode,
+        target_id: &str,
+        tokens: &[Token],
+        pos: &mut usize,
+        steps: &mut usize,
+    ) -> JsValue {
+        if !matches!(tokens.get(*pos), Some(Token::Dot)) {
+            return JsValue::Undefined;
+        }
+        *pos += 1;
+        let Some(Token::Ident(member)) = tokens.get(*pos).cloned() else {
+            return JsValue::Undefined;
+        };
+        *pos += 1;
+
+        if member == "length" || member == "value" {
+            let cur = self
+                .with_target_node_mut(dom, target_id, |n| {
+                    n.get_attribute("class").unwrap_or("").to_string()
+                })
+                .unwrap_or_default();
+            if member == "length" {
+                return JsValue::Number(cur.split_whitespace().count() as f64);
+            }
+            return JsValue::Str(cur);
+        }
+
+        if !matches!(tokens.get(*pos), Some(Token::LParen)) {
+            return JsValue::Undefined;
+        }
+        *pos += 1;
+        let args = self.parse_call_args(tokens, pos, dom, steps);
+
+        self.with_target_node_mut(dom, target_id, |node| {
+            let mut classes: Vec<String> = node
+                .get_attribute("class")
+                .unwrap_or("")
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            match member.as_str() {
+                "contains" => {
+                    let needle = args.first().map_or_else(String::new, JsValue::to_js_string);
+                    JsValue::Bool(classes.iter().any(|c| c == &needle))
+                }
+                "add" => {
+                    for arg in &args {
+                        let tok = arg.to_js_string().trim().to_string();
+                        if !tok.is_empty() && !classes.iter().any(|c| c == &tok) {
+                            classes.push(tok);
+                        }
+                    }
+                    if classes.is_empty() {
+                        node.remove_attribute("class");
+                    } else {
+                        node.set_attribute("class", &classes.join(" "));
+                    }
+                    JsValue::Undefined
+                }
+                "remove" => {
+                    let to_rm: Vec<String> = args
+                        .iter()
+                        .map(|a| a.to_js_string().trim().to_string())
+                        .collect();
+                    classes.retain(|c| !to_rm.iter().any(|r| r == c));
+                    if classes.is_empty() {
+                        node.remove_attribute("class");
+                    } else {
+                        node.set_attribute("class", &classes.join(" "));
+                    }
+                    JsValue::Undefined
+                }
+                "toggle" => {
+                    let tok = args
+                        .first()
+                        .map_or_else(String::new, |a| a.to_js_string().trim().to_string());
+                    if tok.is_empty() {
+                        return JsValue::Bool(false);
+                    }
+                    let has_now = classes.iter().any(|c| c == &tok);
+                    let want = if let Some(force) = args.get(1) {
+                        force.is_truthy()
+                    } else {
+                        !has_now
+                    };
+                    if want && !has_now {
+                        classes.push(tok);
+                    } else if !want {
+                        classes.retain(|c| c != &tok);
+                    }
+                    if classes.is_empty() {
+                        node.remove_attribute("class");
+                    } else {
+                        node.set_attribute("class", &classes.join(" "));
+                    }
+                    JsValue::Bool(want)
+                }
+                _ => JsValue::Undefined,
+            }
+        })
+        .unwrap_or(JsValue::Undefined)
     }
 
     /// `localStorage` ve `sessionStorage` erişimlerini ortak yoldan değerlendirir.
@@ -2481,5 +2664,64 @@ mod tests {
             "true|tr->false|en"
         );
         assert_eq!(dom.find_by_id_mut("onay").unwrap().get_attribute("checked"), None);
+    }
+
+    #[test]
+    fn test_v043_classlist_innerhtml_cleartimeout_ve_olay_dinleyiciler() {
+        let mut dom = parse_html(concat!(
+            "<body>",
+            "<div id=\"kart\" class=\"kart soluk\">Eski</div>",
+            "<input id=\"girdi\" type=\"text\" value=\"bas\">",
+            "<p id=\"sayac\">0</p>",
+            "<p id=\"olay_cikti\"></p>",
+            "</body>"
+        ));
+        let mut js = JsRuntime::new();
+
+        js.eval(
+            r##"
+            let k = document.getElementById("kart");
+            k.classList.add("aktif");
+            k.classList.remove("soluk");
+            k.classList.toggle("vurgulu");
+            k.classList.toggle("vurgulu");
+            k.classList.toggle("vurgulu");
+            let sinifBilgi = k.classList.contains("aktif") + "|" + k.classList.contains("soluk") + "|" + k.classList.length + "|" + k.className;
+
+            k.innerHTML = "<strong>Yeni</strong><script>kotu()</script>";
+            let icerik = k.innerHTML;
+
+            let silinecek = setTimeout(function() {
+                document.getElementById("sayac").innerText = "CALISMAMALI";
+            }, 50);
+            clearTimeout(silinecek);
+
+            setTimeout(function() {
+                document.getElementById("sayac").innerText = "KALAN_OK";
+            }, 50);
+
+            function girdi_degisti() {
+                document.getElementById("olay_cikti").innerText = "degisti:" + document.getElementById("girdi").value;
+            }
+            document.getElementById("girdi").addEventListener("input", girdi_degisti);
+            document.getElementById("girdi").addEventListener("change", "onay_is()");
+
+            document.getElementById("olay_cikti").innerText = sinifBilgi + "::" + icerik;
+            "##,
+            &mut dom,
+        );
+
+        let ran = js.tick_timers(&mut dom, 100);
+        assert_eq!(ran, 1);
+        assert_eq!(dom.find_by_id_mut("sayac").unwrap().get_text(), "KALAN_OK");
+
+        let olay_metin = dom.find_by_id_mut("olay_cikti").unwrap().get_text();
+        assert!(olay_metin.starts_with("true|false|3|kart aktif vurgulu::"));
+        assert!(olay_metin.contains("<strong>Yeni</strong>"));
+        assert!(!olay_metin.contains("kotu"));
+
+        let girdi = dom.find_by_id_mut("girdi").unwrap();
+        assert_eq!(girdi.get_attribute("oninput"), Some("girdi_degisti()"));
+        assert_eq!(girdi.get_attribute("onchange"), Some("onay_is()"));
     }
 }
