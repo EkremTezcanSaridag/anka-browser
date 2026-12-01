@@ -72,6 +72,7 @@ pub struct LayoutBox {
     pub has_shadow: bool,
     pub shadow_layers: u8,
     pub is_bold: bool,
+    pub font_weight: u16,
     pub is_italic: bool,
     pub z_index: i32,
     pub opacity_pct: u8,
@@ -163,6 +164,7 @@ struct ResolvedStyle {
     has_shadow: bool,
     shadow_layers: u8,
     font_bold: Option<bool>,
+    font_weight: Option<u16>,
     font_italic: Option<bool>,
     font_family: Option<String>,
     font_size: u32,
@@ -192,6 +194,10 @@ struct ResolvedStyle {
     min_height: Option<SizeSpec>,
     max_height: Option<SizeSpec>,
     display: String,
+    flex_wrap: Option<String>,
+    justify_content: Option<String>,
+    align_items: Option<String>,
+    border_collapse: bool,
     grid_template_columns: Option<String>,
     overflow_hidden: bool,
     opacity_pct: Option<u8>,
@@ -215,6 +221,7 @@ impl Default for ResolvedStyle {
             has_shadow: false,
             shadow_layers: 0,
             font_bold: None,
+            font_weight: None,
             font_italic: None,
             font_family: None,
             font_size: 16,
@@ -244,6 +251,10 @@ impl Default for ResolvedStyle {
             min_height: None,
             max_height: None,
             display: "block".to_string(),
+            flex_wrap: None,
+            justify_content: None,
+            align_items: None,
+            border_collapse: false,
             grid_template_columns: None,
             overflow_hidden: false,
             opacity_pct: None,
@@ -281,6 +292,7 @@ struct NodeContext {
     text_align: Option<String>,
     inherited_color: Option<String>,
     inherited_bold: Option<bool>,
+    inherited_font_weight: Option<u16>,
     inherited_italic: Option<bool>,
     inherited_font_family: Option<String>,
     inherited_line_height: Option<LineHeightSpec>,
@@ -1413,10 +1425,70 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
         "font-weight" => {
             let v = raw_val.trim().to_lowercase();
             let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
-            if matches!(clean, "bold" | "bolder" | "600" | "700" | "800" | "900") {
+            if clean == "bold" {
+                style.font_weight = Some(700);
                 style.font_bold = Some(true);
-            } else if matches!(clean, "normal" | "lighter" | "300" | "400") {
+            } else if clean == "normal" {
+                style.font_weight = Some(400);
                 style.font_bold = Some(false);
+            } else if clean == "bolder" {
+                let next = style.font_weight.unwrap_or(400).saturating_add(200).min(900);
+                style.font_weight = Some(next);
+                style.font_bold = Some(next >= 600);
+            } else if clean == "lighter" {
+                let next = style.font_weight.unwrap_or(700).saturating_sub(200).max(100);
+                style.font_weight = Some(next);
+                style.font_bold = Some(next >= 600);
+            } else if let Ok(num) = clean.parse::<u16>() {
+                let w = num.clamp(100, 900);
+                style.font_weight = Some(w);
+                style.font_bold = Some(w >= 600);
+            }
+        }
+        "flex-wrap" => {
+            let v = raw_val.trim().to_lowercase();
+            let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
+            if matches!(clean, "wrap" | "nowrap" | "wrap-reverse") {
+                style.flex_wrap = Some(clean.to_string());
+            }
+        }
+        "justify-content" => {
+            let v = raw_val.trim().to_lowercase();
+            let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
+            let norm = match clean {
+                "start" | "flex-start" => Some("flex-start"),
+                "end" | "flex-end" => Some("flex-end"),
+                "center" => Some("center"),
+                "space-between" => Some("space-between"),
+                "space-around" => Some("space-around"),
+                "space-evenly" => Some("space-evenly"),
+                _ => None,
+            };
+            if let Some(val) = norm {
+                style.justify_content = Some(val.to_string());
+            }
+        }
+        "align-items" => {
+            let v = raw_val.trim().to_lowercase();
+            let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
+            let norm = match clean {
+                "start" | "flex-start" => Some("flex-start"),
+                "end" | "flex-end" => Some("flex-end"),
+                "center" => Some("center"),
+                "stretch" => Some("stretch"),
+                _ => None,
+            };
+            if let Some(val) = norm {
+                style.align_items = Some(val.to_string());
+            }
+        }
+        "border-collapse" => {
+            let v = raw_val.trim().to_lowercase();
+            let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
+            if clean == "collapse" {
+                style.border_collapse = true;
+            } else if clean == "separate" {
+                style.border_collapse = false;
             }
         }
         "font-style" => {
@@ -2037,6 +2109,7 @@ fn layout_node(
                     has_shadow: false,
                     shadow_layers: 0,
                     is_bold: false,
+                    font_weight: 400,
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
                     opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
@@ -2106,6 +2179,7 @@ fn layout_node(
                     has_shadow: false,
                     shadow_layers: 0,
                     is_bold: false,
+                    font_weight: 400,
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
                     opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
@@ -2165,6 +2239,7 @@ fn layout_node(
                     has_shadow: false,
                     shadow_layers: 0,
                     is_bold: false,
+                    font_weight: 400,
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
                     opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
@@ -2263,6 +2338,7 @@ fn layout_node(
                     has_shadow: false,
                     shadow_layers: 0,
                     is_bold: false,
+                    font_weight: 400,
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
                     opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
@@ -2349,6 +2425,7 @@ fn layout_node(
                         has_shadow: false,
                         shadow_layers: 0,
                         is_bold: true,
+                        font_weight: 700,
                         is_italic: false,
                         z_index: ctx.inherited_z_index,
                         opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
@@ -2492,6 +2569,7 @@ fn layout_node(
                     has_shadow: shadow_layers > 0,
                     shadow_layers,
                     is_bold: is_submit,
+                    font_weight: if is_submit { 700 } else { ctrl_style.font_weight.unwrap_or(400) },
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
                     opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
@@ -2606,6 +2684,7 @@ fn layout_node(
                     has_shadow: ctrl_style.shadow_layers > 0,
                     shadow_layers: ctrl_style.shadow_layers,
                     is_bold: false,
+                    font_weight: ctrl_style.font_weight.unwrap_or(400),
                     is_italic: false,
                     z_index: ctx.inherited_z_index,
                     opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
@@ -2725,8 +2804,11 @@ fn layout_node(
             if own_style.color != "black" {
                 next_ctx.inherited_color = Some(own_style.color.clone());
             }
+            if own_style.font_weight.is_none() {
+                own_style.font_weight = ctx.inherited_font_weight;
+            }
             if own_style.font_bold.is_none() {
-                own_style.font_bold = ctx.inherited_bold;
+                own_style.font_bold = own_style.font_weight.map(|w| w >= 600).or(ctx.inherited_bold);
             }
             if own_style.font_italic.is_none() {
                 own_style.font_italic = ctx.inherited_italic;
@@ -2740,14 +2822,22 @@ fn layout_node(
             if let Some(ref fam) = own_style.font_family {
                 next_ctx.inherited_font_family = Some(fam.clone());
             }
-            if own_style.font_bold.is_some()
+            if own_style.font_weight.is_some()
+                || own_style.font_bold.is_some()
                 || matches!(tag_name.as_str(), "b" | "strong" | "h1" | "h2" | "h3")
             {
-                next_ctx.inherited_bold = Some(
-                    own_style
-                        .font_bold
-                        .unwrap_or(matches!(tag_name.as_str(), "b" | "strong" | "h1" | "h2" | "h3")),
-                );
+                let eff_w = own_style.font_weight.unwrap_or_else(|| {
+                    if own_style.font_bold.unwrap_or(matches!(
+                        tag_name.as_str(),
+                        "b" | "strong" | "h1" | "h2" | "h3"
+                    )) {
+                        700
+                    } else {
+                        400
+                    }
+                });
+                next_ctx.inherited_font_weight = Some(eff_w);
+                next_ctx.inherited_bold = Some(eff_w >= 600);
             }
             if own_style.font_italic.is_some() || matches!(tag_name.as_str(), "em" | "i") {
                 next_ctx.inherited_italic = Some(
@@ -2943,6 +3033,7 @@ fn layout_node(
                         has_shadow: own_style.shadow_layers > 0,
                         shadow_layers: own_style.shadow_layers,
                         is_bold: own_style.font_bold.unwrap_or(false),
+                        font_weight: own_style.font_weight.unwrap_or(400),
                         is_italic: own_style.font_italic.unwrap_or(false),
                         z_index: eff_z,
                         opacity_pct: eff_opacity_pct,
@@ -3064,6 +3155,7 @@ fn layout_node(
                         has_shadow: own_style.shadow_layers > 0,
                         shadow_layers: own_style.shadow_layers,
                         is_bold: own_style.font_bold.unwrap_or(false),
+                        font_weight: own_style.font_weight.unwrap_or(400),
                         is_italic: own_style.font_italic.unwrap_or(false),
                         z_index: eff_z,
                         opacity_pct: eff_opacity_pct,
@@ -3193,6 +3285,7 @@ fn layout_node(
                         has_shadow: own_style.shadow_layers > 0,
                         shadow_layers: own_style.shadow_layers,
                         is_bold: own_style.font_bold.unwrap_or(false),
+                        font_weight: own_style.font_weight.unwrap_or(400),
                         is_italic: own_style.font_italic.unwrap_or(false),
                         z_index: eff_z,
                         opacity_pct: eff_opacity_pct,
@@ -3219,20 +3312,39 @@ fn layout_node(
                 let inner_w = box_avail_w.saturating_sub(pad_l + pad_r).max(40);
                 let count = flex_items.len() as u32;
                 let gap = if is_table_row { 8 } else { own_style.gap };
+                let is_wrap = !is_table_row && own_style.flex_wrap.as_deref() == Some("wrap");
+                let justify = if is_table_row {
+                    "flex-start"
+                } else {
+                    own_style.justify_content.as_deref().unwrap_or("flex-start")
+                };
+                let align = if is_table_row {
+                    "stretch"
+                } else {
+                    own_style.align_items.as_deref().unwrap_or("stretch")
+                };
+
                 let total_gaps = gap.saturating_mul(count.saturating_sub(1));
                 let usable_w = inner_w.saturating_sub(total_gaps);
-                // Eğer alt kutulardan bazıları açık `width` verip diğerleri esnekse (örn: Wikipedia sidebar + içerik):
                 let mut fixed_sum = 0u32;
                 let mut flex_count = 0u32;
-                let child_explicit_w: Vec<Option<u32>> = flex_items
+                struct FlexItemMeta {
+                    explicit_w: Option<u32>,
+                    intrinsic_w: u32,
+                    has_explicit_h: bool,
+                    explicit_floor_h: u32,
+                    tag: String,
+                }
+                let item_meta: Vec<FlexItemMeta> = flex_items
                     .iter()
                     .map(|item| {
+                        let c_tag = match &item.node_type {
+                            NodeType::Element(t) => t.clone(),
+                            _ => "div".to_string(),
+                        };
                         let c_own = extract_own_attrs(item);
                         let c_style = resolve_element_style(
-                            match &item.node_type {
-                                NodeType::Element(t) => t.as_str(),
-                                _ => "div",
-                            },
+                            &c_tag,
                             c_own.id.as_deref(),
                             &c_own.classes,
                             &c_own.attrs,
@@ -3242,67 +3354,214 @@ fn layout_node(
                             ctx.viewport_width,
                             &next_ctx.inherited_css_vars,
                         );
-                        if let Some(w_spec) = c_style.width {
+                        let explicit_w = if let Some(w_spec) = c_style.width {
                             let resolved = w_spec.resolve(usable_w);
                             let outer = if c_style.box_sizing_border_box {
                                 resolved
                             } else {
                                 resolved + c_style.padding_left + c_style.padding_right
                             }
-                            .clamp(24, usable_w.max(24));
+                            .clamp(24, inner_w.max(24));
                             fixed_sum += outer;
                             Some(outer)
                         } else {
                             flex_count += 1;
                             None
+                        };
+                        let intrinsic_w = (estimate_inline_flex_item_w(item, c_style.font_size)
+                            + c_style.padding_left
+                            + c_style.padding_right)
+                            .clamp(24, inner_w.max(24));
+                        let pad_v = c_style.padding_top + c_style.padding_bottom + 12;
+                        let explicit_floor_h = c_style
+                            .height
+                            .map(|h| h.resolve(anchor.3).max(pad_v))
+                            .or_else(|| c_style.min_height.map(|h| h.resolve(anchor.3).max(pad_v)))
+                            .unwrap_or(0);
+                        FlexItemMeta {
+                            explicit_w,
+                            intrinsic_w,
+                            has_explicit_h: c_style.height.is_some(),
+                            explicit_floor_h,
+                            tag: c_tag,
                         }
                     })
                     .collect();
+
                 let flex_col_w = if flex_count > 0 && fixed_sum > 0 && fixed_sum < usable_w {
                     (usable_w - fixed_sum) / flex_count
                 } else {
                     usable_w / count
                 };
-                let start_y = *flow_y + pad_t;
-                let mut max_bottom_y = start_y;
-                next_ctx.current_style = own_style.clone();
+                let item_slot_w: Vec<u32> = item_meta
+                    .iter()
+                    .map(|m| {
+                        if is_wrap {
+                            m.explicit_w.unwrap_or(m.intrinsic_w).clamp(24, inner_w.max(24))
+                        } else if justify != "flex-start" {
+                            if let Some(ew) = m.explicit_w {
+                                ew
+                            } else if fixed_sum > 0 && flex_count > 0 && fixed_sum < usable_w {
+                                flex_col_w
+                            } else {
+                                m.intrinsic_w.min((usable_w / count).max(24))
+                            }
+                        } else if fixed_sum > 0 && flex_count > 0 && fixed_sum < usable_w {
+                            m.explicit_w.unwrap_or(flex_col_w)
+                        } else {
+                            usable_w / count
+                        }
+                        .max(24)
+                    })
+                    .collect();
 
-                let flex_sibs = flex_items.len().max(1);
-                let mut col_x = inner_x;
-                for (idx, item) in flex_items.iter().enumerate() {
-                    let mut item_ctx = next_ctx.clone();
-                    item_ctx.current_child_pos = idx + 1;
-                    item_ctx.current_sibling_count = flex_sibs;
-                    let cw = if fixed_sum > 0 && flex_count > 0 && fixed_sum < usable_w {
-                        child_explicit_w[idx].unwrap_or(flex_col_w)
-                    } else {
-                        usable_w / count
+                let mut flex_lines: Vec<Vec<(usize, u32)>> = Vec::new();
+                if is_wrap {
+                    let mut cur_line: Vec<(usize, u32)> = Vec::new();
+                    let mut cur_w = 0u32;
+                    for (idx, &cw) in item_slot_w.iter().enumerate() {
+                        let needed = if cur_line.is_empty() { cw } else { gap + cw };
+                        if !cur_line.is_empty() && cur_w + needed > inner_w {
+                            flex_lines.push(cur_line);
+                            cur_line = vec![(idx, cw)];
+                            cur_w = cw;
+                        } else {
+                            cur_line.push((idx, cw));
+                            cur_w += needed;
+                        }
                     }
-                    .max(24);
-                    let mut col_y = start_y;
-                    let mut col_inline_x = col_x;
-                    let mut col_inline_h = 0;
-
-                    layout_node(
-                        item,
-                        &item_ctx,
-                        rules,
-                        image_sizes,
-                        col_x,
-                        cw,
-                        &mut col_y,
-                        &mut col_inline_x,
-                        &mut col_inline_h,
-                        boxes,
+                    if !cur_line.is_empty() {
+                        flex_lines.push(cur_line);
+                    }
+                } else {
+                    flex_lines.push(
+                        item_slot_w
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &w)| (i, w))
+                            .collect(),
                     );
-                    if col_inline_x > col_x {
-                        col_y += col_inline_h + 6;
-                    }
-                    if col_y > max_bottom_y {
-                        max_bottom_y = col_y;
-                    }
-                    col_x += cw + gap;
                 }
+
+                let start_y = *flow_y + pad_t;
+                let mut cur_line_y = start_y;
+                next_ctx.current_style = own_style.clone();
+                let flex_sibs = flex_items.len().max(1);
+
+                struct FlexPlaced {
+                    start: usize,
+                    end: usize,
+                    width: u32,
+                    height: u32,
+                    tag: String,
+                    has_explicit_h: bool,
+                }
+
+                for (line_idx, line) in flex_lines.iter().enumerate() {
+                    let mut placed: Vec<FlexPlaced> = Vec::with_capacity(line.len());
+                    for &(idx, cw) in line {
+                        let mut item_ctx = next_ctx.clone();
+                        item_ctx.current_child_pos = idx + 1;
+                        item_ctx.current_sibling_count = flex_sibs;
+                        let mut col_y = cur_line_y;
+                        let mut col_inline_x = inner_x;
+                        let mut col_inline_h = 0;
+                        let before = boxes.len();
+                        layout_node(
+                            flex_items[idx],
+                            &item_ctx,
+                            rules,
+                            image_sizes,
+                            inner_x,
+                            cw,
+                            &mut col_y,
+                            &mut col_inline_x,
+                            &mut col_inline_h,
+                            boxes,
+                        );
+                        if col_inline_x > inner_x {
+                            col_y += col_inline_h + 6;
+                        }
+                        let after = boxes.len();
+                        let actual_h = boxes[before..after]
+                            .iter()
+                            .map(|b| b.y + b.height)
+                            .max()
+                            .unwrap_or(col_y)
+                            .saturating_sub(cur_line_y)
+                            .max(item_meta[idx].explicit_floor_h);
+                        let actual_w = if item_meta[idx].explicit_w.is_some()
+                            || (!is_wrap && justify == "flex-start")
+                        {
+                            cw
+                        } else {
+                            boxes[before..after]
+                                .iter()
+                                .map(|b| (b.x + b.width).saturating_sub(inner_x))
+                                .max()
+                                .unwrap_or(cw)
+                                .clamp(24, cw)
+                        };
+                        placed.push(FlexPlaced {
+                            start: before,
+                            end: after,
+                            width: actual_w,
+                            height: actual_h,
+                            tag: item_meta[idx].tag.clone(),
+                            has_explicit_h: item_meta[idx].has_explicit_h,
+                        });
+                    }
+
+                    let line_n = placed.len() as u32;
+                    let line_max_h = placed.iter().map(|p| p.height).max().unwrap_or(0);
+                    let sum_w: u32 = placed.iter().map(|p| p.width).sum();
+                    let min_gaps = gap.saturating_mul(line_n.saturating_sub(1));
+                    let free_w = inner_w.saturating_sub(sum_w + min_gaps);
+                    let (start_off, step_gap) = match justify {
+                        "center" => (free_w / 2, gap),
+                        "flex-end" => (free_w, gap),
+                        "space-between" if line_n > 1 => (0, gap + free_w / (line_n - 1)),
+                        "space-around" if line_n > 0 => {
+                            let edge = free_w / (2 * line_n);
+                            (edge, gap + 2 * edge)
+                        }
+                        "space-evenly" if line_n > 0 => {
+                            let unit = free_w / (line_n + 1);
+                            (unit, gap + unit)
+                        }
+                        _ => (0, gap),
+                    };
+
+                    let mut cur_x = inner_x + start_off;
+                    for p in &placed {
+                        let dx = (cur_x as i32) - (inner_x as i32);
+                        let dy = match align {
+                            "center" => (line_max_h.saturating_sub(p.height) / 2) as i32,
+                            "flex-end" => line_max_h.saturating_sub(p.height) as i32,
+                            _ => 0,
+                        };
+                        if dx != 0 || dy != 0 {
+                            for b in &mut boxes[p.start..p.end] {
+                                b.x = ((b.x as i32) + dx).max(0) as u32;
+                                b.y = ((b.y as i32) + dy).max(0) as u32;
+                            }
+                        }
+                        if align == "stretch" && !p.has_explicit_h && p.end > p.start {
+                            let first = &mut boxes[p.start];
+                            if first.tag == p.tag
+                                && (first.bg_color.is_some() || first.border_color.is_some())
+                            {
+                                first.height = first.height.max(line_max_h);
+                            }
+                        }
+                        cur_x += p.width + step_gap;
+                    }
+                    cur_line_y += line_max_h;
+                    if line_idx + 1 < flex_lines.len() {
+                        cur_line_y += gap;
+                    }
+                }
+                let max_bottom_y = cur_line_y;
 
                 if let Some((ci, box_start_y)) = container_idx {
                     let mut total_h = (max_bottom_y + pad_b)
@@ -3359,6 +3618,7 @@ fn layout_node(
                     has_shadow: own_style.shadow_layers > 0,
                     shadow_layers: own_style.shadow_layers,
                     is_bold: own_style.font_bold.unwrap_or(false),
+                    font_weight: own_style.font_weight.unwrap_or(400),
                     is_italic: own_style.font_italic.unwrap_or(false),
                     z_index: eff_z,
                     opacity_pct: eff_opacity_pct,
@@ -3541,9 +3801,16 @@ fn layout_node(
                 style.hover_bg_color = None;
                 style.has_shadow = false;
             }
-            let text_is_bold = style
-                .font_bold
-                .unwrap_or(matches!(current_tag, "h1" | "h2" | "h3" | "strong" | "b" | "th"));
+            let text_font_weight = style.font_weight.unwrap_or_else(|| {
+                if matches!(current_tag, "h1" | "h2" | "h3" | "strong" | "b" | "th")
+                    || style.font_bold == Some(true)
+                {
+                    700
+                } else {
+                    400
+                }
+            });
+            let text_is_bold = style.font_bold.unwrap_or(text_font_weight >= 600);
             let text_is_italic = style
                 .font_italic
                 .unwrap_or(matches!(current_tag, "em" | "i"));
@@ -3628,6 +3895,7 @@ fn layout_node(
                         has_shadow: style.has_shadow,
                         shadow_layers: style.shadow_layers,
                         is_bold: text_is_bold,
+                        font_weight: text_font_weight,
                         is_italic: text_is_italic,
                         z_index: style.z_index,
                         opacity_pct: style.opacity_pct.unwrap_or(100),
@@ -3708,6 +3976,7 @@ fn layout_node(
                         has_shadow: style.has_shadow,
                         shadow_layers: style.shadow_layers,
                         is_bold: text_is_bold,
+                        font_weight: text_font_weight,
                         is_italic: text_is_italic,
                         z_index: style.z_index,
                         opacity_pct: style.opacity_pct.unwrap_or(100),
@@ -3805,6 +4074,7 @@ fn layout_node(
                     has_shadow: style.has_shadow,
                     shadow_layers: style.shadow_layers,
                     is_bold: text_is_bold,
+                    font_weight: text_font_weight,
                     is_italic: text_is_italic,
                     z_index: style.z_index,
                     opacity_pct: style.opacity_pct.unwrap_or(100),
@@ -3872,6 +4142,7 @@ fn layout_node(
                     has_shadow: if has_own_frame { false } else { style.has_shadow },
                     shadow_layers: if has_own_frame { 0 } else { style.shadow_layers },
                     is_bold: text_is_bold,
+                    font_weight: text_font_weight,
                     is_italic: text_is_italic,
                     z_index: style.z_index,
                     opacity_pct: style.opacity_pct.unwrap_or(100),
@@ -4253,7 +4524,14 @@ fn layout_table_element(
         .get_attribute("border")
         .is_some_and(|b| b.trim() != "0" && !b.trim().is_empty());
     let table_has_border = attr_border || table_style.border_color.is_some();
-    let gap = if table_has_border { 2u32 } else { 8u32 };
+    let collapsed = table_style.border_collapse;
+    let gap = if collapsed {
+        0u32
+    } else if table_has_border {
+        2u32
+    } else {
+        8u32
+    };
 
     let mut row_ctx = table_ctx.clone();
     row_ctx.current_style = table_style.clone();
@@ -4413,6 +4691,9 @@ fn layout_table_element(
                     has_shadow: cell_style.has_shadow,
                     shadow_layers: cell_style.shadow_layers,
                     is_bold: cell_tag == "th" || cell_style.font_bold.unwrap_or(false),
+                    font_weight: cell_style
+                        .font_weight
+                        .unwrap_or(if cell_tag == "th" { 700 } else { 400 }),
                     is_italic: cell_style.font_italic.unwrap_or(false),
                     z_index: cell_style.z_index,
                     opacity_pct: cell_style.opacity_pct.unwrap_or(100),
@@ -4425,7 +4706,20 @@ fn layout_table_element(
                     sticky_top: None,
                     has_oninput: false,
                     text_decoration: cell_style.text_decoration,
-                    border_sides: if cell_style.border_color.is_some() {
+                    border_sides: if cell_style.border_color.is_some()
+                        && cell_style.border_sides != 15
+                    {
+                        cell_style.border_sides
+                    } else if collapsed && (table_has_border || cell_style.border_color.is_some()) {
+                        let mut mask = 1u8 | 8u8;
+                        if col_idx + take_cols >= col_count {
+                            mask |= 2;
+                        }
+                        if r_idx + 1 >= rows_cells.len() {
+                            mask |= 4;
+                        }
+                        mask
+                    } else if cell_style.border_color.is_some() {
                         cell_style.border_sides
                     } else if table_has_border {
                         15
@@ -5267,5 +5561,68 @@ mod tests {
             .find(|b| b.tag == "button" && b.text == "Gonder")
             .unwrap();
         assert!(btn.has_onsubmit);
+    }
+
+    #[test]
+    fn test_v045_flex_wrap_align_justify_border_collapse_ve_sayisal_font_weight() {
+        let css = concat!(
+            ".wrap-box { display: flex; flex-wrap: wrap; gap: 10px; width: 230px; }",
+            ".wrap-item { width: 100px; height: 24px; }",
+            ".between-box { display: flex; justify-content: space-between; align-items: center; width: 300px; }",
+            ".tall-item { width: 60px; height: 80px; }",
+            ".short-item { width: 60px; height: 20px; }",
+            ".center-box { display: flex; justify-content: center; width: 300px; }",
+            ".mid-item { width: 100px; height: 20px; }",
+            "table.collapsed { border-collapse: collapse; }",
+            "table.collapsed td { border: 1px solid #334155; padding: 4px; width: 60px; }",
+            ".w300 { font-weight: 300; }",
+            ".w600 { font-weight: 600; }",
+            ".w800 { font-weight: 800; }"
+        );
+        let html = concat!(
+            "<body>",
+            "<div class=\"wrap-box\">",
+            "  <div class=\"wrap-item\">W1</div>",
+            "  <div class=\"wrap-item\">W2</div>",
+            "  <div class=\"wrap-item\">W3</div>",
+            "</div>",
+            "<div class=\"between-box\">",
+            "  <div class=\"tall-item\">B_Left</div>",
+            "  <div class=\"short-item\">B_Right</div>",
+            "</div>",
+            "<div class=\"center-box\"><div class=\"mid-item\">Ortali</div></div>",
+            "<table class=\"collapsed\">",
+            "  <tr><td>H1</td><td>H2</td></tr>",
+            "  <tr><td>H3</td><td>H4</td></tr>",
+            "</table>",
+            "<p class=\"w300\">Ince300</p>",
+            "<div class=\"w600\"><span>Kalitim600</span></div>",
+            "<p class=\"w800\">Extra800</p>",
+            "</body>"
+        );
+        let boxes = compute_layout(&parse_html(html), &parse_css(css), 800);
+
+        let w1 = boxes.iter().find(|b| b.text == "W1").unwrap();
+        let w2 = boxes.iter().find(|b| b.text == "W2").unwrap();
+        let w3 = boxes.iter().find(|b| b.text == "W3").unwrap();
+        assert_eq!(w1.y, w2.y, "ilk iki oge ayni satirda olmali");
+        assert!(w3.y > w1.y, "flex-wrap ucuncu ogeyi yeni satira indirmeli");
+
+        let b_left = boxes.iter().find(|b| b.text == "B_Left").unwrap();
+        let b_right = boxes.iter().find(|b| b.text == "B_Right").unwrap();
+        assert!(b_right.x >= b_left.x + 180, "space-between sag ogeyi saga itmeli");
+        assert!(b_right.y > b_left.y, "align-items: center kisa ogeyi dikey ortalamali");
+
+        let ortali = boxes.iter().find(|b| b.text == "Ortali").unwrap();
+        assert!(ortali.x >= 80 && ortali.x <= 120, "justify-content: center x={}", ortali.x);
+
+        let td_boxes: Vec<&LayoutBox> = boxes.iter().filter(|b| b.tag == "td" && b.text.is_empty()).collect();
+        assert_eq!(td_boxes.len(), 4);
+        assert_eq!(td_boxes[1].x, td_boxes[0].x + td_boxes[0].width, "collapse yatay bosluk=0");
+        assert_eq!(td_boxes[2].y, td_boxes[0].y + td_boxes[0].height, "collapse dikey bosluk=0");
+
+        assert_eq!(boxes.iter().find(|b| b.text == "Ince300").unwrap().font_weight, 300);
+        assert_eq!(boxes.iter().find(|b| b.text == "Kalitim600").unwrap().font_weight, 600);
+        assert_eq!(boxes.iter().find(|b| b.text == "Extra800").unwrap().font_weight, 800);
     }
 }

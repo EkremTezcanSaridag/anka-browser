@@ -251,7 +251,7 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             ("0".to_string(), String::new())
         };
         out.push_str(&format!(
-            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             cmd.x,
             cmd.y,
             cmd.width,
@@ -295,6 +295,7 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             cmd.border_sides,
             u8::from(cmd.has_onkey),
             u8::from(cmd.has_onsubmit),
+            cmd.font_weight,
         ));
     }
     for cookie in &snap.set_cookies {
@@ -422,6 +423,11 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
             is_multiline: p[24] == "1",
             has_shadow: p[25] == "1",
             is_bold: p[26] == "1",
+            font_weight: p
+                .get(44)
+                .and_then(|s| s.parse::<u16>().ok())
+                .map(|w| w.clamp(100, 900))
+                .unwrap_or_else(|| if p[26] == "1" { 700 } else { 400 }),
             is_italic: p[27] == "1",
             font_family: p.get(28).and_then(|s| decode_opt_str_hex(s)),
             hover_color: p.get(29).and_then(|s| decode_opt_rgb(s)),
@@ -1440,7 +1446,7 @@ mod tests {
         let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
 
         assert!(dec.display_list.iter().any(|c| {
-            c.text.contains("Telek v0.4.4")
+            c.text.contains("Telek v0.4.5")
                 && c.text.contains("JS Dizi+Dongu+JSON")
                 && c.text.contains("CSS Tablo+SVG Path")
         }));
@@ -1628,5 +1634,54 @@ mod tests {
         let sub_dec = deserialize_snapshot(&mut Cursor::new(sub_wire.into_bytes())).unwrap();
         assert!(sub_dec.event_prevented);
         assert!(sub_dec.display_list.iter().any(|c| c.text == "SUB:Ali|Not2"));
+    }
+
+    #[test]
+    fn test_v045_ipc_font_weight_tasima_ve_flex_tablo_komutlari() {
+        let mut worker = WorkerState::new();
+        let html = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+            "<html><head><style>",
+            ".ince { font-weight: 300; }",
+            ".kalin { font-weight: 800; }",
+            ".satir { display: flex; flex-wrap: wrap; justify-content: space-between; width: 220px; }",
+            ".oge { width: 100px; }",
+            "table { border-collapse: collapse; }",
+            "td { border: 1px solid #64748b; width: 50px; }",
+            "</style></head><body>",
+            "<p class=\"ince\">Hafif300</p>",
+            "<p class=\"kalin\">Agir800</p>",
+            "<div class=\"satir\"><div class=\"oge k\">K1</div><div class=\"oge k\">K2</div><div class=\"oge k\">K3</div></div>",
+            "<table><tr><td>C1</td><td>C2</td></tr></table>",
+            "<script>",
+            "document.querySelectorAll(\".k\").forEach(function(el) { el.innerText = el.innerText + \"*\"; });",
+            "</script>",
+            "</body></html>"
+        );
+        let load_req = format!(
+            "LOAD_HTML\t860\t1\t{}\t{}\n",
+            encode_hex(b"http://anka.local/ipc-v045"),
+            encode_hex(html.as_bytes())
+        );
+        let snap = worker.process_request_line(&load_req).unwrap();
+        let wire = serialize_snapshot(&snap);
+        let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
+
+        let p300 = dec.display_list.iter().find(|c| c.text == "Hafif300").unwrap();
+        assert_eq!(p300.font_weight, 300);
+        let p800 = dec.display_list.iter().find(|c| c.text == "Agir800").unwrap();
+        assert_eq!(p800.font_weight, 800);
+        assert!(p800.is_bold);
+
+        assert!(dec.display_list.iter().any(|c| c.text == "K1*"));
+        assert!(dec.display_list.iter().any(|c| c.text == "K3*"));
+
+        let cells: Vec<_> = dec
+            .display_list
+            .iter()
+            .filter(|c| c.tag == "td" && c.text.is_empty())
+            .collect();
+        assert_eq!(cells.len(), 2);
+        assert_eq!(cells[1].x, cells[0].x + cells[0].width);
     }
 }

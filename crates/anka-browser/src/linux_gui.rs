@@ -57,11 +57,14 @@ const GDK_KEY_TAB: u32 = 0xff09;
 const GDK_KEY_RETURN: u32 = 0xff0d;
 const GDK_KEY_ESCAPE: u32 = 0xff1b;
 const GDK_KEY_HOME: u32 = 0xff50;
+const GDK_KEY_LEFT: u32 = 0xff51;
 const GDK_KEY_UP: u32 = 0xff52;
+const GDK_KEY_RIGHT: u32 = 0xff53;
 const GDK_KEY_DOWN: u32 = 0xff54;
 const GDK_KEY_PAGE_UP: u32 = 0xff55;
 const GDK_KEY_PAGE_DOWN: u32 = 0xff56;
 const GDK_KEY_END: u32 = 0xff57;
+const GDK_KEY_DELETE: u32 = 0xffff;
 const GDK_KEY_KP_ENTER: u32 = 0xff8d;
 const GDK_KEY_F5: u32 = 0xffc2;
 const GDK_KEY_KP_ADD: u32 = 0xffab;
@@ -229,18 +232,18 @@ unsafe fn load_chrome_style_api(gtk: *mut c_void, gdk: *mut c_void) -> Option<Ch
     }
 }
 
-const ANKA_CHROME_CSS: &str = r#"
+const ANKA_CHROME_CSS_LIGHT: &str = r#"
 #anka-tabbar {
-    background-color: #e2e8f0;
+    background-color: #eef2f6;
     padding: 6px 10px 0px 10px;
 }
 #anka-tabbar .anka-tab-wrap {
     background-color: transparent;
-    border-radius: 9px 9px 0px 0px;
-    margin-right: 3px;
+    border-radius: 10px 10px 0px 0px;
+    margin-right: 4px;
 }
 #anka-tabbar .anka-tab-wrap:hover {
-    background-color: #cbd5e1;
+    background-color: #dce3ec;
 }
 #anka-tabbar .anka-tab-wrap-active {
     background-color: #ffffff;
@@ -251,7 +254,7 @@ const ANKA_CHROME_CSS: &str = r#"
     background-color: transparent;
     color: #475569;
     border: none;
-    border-radius: 9px 0px 0px 0px;
+    border-radius: 10px 0px 0px 0px;
     padding: 6px 6px 6px 12px;
     margin: 0px;
     font-weight: 500;
@@ -295,13 +298,15 @@ const ANKA_CHROME_CSS: &str = r#"
     box-shadow: none;
 }
 #anka-tabbar button.anka-tab-action:hover {
-    background-color: #cbd5e1;
+    background-color: #dce3ec;
 }
 #anka-sec-pill {
+    background-image: none;
     border-radius: 999px;
     padding: 3px 10px;
     font-size: 12px;
     font-weight: 700;
+    box-shadow: none;
 }
 #anka-sec-pill.anka-sec-safe {
     background-color: #ecfdf5;
@@ -374,6 +379,25 @@ entry#anka-omnibox:focus {
     background-color: #ffffff;
     border-color: #2563eb;
 }
+#anka-siteinfo {
+    background-color: #eff6ff;
+    border-bottom: 1px solid #bfdbfe;
+    color: #1e3a8a;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 12px;
+}
+#anka-siteinfo button.anka-info-btn {
+    background-image: none;
+    background-color: #dbeafe;
+    color: #1e40af;
+    border: 1px solid #93c5fd;
+    border-radius: 6px;
+    padding: 2px 8px;
+    margin-left: 6px;
+    font-size: 11px;
+    box-shadow: none;
+}
 #anka-findbar {
     background-color: #f8fafc;
     border-bottom: 1px solid #cbd5e1;
@@ -426,6 +450,224 @@ entry#anka-omnibox:focus {
     background-color: #f8fafc;
     border-top: 1px solid #e2e8f0;
     color: #64748b;
+    font-size: 12px;
+    padding: 3px 10px;
+}
+"#;
+
+const ANKA_CHROME_CSS_DARK: &str = r#"
+#anka-tabbar {
+    background-color: #0b1120;
+    padding: 6px 10px 0px 10px;
+}
+#anka-tabbar .anka-tab-wrap {
+    background-color: transparent;
+    border-radius: 10px 10px 0px 0px;
+    margin-right: 4px;
+}
+#anka-tabbar .anka-tab-wrap:hover {
+    background-color: #1e293b;
+}
+#anka-tabbar .anka-tab-wrap-active {
+    background-color: #1e293b;
+    box-shadow: inset 0px 2px 0px #38bdf8;
+}
+#anka-tabbar button.anka-tab {
+    background-image: none;
+    background-color: transparent;
+    color: #94a3b8;
+    border: none;
+    border-radius: 10px 0px 0px 0px;
+    padding: 6px 6px 6px 12px;
+    margin: 0px;
+    font-weight: 500;
+    box-shadow: none;
+}
+#anka-tabbar button.anka-tab:hover {
+    color: #f1f5f9;
+}
+#anka-tabbar button.anka-tab-active {
+    background-image: none;
+    background-color: transparent;
+    color: #f8fafc;
+    font-weight: 700;
+    box-shadow: none;
+}
+#anka-tabbar button.anka-tab-close {
+    background-image: none;
+    background-color: transparent;
+    color: #94a3b8;
+    border: none;
+    border-radius: 999px;
+    padding: 2px 6px;
+    margin: 3px 4px 3px 0px;
+    font-weight: 700;
+    font-size: 12px;
+    box-shadow: none;
+}
+#anka-tabbar button.anka-tab-close:hover {
+    background-color: #7f1d1d;
+    color: #fecaca;
+}
+#anka-tabbar button.anka-tab-action {
+    background-image: none;
+    background-color: transparent;
+    color: #cbd5e1;
+    border: none;
+    border-radius: 999px;
+    padding: 4px 10px;
+    margin-bottom: 4px;
+    font-weight: 700;
+    box-shadow: none;
+}
+#anka-tabbar button.anka-tab-action:hover {
+    background-color: #1e293b;
+}
+#anka-sec-pill {
+    background-image: none;
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 700;
+    box-shadow: none;
+}
+#anka-sec-pill.anka-sec-safe {
+    background-color: #064e3b;
+    color: #a7f3d0;
+    border: 1px solid #059669;
+}
+#anka-sec-pill.anka-sec-local {
+    background-color: #172554;
+    color: #93c5fd;
+    border: 1px solid #2563eb;
+}
+#anka-sec-pill.anka-sec-warn {
+    background-color: #78350f;
+    color: #fde68a;
+    border: 1px solid #d97706;
+}
+#anka-toolbar {
+    background-color: #1e293b;
+    border-bottom: 1px solid #334155;
+    padding: 6px 10px;
+}
+#anka-toolbar button.anka-nav {
+    background-image: none;
+    background-color: transparent;
+    color: #e2e8f0;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 5px 10px;
+    box-shadow: none;
+}
+#anka-toolbar button.anka-nav:hover {
+    background-color: #334155;
+    border-color: #475569;
+    color: #ffffff;
+}
+#anka-toolbar button.anka-bookmark-saved {
+    color: #fbbf24;
+    font-weight: 700;
+}
+#anka-toolbar button.anka-shield-on {
+    background-image: none;
+    background-color: #064e3b;
+    color: #a7f3d0;
+    border: 1px solid #059669;
+    border-radius: 999px;
+    padding: 4px 12px;
+    font-weight: 600;
+}
+#anka-toolbar button.anka-shield-off {
+    background-image: none;
+    background-color: #7f1d1d;
+    color: #fecaca;
+    border: 1px solid #dc2626;
+    border-radius: 999px;
+    padding: 4px 12px;
+}
+entry#anka-omnibox {
+    background-image: none;
+    background-color: #0f172a;
+    color: #f8fafc;
+    border: 1px solid #334155;
+    border-radius: 999px;
+    padding: 5px 14px;
+    box-shadow: none;
+}
+entry#anka-omnibox:focus {
+    background-color: #020617;
+    border-color: #38bdf8;
+}
+#anka-siteinfo {
+    background-color: #172554;
+    border-bottom: 1px solid #1d4ed8;
+    color: #dbeafe;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 12px;
+}
+#anka-siteinfo button.anka-info-btn {
+    background-image: none;
+    background-color: #1e3a8a;
+    color: #dbeafe;
+    border: 1px solid #3b82f6;
+    border-radius: 6px;
+    padding: 2px 8px;
+    margin-left: 6px;
+    font-size: 11px;
+    box-shadow: none;
+}
+#anka-findbar {
+    background-color: #0f172a;
+    border-bottom: 1px solid #334155;
+    color: #e2e8f0;
+    padding: 4px 10px;
+}
+#anka-suggest-bar {
+    background-color: #1e293b;
+    border-bottom: 1px solid #334155;
+    padding: 4px 10px;
+}
+#anka-suggest-bar button.anka-suggest-btn {
+    background-image: none;
+    background-color: #0f172a;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+    border-radius: 999px;
+    padding: 3px 10px;
+    margin-right: 4px;
+    font-size: 12px;
+    box-shadow: none;
+}
+#anka-suggest-bar button.anka-suggest-btn:hover {
+    background-color: #1e3a8a;
+    border-color: #38bdf8;
+    color: #ffffff;
+}
+#anka-dl-toast {
+    background-color: #064e3b;
+    border-bottom: 1px solid #059669;
+    color: #d1fae5;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 12px;
+}
+#anka-dl-toast button.anka-toast-btn {
+    background-image: none;
+    background-color: #065f46;
+    color: #d1fae5;
+    border: 1px solid #10b981;
+    border-radius: 6px;
+    padding: 2px 8px;
+    margin-left: 6px;
+    font-size: 11px;
+    box-shadow: none;
+}
+#anka-statusbar {
+    background-color: #0f172a;
+    border-top: 1px solid #334155;
+    color: #94a3b8;
     font-size: 12px;
     padding: 3px 10px;
 }
@@ -614,7 +856,10 @@ struct LinuxGuiApp {
     tab_wraps: [usize; MAX_TAB_SLOTS],
     tab_buttons: [usize; MAX_TAB_SLOTS],
     tab_close_buttons: [usize; MAX_TAB_SLOTS],
+    css_provider: usize,
     sec_badge_label: usize,
+    site_info_bar: usize,
+    site_info_label: usize,
     btn_bookmark_toggle: usize,
     btn_shield: usize,
     btn_zoom_reset: usize,
@@ -638,6 +883,7 @@ static RIGHT_CLICKED_TAB: Mutex<Option<usize>> = Mutex::new(None);
 static TAB_DRAG_PRESS: Mutex<Option<(usize, f64)>> = Mutex::new(None);
 static OMNIBOX_SUGGEST_URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static SUPPRESS_URL_SUGGESTIONS: AtomicBool = AtomicBool::new(false);
+static ACTIVE_DARK_THEME: AtomicBool = AtomicBool::new(false);
 
 fn to_cstr(s: &str) -> CString {
     CString::new(s).unwrap_or_else(|_| CString::new("").unwrap())
@@ -723,14 +969,41 @@ fn arayuzu_guncelle(api: &GtkCairoApi, app: &LinuxGuiApp) {
     let find_info_c = to_cstr(&app.state.find_status_text());
     let (sec_text, sec_kind) = app.state.security_badge();
     let sec_c = to_cstr(sec_text);
+    let want_dark = app.state.is_dark_theme();
+    if app.css_provider != 0
+        && ACTIVE_DARK_THEME.swap(want_dark, Ordering::SeqCst) != want_dark
+        && let Some(st) = &api.chrome_style
+    {
+        let css = if want_dark {
+            ANKA_CHROME_CSS_DARK
+        } else {
+            ANKA_CHROME_CSS_LIGHT
+        };
+        let css_c = to_cstr(css);
+        unsafe {
+            (st.gtk_css_provider_load_from_data)(
+                app.css_provider as *mut c_void,
+                css_c.as_ptr(),
+                css.len() as isize,
+                null_mut(),
+            );
+        }
+    }
 
     unsafe {
         (api.gtk_window_set_title)(app.window as *mut GtkWindow, title_c.as_ptr());
-        (api.gtk_label_set_text)(app.sec_badge_label as *mut GtkLabel, sec_c.as_ptr());
+        (api.gtk_button_set_label)(app.sec_badge_label as *mut GtkButton, sec_c.as_ptr());
         let sec_w = app.sec_badge_label as *mut GtkWidget;
         set_widget_class(api, sec_w, "anka-sec-safe", sec_kind == "safe");
         set_widget_class(api, sec_w, "anka-sec-local", sec_kind == "local");
         set_widget_class(api, sec_w, "anka-sec-warn", sec_kind == "insecure");
+        if app.state.is_site_info_open() {
+            let info_c = to_cstr(&app.state.site_info_summary());
+            (api.gtk_label_set_text)(app.site_info_label as *mut GtkLabel, info_c.as_ptr());
+            (api.gtk_widget_show_all)(app.site_info_bar as *mut GtkWidget);
+        } else {
+            (api.gtk_widget_hide)(app.site_info_bar as *mut GtkWidget);
+        }
         SUPPRESS_URL_SUGGESTIONS.store(true, Ordering::SeqCst);
         (api.gtk_entry_set_text)(app.url_entry as *mut GtkEntry, url_c.as_ptr());
         SUPPRESS_URL_SUGGESTIONS.store(false, Ordering::SeqCst);
@@ -1087,6 +1360,30 @@ unsafe extern "C" fn on_tab_button_release(
         }
     }
     0
+}
+
+unsafe extern "C" fn on_sec_badge_clicked(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        app.state.toggle_site_info();
+        arayuzu_guncelle(api, app);
+    }
+}
+
+unsafe extern "C" fn on_site_info_settings_clicked(_widget: *mut GtkWidget, _data: *mut c_void) {
+    adres_yukle("http://anka.local/ayarlar", true);
+}
+
+unsafe extern "C" fn on_site_info_close_clicked(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        app.state.close_site_info();
+        arayuzu_guncelle(api, app);
+    }
 }
 
 unsafe extern "C" fn on_url_entry_changed(widget: *mut GtkWidget, _data: *mut c_void) {
@@ -1820,6 +2117,16 @@ unsafe extern "C" fn on_canvas_key_press(
                 handled = app.state.blur_input();
             } else if keyval == GDK_KEY_BACKSPACE {
                 handled = app.state.backspace_input();
+            } else if keyval == GDK_KEY_DELETE {
+                handled = app.state.delete_input_char();
+            } else if keyval == GDK_KEY_LEFT {
+                handled = app.state.move_input_cursor_left();
+            } else if keyval == GDK_KEY_RIGHT {
+                handled = app.state.move_input_cursor_right();
+            } else if keyval == GDK_KEY_HOME {
+                handled = app.state.move_input_cursor_home();
+            } else if keyval == GDK_KEY_END {
+                handled = app.state.move_input_cursor_end();
             } else if keyval == GDK_KEY_RETURN || keyval == GDK_KEY_KP_ENTER {
                 if app.state.focused_is_multiline() {
                     handled = app.state.type_char('\n');
@@ -2654,7 +2961,10 @@ unsafe extern "C" fn on_canvas_draw(
                             typed.to_string()
                         };
                         if is_focused_input {
-                            format!("{visible}|")
+                            BrowserState::format_focused_with_caret(
+                                &visible,
+                                app.state.input_cursor(),
+                            )
                         } else {
                             visible
                         }
@@ -2669,10 +2979,18 @@ unsafe extern "C" fn on_canvas_draw(
 
                 if !gorsel_cizildi && !render_text.is_empty() {
                     let is_bold = komut.is_bold
+                        || komut.font_weight >= 600
                         || matches!(
                             komut.tag.as_str(),
                             "h1" | "h2" | "h3" | "strong" | "b"
                         );
+                    let eff_weight = if komut.font_weight >= 100 {
+                        komut.font_weight
+                    } else if is_bold {
+                        700
+                    } else {
+                        400
+                    };
                     let is_italic = komut.is_italic || matches!(komut.tag.as_str(), "em" | "i");
                     let is_code = komut.tag == "code" || komut.tag == "pre";
                     let is_link_text = komut.tag == "a"
@@ -2709,8 +3027,14 @@ unsafe extern "C" fn on_canvas_draw(
                             komut.font_family.as_deref().unwrap_or("Sans")
                         };
                         let mut pango_desc = base_fam.to_string();
-                        if is_bold {
-                            pango_desc.push_str(" Bold");
+                        match eff_weight {
+                            100..=349 => pango_desc.push_str(" Light"),
+                            450..=549 => pango_desc.push_str(" Medium"),
+                            550..=649 => pango_desc.push_str(" Semi-Bold"),
+                            650..=749 => pango_desc.push_str(" Bold"),
+                            750..=849 => pango_desc.push_str(" Ultra-Bold"),
+                            850..=900 => pango_desc.push_str(" Heavy"),
+                            _ => {}
                         }
                         if is_italic {
                             pango_desc.push_str(" Italic");
@@ -2891,16 +3215,24 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         }
 
         let state = BrowserState::new(baslangic_adresi, 980);
+        let init_dark = state.is_dark_theme();
+        ACTIVE_DARK_THEME.store(init_dark, Ordering::SeqCst);
+        let mut css_provider_ptr: usize = 0;
 
         if let Some(st) = &api.chrome_style {
             let screen = (st.gdk_screen_get_default)();
             if !screen.is_null() {
                 let provider = (st.gtk_css_provider_new)();
-                let css_c = to_cstr(ANKA_CHROME_CSS);
+                let init_css = if init_dark {
+                    ANKA_CHROME_CSS_DARK
+                } else {
+                    ANKA_CHROME_CSS_LIGHT
+                };
+                let css_c = to_cstr(init_css);
                 (st.gtk_css_provider_load_from_data)(
                     provider,
                     css_c.as_ptr(),
-                    ANKA_CHROME_CSS.len() as isize,
+                    init_css.len() as isize,
                     null_mut(),
                 );
                 (st.gtk_style_context_add_provider_for_screen)(
@@ -2908,6 +3240,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
                     provider,
                     GTK_STYLE_PROVIDER_PRIORITY_APPLICATION,
                 );
+                css_provider_ptr = provider as usize;
             }
         }
 
@@ -3003,7 +3336,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         let btn_reload = (api.gtk_button_new_with_label)(to_cstr("↻").as_ptr());
         let btn_home = (api.gtk_button_new_with_label)(to_cstr("⌂").as_ptr());
         let (init_sec_text, init_sec_kind) = state.security_badge();
-        let sec_badge_label = (api.gtk_label_new)(to_cstr(init_sec_text).as_ptr());
+        let sec_badge_label = (api.gtk_button_new_with_label)(to_cstr(init_sec_text).as_ptr());
         let url_entry = (api.gtk_entry_new)();
         let btn_go = (api.gtk_button_new_with_label)(to_cstr("→").as_ptr());
         let btn_bookmark_toggle = (api.gtk_button_new_with_label)(to_cstr("☆").as_ptr());
@@ -3064,6 +3397,12 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_zoom_in, 0, 0, 2);
         (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_menu, 0, 0, 0);
 
+        connect_signal(
+            api,
+            sec_badge_label,
+            "clicked",
+            on_sec_badge_clicked as GCallback,
+        );
         connect_signal(api, btn_back, "clicked", on_back_clicked as GCallback);
         connect_signal(api, btn_forward, "clicked", on_forward_clicked as GCallback);
         connect_signal(api, btn_reload, "clicked", on_reload_clicked as GCallback);
@@ -3108,6 +3447,32 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             on_zoom_reset_clicked as GCallback,
         );
         connect_signal(api, btn_zoom_in, "clicked", on_zoom_in_clicked as GCallback);
+
+        // TIKLANABİLİR SİTE & BAĞLANTI BİLGİ ÖZET ÇUBUĞU
+        let site_info_bar = (api.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 6);
+        tag_chrome_widget(api, site_info_bar, Some("anka-siteinfo"), None, None);
+        let site_info_label = (api.gtk_label_new)(to_cstr(&state.site_info_summary()).as_ptr());
+        (api.gtk_widget_set_halign)(site_info_label, 1);
+        let btn_info_settings = (api.gtk_button_new_with_label)(to_cstr("Ayarlar").as_ptr());
+        let btn_info_close = (api.gtk_button_new_with_label)(to_cstr("×").as_ptr());
+        tag_chrome_widget(api, btn_info_settings, None, Some("anka-info-btn"), None);
+        tag_chrome_widget(api, btn_info_close, None, Some("anka-info-btn"), None);
+        (api.gtk_box_pack_start)(site_info_bar as *mut GtkBox, site_info_label, 1, 1, 2);
+        (api.gtk_box_pack_start)(site_info_bar as *mut GtkBox, btn_info_settings, 0, 0, 0);
+        (api.gtk_box_pack_start)(site_info_bar as *mut GtkBox, btn_info_close, 0, 0, 0);
+        (api.gtk_box_pack_start)(vbox as *mut GtkBox, site_info_bar, 0, 1, 0);
+        connect_signal(
+            api,
+            btn_info_settings,
+            "clicked",
+            on_site_info_settings_clicked as GCallback,
+        );
+        connect_signal(
+            api,
+            btn_info_close,
+            "clicked",
+            on_site_info_close_clicked as GCallback,
+        );
 
         // ADRES ÇUBUĞU OTOMATİK TAMAMLAMA ÖNERİ ŞERİDİ
         let suggest_bar = (api.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 4);
@@ -3236,7 +3601,10 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             tab_wraps,
             tab_buttons,
             tab_close_buttons,
+            css_provider: css_provider_ptr,
             sec_badge_label: sec_badge_label as usize,
+            site_info_bar: site_info_bar as usize,
+            site_info_label: site_info_label as usize,
             btn_bookmark_toggle: btn_bookmark_toggle as usize,
             btn_shield: btn_shield as usize,
             btn_zoom_reset: btn_zoom_reset as usize,

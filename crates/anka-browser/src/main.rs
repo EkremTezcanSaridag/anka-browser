@@ -145,7 +145,7 @@ impl LoadedPage {
         };
 
         self.status_message = format!(
-            "{} {} | {} bayt | {} kutu | Telek Engine v0.4.4{}{}{}",
+            "{} {} | {} bayt | {} kutu | Telek Engine v0.4.5{}{}{}",
             protokol_etiketi,
             self.status_code,
             self.body_len,
@@ -181,27 +181,74 @@ impl LoadedPage {
                     .as_ref()
                     .and_then(|base| base.resolve(&task.url).ok())
                     .or_else(|| Url::parse(&normalize_address(&task.url)).ok());
-                let yanit_metin = match resolved_url {
+                let status_text_for = |st: u16| -> String {
+                    match st {
+                        200 => "OK",
+                        201 => "Created",
+                        204 => "No Content",
+                        304 => "Not Modified",
+                        400 => "Bad Request",
+                        401 => "Unauthorized",
+                        403 => "Forbidden",
+                        404 => "Not Found",
+                        500 => "Internal Server Error",
+                        _ => "",
+                    }
+                    .to_string()
+                };
+                let (yanit_metin, status, status_text, ok) = match resolved_url {
                     Some(u) if u.host == "anka.local" => {
                         let raw = dahili_anka_local_http(&u, "GET", None, None);
-                        parse_http_response(&raw)
-                            .map(|r| r.body)
-                            .unwrap_or_else(|_| "Hata".to_string())
+                        match parse_http_response(&raw) {
+                            Ok(r) => {
+                                let st = r.status_code;
+                                (r.body, st, status_text_for(st), (200..300).contains(&st))
+                            }
+                            Err(_) => ("Hata".to_string(), 500, "Error".to_string(), false),
+                        }
                     }
                     Some(u) => match fetch_with_shield(&u, self.shield_enabled) {
-                        Ok(resp) => resp.body,
+                        Ok(resp) => {
+                            let st = resp.status_code;
+                            (
+                                resp.body,
+                                st,
+                                status_text_for(st),
+                                (200..300).contains(&st),
+                            )
+                        }
                         Err(NetError::BlockedByShield(host)) => {
                             self.shield_stats.record_request(&host);
-                            format!("Engellendi ({host})")
+                            (
+                                format!("Engellendi ({host})"),
+                                403,
+                                "Blocked By Shield".to_string(),
+                                false,
+                            )
                         }
-                        Err(e) => format!("Ag hatasi: {e:?}"),
+                        Err(e) => (
+                            format!("Ag hatasi: {e:?}"),
+                            0,
+                            "Network Error".to_string(),
+                            false,
+                        ),
                     },
-                    None => format!("Gecersiz URL: {}", task.url),
+                    None => (
+                        format!("Gecersiz URL: {}", task.url),
+                        0,
+                        "Invalid URL".to_string(),
+                        false,
+                    ),
                 };
                 if let Some(dom) = self.dom.as_mut() {
                     self.js_runtime.invoke_callback(
                         &task.callback,
-                        vec![anka_js::JsValue::Str(yanit_metin)],
+                        vec![anka_js::JsValue::FetchResponse {
+                            body: yanit_metin,
+                            status,
+                            status_text,
+                            ok,
+                        }],
                         dom,
                     );
                     step_changed = true;
@@ -1264,12 +1311,12 @@ fn dahili_anka_local_http_with_headers(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.4.4 (Epoch: {secs})"
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.4.5 (Epoch: {secs})"
         )
     } else if url.path == "/durum-json" {
         concat!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n",
-            "{\"motor\":\"Telek v0.4.4\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"HTTP ETag 304\",\"CSS Tablo+SVG Path\",\"CSS var()+border-*+white-space\",\"DOM Attr+key/submit Olayi\"]}"
+            "{\"motor\":\"Telek v0.4.5\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"HTTP ETag 304\",\"CSS Tablo+SVG Path\",\"Flexbox wrap+align+justify\",\"querySelectorAll+fetch().status\"]}"
         )
         .to_string()
     } else if url.path == "/onbellek" {
@@ -1343,19 +1390,23 @@ fn dahili_anka_local_http_with_headers(
             "body { background-color: #f1f5f9; font-family: sans-serif; margin: 0; padding: 16px; }",
             ".shell { box-sizing: border-box; max-width: 860px; margin: 0 auto; }",
             ".hero { background: linear-gradient(135deg, #0f172a, #1e40af); border-radius: 14px; box-shadow: 0 2px 6px rgba(15,23,42,0.12), 0 8px 20px rgba(15,23,42,0.16); padding: 18px 20px; margin-bottom: 14px; }",
-            ".hero h1 { color: #ffffff; font-size: 24px; text-align: center; margin: 0 0 6px 0; }",
+            ".hero h1 { color: #ffffff; font-size: 24px; font-weight: 800; text-align: center; margin: 0 0 6px 0; }",
             ".hero p { color: #cbd5e1; font-size: 13px; text-align: center; font-family: monospace; margin: 0; }",
             ".card { box-sizing: border-box; background-color: var(--anka-yuzey); border: 1px solid #e2e8f0; border-radius: 12px; box-shadow: 0 1px 4px rgba(15,23,42,0.05), 0 6px 14px rgba(15,23,42,0.06); padding: 14px 16px; margin-bottom: 14px; }",
-            "h2 { color: #0f172a; font-size: 17px; margin: 0 0 10px 0; }",
+            "h2 { color: #0f172a; font-size: 17px; font-weight: 700; margin: 0 0 10px 0; }",
             "p  { color: #334155; font-size: 15px; line-height: 22px; }",
             "li { color: #0f766e; font-size: 15px; }",
-            ".pill { display: inline-block; color: #1e293b; background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; padding: 6px 10px; margin: 3px 4px 3px 0; text-decoration: none; }",
-            ".pill:not(.pasif) { font-weight: bold; }",
+            ".pills-flex { display: flex; flex-wrap: wrap; justify-content: flex-start; align-items: center; gap: 6px; }",
+            ".pill { display: inline-block; color: #1e293b; background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; padding: 6px 10px; margin: 2px; text-decoration: none; white-space: nowrap; }",
+            ".pill:not(.pasif) { font-weight: 600; }",
             "a.pill:hover { color: #ffffff; background-color: var(--anka-vurgu); border: 1px solid #1d4ed8; }",
             "input[type=\"text\"]:focus { background-color: var(--anka-ipucu); border: 2px solid var(--anka-vurgu); }",
             ".inline-chip { display: inline-flex; gap: 10px; background-color: var(--anka-ipucu); border: 1px solid #bfdbfe; border-radius: 8px; padding: 5px 10px; margin-bottom: 8px; font-size: 13px; color: #1e40af; }",
             ".inline-chip span { font-size: 13px; color: #1e40af; white-space: nowrap; }",
             ".eski { color: #94a3b8; font-size: 13px; text-decoration: line-through; }",
+            "table { border-collapse: collapse; width: 100%; margin-top: 8px; }",
+            "th, td { border: 1px solid #cbd5e1; padding: 6px 10px; text-align: left; }",
+            "th { font-weight: 600; background-color: #f1f5f9; }",
             ".hazir { border: 1px solid #86efac; background-color: #f0fdf4; border-radius: 6px; padding: 6px 8px; margin-top: 6px; color: #166534; font-size: 13px; }",
             ".hazir b { font-size: 13px; color: #166534; }",
             ".jsbtn { color: #ffffff; background-color: #16a34a; border: 1px solid #15803d; border-radius: 8px; font-weight: bold; font-size: 13px; padding: 6px 10px; margin-right: 6px; }",
@@ -1376,7 +1427,7 @@ fn dahili_anka_local_http_with_headers(
             "</style></head><body>",
             "<div class=\"shell\">",
             "<div class=\"hero\">",
-            "<h1>Anka Browser v0.4.4</h1>",
+            "<h1>Anka Browser v0.4.5</h1>",
             "<p id=\"json_ozet\">Telek Engine durumu yukleniyor...</p>",
             "</div>",
             "<div class=\"card\">",
@@ -1388,8 +1439,8 @@ fn dahili_anka_local_http_with_headers(
             "</div>",
             "<div class=\"card\">",
             "<h2>Hizli Erisim &amp; Tarayici Araclari</h2>",
-            "<div class=\"inline-chip\"><span>Motor: Telek v0.4.4</span><span>CSS: var() + text-decoration + border-left</span><span class=\"eski\">v0.4.3</span></div>",
-            "<nav>",
+            "<div class=\"inline-chip\"><span>Motor: Telek v0.4.5</span><span>CSS: flex-wrap + border-collapse + weight 100-900</span><span class=\"eski\">v0.4.4</span></div>",
+            "<nav class=\"pills-flex\">",
             "<svg width=\"36\" height=\"36\" viewBox=\"0 0 36 36\" aria-label=\"Anka SVG Rozet\">",
             "<rect x=\"2\" y=\"2\" width=\"32\" height=\"32\" rx=\"8\" fill=\"#0f172a\" stroke=\"#38bdf8\" stroke-width=\"2\"/>",
             "<circle cx=\"18\" cy=\"18\" r=\"9\" fill=\"#ef4444\"/>",
@@ -1418,7 +1469,7 @@ fn dahili_anka_local_http_with_headers(
             "</div>",
             "<div class=\"satir\">",
             "<div class=\"kart\">",
-            "<div data-rol=\"rozet\"><p>v0.4.4</p></div>",
+            "<div data-rol=\"rozet\"><p>v0.4.5</p></div>",
             "<p id=\"js_sayac\">Yukleniyor...</p>",
             "<button class=\"jsbtn\" onclick=\"artir()\">+1 Artir (JS)</button>",
             "<button class=\"jsbtn\" onclick=\"not_ekle()\">+ DOM Ekle</button>",
@@ -1430,18 +1481,18 @@ fn dahili_anka_local_http_with_headers(
             "<div id=\"canli_onizleme\"></div>",
             "<ul id=\"dom_liste\"></ul>",
             "</div>",
-            "<div id=\"duyuru\"><p>Telek v0.4.4: CSS Custom Properties (--* / var()), Kismi border-left, white-space: nowrap, text-decoration: line-through, DOM get/setAttribute + keydown/submit Olaylari ve Ayarlar Paneli aktif.</p></div>",
+            "<div id=\"duyuru\"><p>Telek v0.4.5: Flexbox (flex-wrap, justify-content, align-items), table border-collapse, sayisal font-weight (100-900), document.querySelectorAll, fetch().status/json(), metin imleci ve Koyu/Acik tema aktif.</p></div>",
             "</div>",
             "<div class=\"card\">",
-            "<h2>v0.4.4 Motor Yetenek Tablosu &amp; SVG Vektor Vitrini</h2>",
+            "<h2>v0.4.5 Motor Yetenek Tablosu &amp; SVG Vektor Vitrini</h2>",
             "<svg width=\"48\" height=\"40\" viewBox=\"0 0 48 40\" aria-label=\"Anka Vector Vitrin\">",
             "<ellipse cx=\"24\" cy=\"34\" rx=\"14\" ry=\"4\" fill=\"#cbd5e1\"/>",
             "<polygon points=\"24,4 38,28 10,28\" fill=\"#2563eb\" stroke=\"#0f172a\" stroke-width=\"1.5\"/>",
             "</svg>",
-            "<table border=\"1\">",
+            "<table>",
             "<thead><tr><th>Alt Sistem</th><th>Yetenek</th><th>Durum</th></tr></thead>",
-            "<tbody><tr><td>Stil &amp; Duzen</td><td>CSS var() + border-* + text-decoration + white-space</td><td>Aktif</td></tr>",
-            "<tr><td>DOM &amp; Tarayici</td><td>get/setAttribute + key/submit + Ayarlar + Sekme Tasima</td><td>Aktif</td></tr></tbody>",
+            "<tbody><tr><td>CSS &amp; Duzen</td><td>Flex wrap/align/justify + border-collapse + font-weight</td><td>Aktif</td></tr>",
+            "<tr><td>DOM &amp; Arayuz</td><td>querySelectorAll + fetch().status + Koyu Tema + Site Bilgisi</td><td>Aktif</td></tr></tbody>",
             "</table>",
             "</div>",
             "<div class=\"card\"><img src=\"http://anka.local/anka-logo.bmp\" alt=\"Anka Telek Engine Piksel Amblemi\" width=\"380\" height=\"110\"></div>",
@@ -1452,7 +1503,7 @@ fn dahili_anka_local_http_with_headers(
             "document.getElementById(\"canli_onizleme\").innerHTML = \"<b>Olay + Attribute API:</b> Hazir\";",
             "document.getElementById(\"canli_onizleme\").classList.add(\"hazir\");",
             "document.getElementById(\"canli_onizleme\").setAttribute(\"data-durum\", \"hazir\");",
-            "console.log(\"Anka JS v0.4.4 baslatildi!\");",
+            "console.log(\"Anka JS v0.4.5 baslatildi!\");",
             "let onceki = localStorage.getItem(\"anka_ziyaret\");",
             "let ziyaret = 1;",
             "if (onceki != null) { ziyaret = (onceki - 0) + 1; }",
@@ -1460,19 +1511,19 @@ fn dahili_anka_local_http_with_headers(
             "sessionStorage.setItem(\"sekme_oturumu\", \"aktif\");",
             "document.getElementById(\"depo_bilgi\").innerText = \"localStorage Ziyaret: \" + ziyaret + \" | sessionStorage: \" + sessionStorage.getItem(\"sekme_oturumu\");",
             "function durum_yukle() {",
-            "  fetch(\"http://anka.local/durum-json\").then(function(ham) {",
-            "    let veri = JSON.parse(ham);",
+            "  fetch(\"http://anka.local/durum-json\").then(function(res) {",
+            "    let veri = res.json();",
             "    let satirlar = [];",
-            "    for (let i = 0; i < veri.ozellikler.length; i++) {",
-            "      satirlar.push(veri.ozellikler[i]);",
-            "    }",
-            "    document.getElementById(\"json_ozet\").innerText = veri.motor + \" | \" + satirlar.join(\" • \");",
+            "    veri.ozellikler.forEach(function(item) {",
+            "      satirlar.push(item);",
+            "    });",
+            "    document.getElementById(\"json_ozet\").innerText = veri.motor + \" (HTTP \" + res.status + \") | \" + satirlar.join(\" • \");",
             "  });",
             "}",
             "setTimeout(durum_yukle, 0);",
             "function saati_guncelle() {",
             "  fetch(\"http://anka.local/saat\").then(function(yanit) {",
-            "    document.getElementById(\"canli_saat\").innerText = \"Canli: \" + yanit;",
+            "    document.getElementById(\"canli_saat\").innerText = \"Canli: \" + yanit.text();",
             "  });",
             "}",
             "setTimeout(saati_guncelle, 400);",
@@ -1829,7 +1880,7 @@ fn main() {
     // Ekransız (Headless / `--headless` / CI) ortamda terminal önizlemesi çalışır
     let sayfa = motoru_calistir(&baslangic_adresi, 860);
     println!(
-        "Anka Browser v0.4.4 ({}) [{}] | page_bg={:?} -> {}",
+        "Anka Browser v0.4.5 ({}) [{}] | page_bg={:?} -> {}",
         baslangic_adresi,
         sayfa.page_title.as_deref().unwrap_or("Adsız"),
         sayfa.page_bg,

@@ -73,8 +73,11 @@ const VK_PRIOR: usize = 0x21;
 const VK_NEXT: usize = 0x22;
 const VK_END: usize = 0x23;
 const VK_HOME: usize = 0x24;
+const VK_LEFT: usize = 0x25;
 const VK_UP: usize = 0x26;
+const VK_RIGHT: usize = 0x27;
 const VK_DOWN: usize = 0x28;
+const VK_DELETE: usize = 0x2E;
 const VK_NUMPAD0: usize = 0x60;
 const VK_ADD: usize = 0x6B;
 const VK_SUBTRACT: usize = 0x6D;
@@ -118,6 +121,9 @@ const ID_BTN_MENU: usize = 121;
 const ID_BTN_SEC_BADGE: usize = 122;
 const ID_BTN_DL_OPEN: usize = 123;
 const ID_BTN_DL_DISMISS: usize = 124;
+const ID_BTN_SITEINFO_TEXT: usize = 125;
+const ID_BTN_SITEINFO_SETTINGS: usize = 126;
+const ID_BTN_SITEINFO_CLOSE: usize = 127;
 const ID_BTN_TAB_BASE: usize = 200;
 const ID_BTN_TAB_CLOSE_BASE: usize = 220;
 const ID_BTN_SUGGEST_BASE: usize = 240;
@@ -148,6 +154,7 @@ const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
 
 const TAB_BAR_HEIGHT: i32 = 38;
 const TOOLBAR_HEIGHT: i32 = 78;
+const SITE_INFO_BAR_HEIGHT: i32 = 30;
 const SUGGEST_BAR_HEIGHT: i32 = 30;
 const FIND_BAR_HEIGHT: i32 = 34;
 const DL_TOAST_HEIGHT: i32 = 32;
@@ -518,6 +525,9 @@ struct PencereDurumu {
     btn_find_close: usize,
     btn_dl_toast: usize,
     btn_dl_dismiss: usize,
+    btn_siteinfo_text: usize,
+    btn_siteinfo_settings: usize,
+    btn_siteinfo_close: usize,
     state: BrowserState,
 }
 
@@ -536,6 +546,9 @@ fn read_window_text(hwnd: HWND) -> String {
 
 fn top_canvas_offset(st: &PencereDurumu) -> i32 {
     let mut top = TOOLBAR_HEIGHT;
+    if st.state.is_site_info_open() {
+        top += SITE_INFO_BAR_HEIGHT;
+    }
     if !st.suggest_urls.is_empty() {
         top += SUGGEST_BAR_HEIGHT;
     }
@@ -560,6 +573,65 @@ unsafe fn win32_relayout_bars(hwnd: HWND, st: &PencereDurumu) {
     }
     let width = (rc.right - rc.left).max(320);
     let mut cur_y = TOOLBAR_HEIGHT;
+
+    let site_open = st.state.is_site_info_open();
+    let site_show = if site_open { 5 } else { 0 };
+    if site_open {
+        let summary_w = to_wide(&st.state.site_info_summary());
+        let text_w = (width - 124).max(160);
+        if st.btn_siteinfo_text != 0 {
+            unsafe {
+                SetWindowTextW(st.btn_siteinfo_text as HWND, summary_w.as_ptr());
+                MoveWindow(
+                    st.btn_siteinfo_text as HWND,
+                    8,
+                    cur_y + 3,
+                    text_w,
+                    SITE_INFO_BAR_HEIGHT - 6,
+                    1,
+                );
+                InvalidateRect(st.btn_siteinfo_text as HWND, null(), 0);
+            }
+        }
+        if st.btn_siteinfo_settings != 0 {
+            unsafe {
+                MoveWindow(
+                    st.btn_siteinfo_settings as HWND,
+                    8 + text_w + 6,
+                    cur_y + 3,
+                    72,
+                    SITE_INFO_BAR_HEIGHT - 6,
+                    1,
+                );
+                InvalidateRect(st.btn_siteinfo_settings as HWND, null(), 0);
+            }
+        }
+        if st.btn_siteinfo_close != 0 {
+            unsafe {
+                MoveWindow(
+                    st.btn_siteinfo_close as HWND,
+                    width - 36,
+                    cur_y + 3,
+                    28,
+                    SITE_INFO_BAR_HEIGHT - 6,
+                    1,
+                );
+                InvalidateRect(st.btn_siteinfo_close as HWND, null(), 0);
+            }
+        }
+        cur_y += SITE_INFO_BAR_HEIGHT;
+    }
+    for &ptr in &[
+        st.btn_siteinfo_text,
+        st.btn_siteinfo_settings,
+        st.btn_siteinfo_close,
+    ] {
+        if ptr != 0 {
+            unsafe {
+                ShowWindow(ptr as HWND, site_show);
+            }
+        }
+    }
 
     let suggest_count = st.suggest_urls.len().min(MAX_OMNIBOX_SUGGESTIONS);
     let chip_w = if suggest_count > 0 {
@@ -726,6 +798,17 @@ fn pencereyi_yenile(hwnd: HWND, st: &mut PencereDurumu) {
                 InvalidateRect(btn_ptr as HWND, null(), 0);
             }
         }
+        for &ptr in &[
+            st.btn_new_tab,
+            st.btn_go,
+            st.btn_zoom_out,
+            st.btn_zoom_in,
+            st.btn_menu,
+        ] {
+            if ptr != 0 {
+                InvalidateRect(ptr as HWND, null(), 0);
+            }
+        }
         if st.find_info_label != 0 {
             SetWindowTextW(st.find_info_label as HWND, wide_find_info.as_ptr());
         }
@@ -849,7 +932,7 @@ fn win32_execute_menu_cmd(
 unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
     let ctl_id = dis.ctl_id as usize;
     let is_pressed = (dis.item_state & ODS_SELECTED) != 0;
-    let (active_tab_idx, bookmarked, shield_on, sec_kind) = DURUM
+    let (active_tab_idx, bookmarked, shield_on, sec_kind, is_dark) = DURUM
         .lock()
         .ok()
         .and_then(|g| {
@@ -859,10 +942,11 @@ unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
                     st.state.is_current_bookmarked(),
                     st.state.shield_enabled,
                     st.state.security_badge().1,
+                    st.state.is_dark_theme(),
                 )
             })
         })
-        .unwrap_or((0, false, true, "local"));
+        .unwrap_or((0, false, true, "local", false));
 
     let mut rc = dis.rc_item;
     let hdc = dis.h_dc;
@@ -875,91 +959,219 @@ unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
     let is_active_tab = (is_tab && (ctl_id - ID_BTN_TAB_BASE) == active_tab_idx)
         || (is_tab_close && (ctl_id - ID_BTN_TAB_CLOSE_BASE) == active_tab_idx);
     let is_tab_action = ctl_id == ID_BTN_NEW_TAB;
+    let is_siteinfo = ctl_id == ID_BTN_SITEINFO_TEXT
+        || ctl_id == ID_BTN_SITEINFO_SETTINGS
+        || ctl_id == ID_BTN_SITEINFO_CLOSE;
     let is_suggest =
         (ID_BTN_SUGGEST_BASE..ID_BTN_SUGGEST_BASE + MAX_OMNIBOX_SUGGESTIONS).contains(&ctl_id);
     let is_dl_bar = ctl_id == ID_BTN_DL_OPEN || ctl_id == ID_BTN_DL_DISMISS;
 
     let backdrop_c = if is_tab || is_tab_close || is_tab_action {
-        rgb(226, 232, 240)
+        if is_dark { rgb(11, 17, 32) } else { rgb(226, 232, 240) }
+    } else if is_siteinfo {
+        if is_dark { rgb(15, 23, 42) } else { rgb(239, 246, 255) }
     } else if is_suggest {
-        rgb(248, 250, 252)
+        if is_dark { rgb(15, 23, 42) } else { rgb(248, 250, 252) }
     } else if is_dl_bar {
-        rgb(236, 253, 245)
+        if is_dark { rgb(6, 78, 59) } else { rgb(236, 253, 245) }
+    } else if is_dark {
+        rgb(30, 41, 59)
     } else {
         rgb(255, 255, 255)
     };
     let (fill_c, border_c, fg_c, rad) = if is_tab_close {
         (
             if is_active_tab {
-                rgb(255, 255, 255)
+                if is_dark { rgb(30, 41, 59) } else { rgb(255, 255, 255) }
             } else if is_pressed {
-                rgb(254, 226, 226)
+                if is_dark { rgb(127, 29, 29) } else { rgb(254, 226, 226) }
+            } else if is_dark {
+                rgb(15, 23, 42)
             } else {
                 rgb(226, 232, 240)
             },
             None,
             if is_pressed {
-                rgb(220, 38, 38)
+                if is_dark { rgb(252, 165, 165) } else { rgb(220, 38, 38) }
+            } else if is_dark {
+                rgb(148, 163, 184)
             } else {
                 rgb(100, 116, 139)
             },
             6,
         )
     } else if is_active_tab {
-        (rgb(255, 255, 255), Some(rgb(203, 213, 225)), rgb(15, 23, 42), 10)
+        if is_dark {
+            (rgb(30, 41, 59), Some(rgb(51, 65, 85)), rgb(248, 250, 252), 10)
+        } else {
+            (rgb(255, 255, 255), Some(rgb(203, 213, 225)), rgb(15, 23, 42), 10)
+        }
     } else if is_tab {
-        (
-            if is_pressed { rgb(203, 213, 225) } else { rgb(226, 232, 240) },
-            None,
-            rgb(71, 85, 105),
-            10,
-        )
+        if is_dark {
+            (
+                if is_pressed { rgb(30, 41, 59) } else { rgb(15, 23, 42) },
+                None,
+                rgb(148, 163, 184),
+                10,
+            )
+        } else {
+            (
+                if is_pressed { rgb(203, 213, 225) } else { rgb(226, 232, 240) },
+                None,
+                rgb(71, 85, 105),
+                10,
+            )
+        }
     } else if is_tab_action {
-        (
-            if is_pressed { rgb(203, 213, 225) } else { rgb(226, 232, 240) },
-            None,
-            rgb(51, 65, 85),
-            14,
-        )
+        if is_dark {
+            (
+                if is_pressed { rgb(51, 65, 85) } else { rgb(30, 41, 59) },
+                None,
+                rgb(226, 232, 240),
+                14,
+            )
+        } else {
+            (
+                if is_pressed { rgb(203, 213, 225) } else { rgb(226, 232, 240) },
+                None,
+                rgb(51, 65, 85),
+                14,
+            )
+        }
     } else if ctl_id == ID_BTN_SEC_BADGE {
-        match sec_kind {
-            "safe" => (rgb(236, 253, 245), Some(rgb(167, 243, 208)), rgb(6, 95, 70), 14),
-            "local" => (rgb(239, 246, 255), Some(rgb(191, 219, 254)), rgb(30, 64, 175), 14),
-            _ => (rgb(254, 243, 199), Some(rgb(253, 230, 138)), rgb(146, 64, 14), 14),
+        if is_dark {
+            match sec_kind {
+                "safe" => (rgb(6, 78, 59), Some(rgb(16, 185, 129)), rgb(167, 243, 208), 14),
+                "local" => (rgb(30, 58, 138), Some(rgb(59, 130, 246)), rgb(191, 219, 254), 14),
+                _ => (rgb(120, 53, 15), Some(rgb(217, 119, 6)), rgb(253, 230, 138), 14),
+            }
+        } else {
+            match sec_kind {
+                "safe" => (rgb(236, 253, 245), Some(rgb(167, 243, 208)), rgb(6, 95, 70), 14),
+                "local" => (rgb(239, 246, 255), Some(rgb(191, 219, 254)), rgb(30, 64, 175), 14),
+                _ => (rgb(254, 243, 199), Some(rgb(253, 230, 138)), rgb(146, 64, 14), 14),
+            }
         }
     } else if ctl_id == ID_BTN_SHIELD {
-        if shield_on {
+        if is_dark {
+            if shield_on {
+                (rgb(6, 78, 59), Some(rgb(16, 185, 129)), rgb(167, 243, 208), 14)
+            } else {
+                (rgb(127, 29, 29), Some(rgb(239, 68, 68)), rgb(254, 202, 202), 14)
+            }
+        } else if shield_on {
             (rgb(236, 253, 245), Some(rgb(167, 243, 208)), rgb(6, 95, 70), 14)
         } else {
             (rgb(254, 242, 242), Some(rgb(254, 202, 202)), rgb(153, 27, 27), 14)
         }
     } else if ctl_id == ID_BTN_BOOKMARK_TOGGLE {
-        (
-            if is_pressed { rgb(241, 245, 249) } else { rgb(248, 250, 252) },
-            Some(rgb(226, 232, 240)),
-            if bookmarked { rgb(217, 119, 6) } else { rgb(71, 85, 105) },
-            10,
-        )
+        if is_dark {
+            (
+                if is_pressed { rgb(51, 65, 85) } else { rgb(15, 23, 42) },
+                Some(rgb(51, 65, 85)),
+                if bookmarked { rgb(251, 191, 36) } else { rgb(203, 213, 225) },
+                10,
+            )
+        } else {
+            (
+                if is_pressed { rgb(241, 245, 249) } else { rgb(248, 250, 252) },
+                Some(rgb(226, 232, 240)),
+                if bookmarked { rgb(217, 119, 6) } else { rgb(71, 85, 105) },
+                10,
+            )
+        }
+    } else if ctl_id == ID_BTN_SITEINFO_TEXT {
+        if is_dark {
+            (rgb(15, 23, 42), None, rgb(191, 219, 254), 6)
+        } else {
+            (rgb(239, 246, 255), None, rgb(30, 64, 175), 6)
+        }
+    } else if ctl_id == ID_BTN_SITEINFO_SETTINGS {
+        if is_dark {
+            (
+                if is_pressed { rgb(51, 65, 85) } else { rgb(30, 41, 59) },
+                Some(rgb(71, 85, 105)),
+                rgb(226, 232, 240),
+                8,
+            )
+        } else {
+            (
+                if is_pressed { rgb(219, 234, 254) } else { rgb(255, 255, 255) },
+                Some(rgb(191, 219, 254)),
+                rgb(30, 64, 175),
+                8,
+            )
+        }
+    } else if ctl_id == ID_BTN_SITEINFO_CLOSE {
+        if is_dark {
+            (
+                if is_pressed { rgb(51, 65, 85) } else { rgb(30, 41, 59) },
+                None,
+                rgb(148, 163, 184),
+                6,
+            )
+        } else {
+            (
+                if is_pressed { rgb(191, 219, 254) } else { rgb(219, 234, 254) },
+                None,
+                rgb(30, 64, 175),
+                6,
+            )
+        }
     } else if is_suggest {
-        (
-            if is_pressed { rgb(219, 234, 254) } else { rgb(241, 245, 249) },
-            Some(rgb(203, 213, 225)),
-            rgb(30, 41, 59),
-            12,
-        )
+        if is_dark {
+            (
+                if is_pressed { rgb(30, 58, 138) } else { rgb(30, 41, 59) },
+                Some(rgb(51, 65, 85)),
+                rgb(226, 232, 240),
+                12,
+            )
+        } else {
+            (
+                if is_pressed { rgb(219, 234, 254) } else { rgb(241, 245, 249) },
+                Some(rgb(203, 213, 225)),
+                rgb(30, 41, 59),
+                12,
+            )
+        }
     } else if ctl_id == ID_BTN_DL_OPEN {
-        (
-            if is_pressed { rgb(209, 250, 229) } else { rgb(236, 253, 245) },
-            Some(rgb(167, 243, 208)),
-            rgb(6, 95, 70),
-            8,
-        )
+        if is_dark {
+            (
+                if is_pressed { rgb(4, 120, 87) } else { rgb(6, 95, 70) },
+                Some(rgb(16, 185, 129)),
+                rgb(236, 253, 245),
+                8,
+            )
+        } else {
+            (
+                if is_pressed { rgb(209, 250, 229) } else { rgb(236, 253, 245) },
+                Some(rgb(167, 243, 208)),
+                rgb(6, 95, 70),
+                8,
+            )
+        }
     } else if ctl_id == ID_BTN_DL_DISMISS {
+        if is_dark {
+            (
+                if is_pressed { rgb(4, 120, 87) } else { rgb(6, 95, 70) },
+                None,
+                rgb(167, 243, 208),
+                6,
+            )
+        } else {
+            (
+                if is_pressed { rgb(167, 243, 208) } else { rgb(209, 250, 229) },
+                None,
+                rgb(6, 95, 70),
+                6,
+            )
+        }
+    } else if is_dark {
         (
-            if is_pressed { rgb(167, 243, 208) } else { rgb(209, 250, 229) },
-            None,
-            rgb(6, 95, 70),
-            6,
+            if is_pressed { rgb(51, 65, 85) } else { rgb(15, 23, 42) },
+            Some(rgb(51, 65, 85)),
+            rgb(241, 245, 249),
+            10,
         )
     } else {
         (
@@ -997,19 +1209,26 @@ unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
                 right: if is_tab_close { rc.right - 4 } else { rc.right - 6 },
                 bottom: rc.top + 3,
             };
-            let ac_br = CreateSolidBrush(rgb(37, 99, 235));
+            let ac_c = if is_dark { rgb(56, 189, 248) } else { rgb(37, 99, 235) };
+            let ac_br = CreateSolidBrush(ac_c);
             FillRect(hdc, &accent, ac_br);
             DeleteObject(ac_br as HGDIOBJ);
         }
 
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, fg_c);
+        let draw_flags = if ctl_id == ID_BTN_SITEINFO_TEXT {
+            rc.left += 8;
+            DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
+        } else {
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
+        };
         DrawTextW(
             hdc,
             text_w.as_ptr(),
             (text_w.len() - 1) as i32,
             &mut rc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            draw_flags,
         );
     }
 }
@@ -1501,6 +1720,54 @@ unsafe extern "system" fn wnd_proc(
                 );
                 SendMessageW(btn_dl_dismiss, WM_SETFONT, ui_font as WPARAM, 1);
 
+                let btn_siteinfo_text = CreateWindowExW(
+                    0,
+                    to_wide("BUTTON").as_ptr(),
+                    to_wide("").as_ptr(),
+                    WS_CHILD | BS_OWNERDRAW,
+                    8,
+                    TOOLBAR_HEIGHT + 3,
+                    760,
+                    SITE_INFO_BAR_HEIGHT - 6,
+                    hwnd,
+                    ID_BTN_SITEINFO_TEXT as HMENU,
+                    hinst,
+                    null_mut(),
+                );
+                SendMessageW(btn_siteinfo_text, WM_SETFONT, ui_font as WPARAM, 1);
+
+                let btn_siteinfo_settings = CreateWindowExW(
+                    0,
+                    to_wide("BUTTON").as_ptr(),
+                    to_wide("Ayarlar").as_ptr(),
+                    WS_CHILD | BS_OWNERDRAW,
+                    774,
+                    TOOLBAR_HEIGHT + 3,
+                    72,
+                    SITE_INFO_BAR_HEIGHT - 6,
+                    hwnd,
+                    ID_BTN_SITEINFO_SETTINGS as HMENU,
+                    hinst,
+                    null_mut(),
+                );
+                SendMessageW(btn_siteinfo_settings, WM_SETFONT, ui_font as WPARAM, 1);
+
+                let btn_siteinfo_close = CreateWindowExW(
+                    0,
+                    to_wide("BUTTON").as_ptr(),
+                    to_wide("×").as_ptr(),
+                    WS_CHILD | BS_OWNERDRAW,
+                    852,
+                    TOOLBAR_HEIGHT + 3,
+                    28,
+                    SITE_INFO_BAR_HEIGHT - 6,
+                    hwnd,
+                    ID_BTN_SITEINFO_CLOSE as HMENU,
+                    hinst,
+                    null_mut(),
+                );
+                SendMessageW(btn_siteinfo_close, WM_SETFONT, ui_font as WPARAM, 1);
+
                 if let Ok(mut guard) = DURUM.lock()
                     && let Some(st) = guard.as_mut()
                 {
@@ -1525,6 +1792,9 @@ unsafe extern "system" fn wnd_proc(
                     st.btn_find_close = btn_find_close as usize;
                     st.btn_dl_toast = btn_dl_toast as usize;
                     st.btn_dl_dismiss = btn_dl_dismiss as usize;
+                    st.btn_siteinfo_text = btn_siteinfo_text as usize;
+                    st.btn_siteinfo_settings = btn_siteinfo_settings as usize;
+                    st.btn_siteinfo_close = btn_siteinfo_close as usize;
                     pencereyi_yenile(hwnd, st);
                 }
                 SetTimer(hwnd, ID_TIMER_ASYNC, 200, null());
@@ -1855,6 +2125,25 @@ unsafe extern "system" fn wnd_proc(
                             win32_relayout_bars(hwnd, st);
                             InvalidateRect(hwnd, null(), 1);
                         }
+                    }
+                }
+                ID_BTN_SEC_BADGE => {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        st.state.toggle_site_info();
+                        pencereyi_yenile(hwnd, st);
+                    }
+                }
+                ID_BTN_SITEINFO_SETTINGS => {
+                    sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/ayarlar", true);
+                }
+                ID_BTN_SITEINFO_CLOSE => {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        st.state.close_site_info();
+                        pencereyi_yenile(hwnd, st);
                     }
                 }
                 _ => {}
@@ -2218,14 +2507,44 @@ unsafe extern "system" fn wnd_proc(
                 };
                 GetClientRect(hwnd, &mut client);
 
-                // 1. Üst modern sekme şeridi ve beyaz gezinme çubuğu
+                let (
+                    canvas_top,
+                    page_bg,
+                    has_siteinfo,
+                    has_suggest,
+                    has_find,
+                    has_dl_toast,
+                    is_dark,
+                ) = DURUM
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref().map(|st| {
+                            (
+                                top_canvas_offset(st),
+                                st.state.page_bg(),
+                                st.state.is_site_info_open(),
+                                !st.suggest_urls.is_empty(),
+                                st.state.is_find_open(),
+                                st.state.download_notice().is_some(),
+                                st.state.is_dark_theme(),
+                            )
+                        })
+                    })
+                    .unwrap_or((TOOLBAR_HEIGHT, None, false, false, false, false, false));
+
+                // 1. Üst modern sekme şeridi ve gezinme çubuğu (Açık / Koyu tema duyarlı)
                 let tabbar_rect = RECT {
                     left: 0,
                     top: 0,
                     right: client.right,
                     bottom: TAB_BAR_HEIGHT,
                 };
-                let tabbar_brush = CreateSolidBrush(rgb(226, 232, 240));
+                let tabbar_brush = CreateSolidBrush(if is_dark {
+                    rgb(11, 17, 32)
+                } else {
+                    rgb(226, 232, 240)
+                });
                 FillRect(hdc, &tabbar_rect, tabbar_brush);
                 DeleteObject(tabbar_brush as HGDIOBJ);
 
@@ -2235,7 +2554,11 @@ unsafe extern "system" fn wnd_proc(
                     right: client.right,
                     bottom: TOOLBAR_HEIGHT - 1,
                 };
-                let toolbar_brush = CreateSolidBrush(rgb(255, 255, 255));
+                let toolbar_brush = CreateSolidBrush(if is_dark {
+                    rgb(30, 41, 59)
+                } else {
+                    rgb(255, 255, 255)
+                });
                 FillRect(hdc, &toolbar_rect, toolbar_brush);
                 DeleteObject(toolbar_brush as HGDIOBJ);
 
@@ -2245,28 +2568,32 @@ unsafe extern "system" fn wnd_proc(
                     right: client.right,
                     bottom: TOOLBAR_HEIGHT,
                 };
-                let sep_brush = CreateSolidBrush(rgb(203, 213, 225));
+                let sep_brush = CreateSolidBrush(if is_dark {
+                    rgb(51, 65, 85)
+                } else {
+                    rgb(203, 213, 225)
+                });
                 FillRect(hdc, &sep_rect, sep_brush);
                 DeleteObject(sep_brush as HGDIOBJ);
 
-                // 2. Orta web sayfası tuvali (Sayfanın kendi `<body>` arka planı veya beyaz)
-                let (canvas_top, page_bg, has_suggest, has_find, has_dl_toast) = DURUM
-                    .lock()
-                    .ok()
-                    .and_then(|g| {
-                        g.as_ref().map(|st| {
-                            (
-                                top_canvas_offset(st),
-                                st.state.page_bg(),
-                                !st.suggest_urls.is_empty(),
-                                st.state.is_find_open(),
-                                st.state.download_notice().is_some(),
-                            )
-                        })
-                    })
-                    .unwrap_or((TOOLBAR_HEIGHT, None, false, false, false));
-
+                // 2. Orta web sayfası tuvali (Site bilgisi / öneri / bul / indirme bantları dahil)
                 let mut band_y = TOOLBAR_HEIGHT;
+                if has_siteinfo {
+                    let site_rect = RECT {
+                        left: 0,
+                        top: band_y,
+                        right: client.right,
+                        bottom: band_y + SITE_INFO_BAR_HEIGHT,
+                    };
+                    let site_brush = CreateSolidBrush(if is_dark {
+                        rgb(15, 23, 42)
+                    } else {
+                        rgb(239, 246, 255)
+                    });
+                    FillRect(hdc, &site_rect, site_brush);
+                    DeleteObject(site_brush as HGDIOBJ);
+                    band_y += SITE_INFO_BAR_HEIGHT;
+                }
                 if has_suggest {
                     let suggest_rect = RECT {
                         left: 0,
@@ -2274,7 +2601,11 @@ unsafe extern "system" fn wnd_proc(
                         right: client.right,
                         bottom: band_y + SUGGEST_BAR_HEIGHT,
                     };
-                    let s_brush = CreateSolidBrush(rgb(248, 250, 252));
+                    let s_brush = CreateSolidBrush(if is_dark {
+                        rgb(15, 23, 42)
+                    } else {
+                        rgb(248, 250, 252)
+                    });
                     FillRect(hdc, &suggest_rect, s_brush);
                     DeleteObject(s_brush as HGDIOBJ);
                     band_y += SUGGEST_BAR_HEIGHT;
@@ -2286,7 +2617,11 @@ unsafe extern "system" fn wnd_proc(
                         right: client.right,
                         bottom: band_y + FIND_BAR_HEIGHT,
                     };
-                    let find_brush = CreateSolidBrush(rgb(226, 232, 240));
+                    let find_brush = CreateSolidBrush(if is_dark {
+                        rgb(30, 41, 59)
+                    } else {
+                        rgb(226, 232, 240)
+                    });
                     FillRect(hdc, &find_rect, find_brush);
                     DeleteObject(find_brush as HGDIOBJ);
                     band_y += FIND_BAR_HEIGHT;
@@ -2298,7 +2633,11 @@ unsafe extern "system" fn wnd_proc(
                         right: client.right,
                         bottom: band_y + DL_TOAST_HEIGHT,
                     };
-                    let dl_brush = CreateSolidBrush(rgb(236, 253, 245));
+                    let dl_brush = CreateSolidBrush(if is_dark {
+                        rgb(6, 78, 59)
+                    } else {
+                        rgb(236, 253, 245)
+                    });
                     FillRect(hdc, &dl_rect, dl_brush);
                     DeleteObject(dl_brush as HGDIOBJ);
                 }
@@ -2318,14 +2657,18 @@ unsafe extern "system" fn wnd_proc(
                 FillRect(hdc, &page_rect, bg_brush);
                 DeleteObject(bg_brush as HGDIOBJ);
 
-                // 3. Alt durum çubuğu arka planı (#f8fafc + üst hairline #e2e8f0)
+                // 3. Alt durum çubuğu arka planı + üst hairline
                 let status_rect = RECT {
                     left: 0,
                     top: client.bottom - STATUS_HEIGHT,
                     right: client.right,
                     bottom: client.bottom,
                 };
-                let status_brush = CreateSolidBrush(rgb(248, 250, 252));
+                let status_brush = CreateSolidBrush(if is_dark {
+                    rgb(15, 23, 42)
+                } else {
+                    rgb(248, 250, 252)
+                });
                 FillRect(hdc, &status_rect, status_brush);
                 DeleteObject(status_brush as HGDIOBJ);
                 let st_sep = RECT {
@@ -2334,7 +2677,11 @@ unsafe extern "system" fn wnd_proc(
                     right: client.right,
                     bottom: client.bottom - STATUS_HEIGHT + 1,
                 };
-                let st_sep_br = CreateSolidBrush(rgb(226, 232, 240));
+                let st_sep_br = CreateSolidBrush(if is_dark {
+                    rgb(30, 41, 59)
+                } else {
+                    rgb(226, 232, 240)
+                });
                 FillRect(hdc, &st_sep, st_sep_br);
                 DeleteObject(st_sep_br as HGDIOBJ);
 
@@ -2368,7 +2715,9 @@ unsafe extern "system" fn wnd_proc(
                         };
                         let use_gradient = !is_hovered || komut.hover_bg_color.is_none();
 
-                        let weight = if komut.is_bold
+                        let weight = if komut.font_weight >= 100 {
+                            komut.font_weight.clamp(100, 900) as i32
+                        } else if komut.is_bold
                             || matches!(
                                 komut.tag.as_str(),
                                 "h1" | "h2" | "h3" | "strong" | "b"
@@ -2817,7 +3166,10 @@ unsafe extern "system" fn wnd_proc(
                                         typed.to_string()
                                     };
                                     if is_focused_input {
-                                        format!("{visible}|")
+                                        BrowserState::format_focused_with_caret(
+                                            &visible,
+                                            st.state.input_cursor(),
+                                        )
                                     } else {
                                         visible
                                     }
@@ -2909,7 +3261,14 @@ unsafe extern "system" fn wnd_proc(
                         face.as_ptr(),
                     );
                     let old_font = SelectObject(hdc, status_font as HGDIOBJ);
-                    SetTextColor(hdc, rgb(51, 65, 85));
+                    SetTextColor(
+                        hdc,
+                        if st.state.is_dark_theme() {
+                            rgb(203, 213, 225)
+                        } else {
+                            rgb(51, 65, 85)
+                        },
+                    );
                     let wide_status = to_wide(&st.state.status_message());
                     TextOutW(
                         hdc,
@@ -2967,6 +3326,9 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
             btn_find_close: 0,
             btn_dl_toast: 0,
             btn_dl_dismiss: 0,
+            btn_siteinfo_text: 0,
+            btn_siteinfo_settings: 0,
+            btn_siteinfo_close: 0,
             state,
         });
     }
@@ -3057,6 +3419,28 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                         InvalidateRect(hwnd, null(), 1);
                         continue;
                     }
+                } else if input_focused
+                    && matches!(
+                        msg.wParam,
+                        VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_DELETE
+                    )
+                {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        let changed = match msg.wParam {
+                            VK_LEFT => st.state.move_input_cursor_left(),
+                            VK_RIGHT => st.state.move_input_cursor_right(),
+                            VK_HOME => st.state.move_input_cursor_home(),
+                            VK_END => st.state.move_input_cursor_end(),
+                            VK_DELETE => st.state.delete_input_char(),
+                            _ => false,
+                        };
+                        if changed {
+                            InvalidateRect(hwnd, null(), 1);
+                        }
+                    }
+                    continue;
                 } else if msg.hwnd == url_edit_hwnd && msg.wParam == VK_ESCAPE {
                     if let Ok(mut guard) = DURUM.lock()
                         && let Some(st) = guard.as_mut()
