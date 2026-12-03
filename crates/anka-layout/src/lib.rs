@@ -93,6 +93,8 @@ pub struct LayoutBox {
     pub scroll_offset_y: u32,
     #[doc(hidden)]
     pub hidden_by_visibility: bool,
+    #[doc(hidden)]
+    pub z_ctx: Option<(i32, i32)>,
 }
 
 /// CSS `line-height` ölçüsü (`px` veya yazı boyutuna göre çarpan x100):
@@ -209,10 +211,15 @@ struct ResolvedStyle {
     display: String,
     flex_direction: Option<String>,
     flex_wrap: Option<String>,
+    flex_grow: f32,
+    flex_shrink: f32,
+    flex_basis: Option<SizeSpec>,
     justify_content: Option<String>,
     align_items: Option<String>,
     border_collapse: bool,
     grid_template_columns: Option<String>,
+    grid_column: Option<String>,
+    grid_row: Option<String>,
     overflow: OverflowMode,
     visibility: Option<String>,
     opacity_pct: Option<u8>,
@@ -268,10 +275,15 @@ impl Default for ResolvedStyle {
             display: "block".to_string(),
             flex_direction: None,
             flex_wrap: None,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: None,
             justify_content: None,
             align_items: None,
             border_collapse: false,
             grid_template_columns: None,
+            grid_column: None,
+            grid_row: None,
             overflow: OverflowMode::Visible,
             visibility: None,
             opacity_pct: None,
@@ -315,6 +327,8 @@ struct NodeContext {
     inherited_line_height: Option<LineHeightSpec>,
     inherited_opacity_pct: Option<u8>,
     inherited_z_index: i32,
+    stack_root_z: Option<i32>,
+    stack_local_z: i32,
     inherited_text_decoration: u8,
     inherited_white_space: Option<String>,
     inherited_css_vars: HashMap<String, String>,
@@ -1052,6 +1066,44 @@ fn finalize_absolute_slice(boxes: &mut [LayoutBox], anchor: (u32, u32, u32, u32)
     shift_boxes_slice(boxes, target_x as i32 - min_x as i32, target_y as i32 - min_y as i32);
 }
 
+/// CSS Grid `grid-column` / `grid-row` değerinden (`span 2`, `1 / 3`, `2 / span 2`)
+/// opsiyonel 1-tabanlı başlangıç indeksi ve kaplanacak iz sayısını çözer.
+fn parse_grid_span(spec: Option<&str>) -> (Option<usize>, usize) {
+    let raw = spec.unwrap_or("").trim().to_lowercase();
+    let clean = raw.strip_suffix("!important").unwrap_or(&raw).trim();
+    if clean.is_empty() || clean == "auto" {
+        return (None, 1);
+    }
+    if let Some((left, right)) = clean.split_once('/') {
+        let l = left.trim();
+        let r = right.trim();
+        let start = if let Some(s) = l.strip_prefix("span") {
+            let _ = s;
+            None
+        } else {
+            l.parse::<usize>().ok().filter(|&n| n >= 1)
+        };
+        let span = if let Some(s) = r.strip_prefix("span") {
+            s.trim().parse::<usize>().unwrap_or(1)
+        } else if let (Some(st), Ok(en)) = (start, r.parse::<usize>()) {
+            en.saturating_sub(st).max(1)
+        } else {
+            1
+        };
+        return (start, span.clamp(1, 8));
+    }
+    if let Some(s) = clean.strip_prefix("span") {
+        let span = s.trim().parse::<usize>().unwrap_or(1);
+        return (None, span.clamp(1, 8));
+    }
+    if let Ok(st) = clean.parse::<usize>()
+        && st >= 1
+    {
+        return (Some(st), 1);
+    }
+    (None, 1)
+}
+
 /// CSS `grid-template-columns` kuralını (`repeat(3, 1fr)`, `200px 1fr 1fr`, `1fr 2fr`)
 /// gerçek sütun genişlikleri listesine çevirir.
 fn parse_grid_column_widths(spec: Option<&str>, avail_w: u32, gap: u32) -> Vec<u32> {
@@ -1457,6 +1509,8 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
         "max-height" => style.max_height = SizeSpec::parse(raw_val),
         "display" => style.display = raw_val.trim().to_lowercase(),
         "grid-template-columns" => style.grid_template_columns = Some(raw_val.trim().to_string()),
+        "grid-column" => style.grid_column = Some(raw_val.trim().to_string()),
+        "grid-row" => style.grid_row = Some(raw_val.trim().to_string()),
         "overflow" | "overflow-y" => {
             let v = raw_val.trim().to_lowercase();
             let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
@@ -1577,6 +1631,92 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
             if matches!(clean, "wrap" | "nowrap" | "wrap-reverse") {
                 style.flex_wrap = Some(clean.to_string());
+            }
+        }
+        "flex-grow" => {
+            let v = raw_val.trim().to_lowercase();
+            let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
+            if let Ok(g) = clean.parse::<f32>() {
+                style.flex_grow = g.clamp(0.0, 100.0);
+            }
+        }
+        "flex-shrink" => {
+            let v = raw_val.trim().to_lowercase();
+            let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
+            if let Ok(s) = clean.parse::<f32>() {
+                style.flex_shrink = s.clamp(0.0, 100.0);
+            }
+        }
+        "flex-basis" => {
+            let v = raw_val.trim().to_lowercase();
+            let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
+            if clean == "auto" {
+                style.flex_basis = None;
+            } else if let Some(spec) = SizeSpec::parse(clean) {
+                style.flex_basis = Some(spec);
+            }
+        }
+        "flex" => {
+            let v = raw_val.trim().to_lowercase();
+            let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
+            if clean == "none" {
+                style.flex_grow = 0.0;
+                style.flex_shrink = 0.0;
+                style.flex_basis = None;
+            } else if clean == "auto" {
+                style.flex_grow = 1.0;
+                style.flex_shrink = 1.0;
+                style.flex_basis = None;
+            } else {
+                let parts: Vec<&str> = clean.split_whitespace().collect();
+                let parse_basis_tok = |tok: &str| -> Option<SizeSpec> {
+                    if tok == "auto" {
+                        None
+                    } else {
+                        SizeSpec::parse(tok)
+                    }
+                };
+                match parts.as_slice() {
+                    [one] => {
+                        if !one.ends_with("px")
+                            && !one.ends_with('%')
+                            && let Ok(g) = one.parse::<f32>()
+                        {
+                            style.flex_grow = g.clamp(0.0, 100.0);
+                            style.flex_shrink = 1.0;
+                            style.flex_basis = Some(SizeSpec::Px(0));
+                        } else {
+                            style.flex_grow = 1.0;
+                            style.flex_shrink = 1.0;
+                            style.flex_basis = parse_basis_tok(one);
+                        }
+                    }
+                    [g_s, second] => {
+                        if let Ok(g) = g_s.parse::<f32>() {
+                            style.flex_grow = g.clamp(0.0, 100.0);
+                            if !second.ends_with("px")
+                                && !second.ends_with('%')
+                                && let Ok(sh) = second.parse::<f32>()
+                            {
+                                style.flex_shrink = sh.clamp(0.0, 100.0);
+                                style.flex_basis = Some(SizeSpec::Px(0));
+                            } else {
+                                style.flex_shrink = 1.0;
+                                style.flex_basis = parse_basis_tok(second);
+                            }
+                        }
+                    }
+                    [g_s, sh_s, b_s, ..] => {
+                        if let Ok(g) = g_s.parse::<f32>() {
+                            style.flex_grow = g.clamp(0.0, 100.0);
+                        }
+                        if let Ok(sh) = sh_s.parse::<f32>() {
+                            style.flex_shrink = sh.clamp(0.0, 100.0);
+                        }
+                        style.flex_basis = parse_basis_tok(b_s);
+                    }
+                    [] => {}
+                }
             }
         }
         "justify-content" => {
@@ -3038,6 +3178,25 @@ fn layout_node(
                 None
             };
 
+            let creates_stack_ctx =
+                own_style.z_index != 0 || is_fixed || is_sticky || own_op < 100;
+            if let Some(root_z) = ctx.stack_root_z {
+                let local_z = if own_style.z_index != 0 {
+                    own_style.z_index
+                } else if is_fixed {
+                    50
+                } else if is_sticky {
+                    40
+                } else {
+                    ctx.stack_local_z
+                };
+                next_ctx.stack_root_z = Some(root_z);
+                next_ctx.stack_local_z = local_z;
+            } else if creates_stack_ctx {
+                next_ctx.stack_root_z = Some(eff_z);
+                next_ctx.stack_local_z = 0;
+            }
+
             let elem_box_start = boxes.len();
             let anchor = if is_fixed {
                 (0, 0, ctx.viewport_width.max(120), 600)
@@ -3389,57 +3548,228 @@ fn layout_node(
                     gap,
                 );
                 let col_count = col_widths.len().max(1);
-                let mut row_start_y = *flow_y + pad_t;
+                let mut col_x_starts = Vec::with_capacity(col_count);
+                {
+                    let mut cx = inner_x;
+                    for &w in &col_widths {
+                        col_x_starts.push(cx);
+                        cx += w + gap;
+                    }
+                }
+                let grid_start_y = *flow_y + pad_t;
+                let grid_child_start = container_idx.map_or(elem_box_start, |(ci, _)| ci + 1);
                 next_ctx.current_style = own_style.clone();
 
+                struct GridPlacement<'a> {
+                    item: &'a DomNode,
+                    pos_idx: usize,
+                    row: usize,
+                    col: usize,
+                    row_span: usize,
+                    col_span: usize,
+                }
                 let grid_sibs = flex_items.len().max(1);
-                let mut grid_pos = 0usize;
-                for (row_idx, row_items) in flex_items.chunks(col_count).enumerate() {
-                    if row_idx > 0 {
-                        row_start_y += gap;
+                let mut occupied: Vec<Vec<bool>> = Vec::new();
+                let mut cursor_r = 0usize;
+                let mut cursor_c = 0usize;
+                let mut placements: Vec<GridPlacement<'_>> = Vec::with_capacity(flex_items.len());
+
+                let ensure_rows = |occ: &mut Vec<Vec<bool>>, needed: usize, cols: usize| {
+                    while occ.len() < needed {
+                        occ.push(vec![false; cols]);
                     }
-                    let mut col_x = inner_x;
-                    let mut max_bottom_y = row_start_y;
-                    for (col_idx, item) in row_items.iter().enumerate() {
-                        grid_pos += 1;
-                        let mut item_ctx = next_ctx.clone();
-                        item_ctx.current_child_pos = grid_pos;
-                        item_ctx.current_sibling_count = grid_sibs;
-                        let cw = col_widths[col_idx].min(inner_w).max(24);
-                        let mut col_y = row_start_y;
-                        let mut col_inline_x = col_x;
-                        let mut col_inline_h = 0;
-                        layout_node(
-                            item,
-                            &item_ctx,
-                            rules,
-                            image_sizes,
-                            col_x,
-                            cw,
-                            &mut col_y,
-                            &mut col_inline_x,
-                            &mut col_inline_h,
-                            boxes,
-                        );
-                        if col_inline_x > col_x {
-                            col_y += col_inline_h + 6;
-                        }
-                        if col_y > max_bottom_y {
-                            max_bottom_y = col_y;
-                        }
-                        col_x += cw + gap;
+                };
+                let can_place = |occ: &[Vec<bool>], r: usize, c: usize, rs: usize, cs: usize| -> bool {
+                    if c + cs > occ[0].len() {
+                        return false;
                     }
-                    row_start_y = max_bottom_y;
+                    for row_vec in occ.iter().skip(r).take(rs) {
+                        if row_vec[c..c + cs].iter().any(|&used| used) {
+                            return false;
+                        }
+                    }
+                    true
+                };
+
+                for (pos_idx, item) in flex_items.iter().enumerate() {
+                    let i_tag = match &item.node_type {
+                        NodeType::Element(t) => t.clone(),
+                        _ => "div".to_string(),
+                    };
+                    let i_own = extract_own_attrs(item);
+                    let i_style = resolve_element_style(
+                        &i_tag,
+                        i_own.id.as_deref(),
+                        &i_own.classes,
+                        &i_own.attrs,
+                        &next_ctx.ancestors,
+                        &i_own.inline_decls,
+                        rules,
+                        ctx.viewport_width,
+                        &next_ctx.inherited_css_vars,
+                    );
+                    let (col_start_opt, raw_cs) = parse_grid_span(i_style.grid_column.as_deref());
+                    let (row_start_opt, rs) = parse_grid_span(i_style.grid_row.as_deref());
+                    let cs = raw_cs.clamp(1, col_count);
+
+                    let (placed_r, placed_c) = if let Some(cs_1) = col_start_opt {
+                        let c = (cs_1 - 1).min(col_count - cs);
+                        let mut r = row_start_opt.map_or(0, |v| v - 1);
+                        loop {
+                            ensure_rows(&mut occupied, r + rs, col_count);
+                            if can_place(&occupied, r, c, rs, cs) {
+                                break (r, c);
+                            }
+                            r += 1;
+                        }
+                    } else if let Some(rs_1) = row_start_opt {
+                        let mut r = rs_1 - 1;
+                        'row_search: loop {
+                            ensure_rows(&mut occupied, r + rs, col_count);
+                            for c in 0..=col_count - cs {
+                                if can_place(&occupied, r, c, rs, cs) {
+                                    break 'row_search (r, c);
+                                }
+                            }
+                            r += 1;
+                        }
+                    } else {
+                        let (mut r, mut c) = (cursor_r, cursor_c);
+                        let found = 'auto_search: loop {
+                            ensure_rows(&mut occupied, r + rs, col_count);
+                            while c + cs <= col_count {
+                                if can_place(&occupied, r, c, rs, cs) {
+                                    break 'auto_search (r, c);
+                                }
+                                c += 1;
+                            }
+                            r += 1;
+                            c = 0;
+                        };
+                        cursor_r = found.0;
+                        cursor_c = found.1 + cs;
+                        if cursor_c >= col_count {
+                            cursor_r += 1;
+                            cursor_c = 0;
+                        }
+                        found
+                    };
+
+                    ensure_rows(&mut occupied, placed_r + rs, col_count);
+                    for row_vec in occupied.iter_mut().skip(placed_r).take(rs) {
+                        for cell in &mut row_vec[placed_c..placed_c + cs] {
+                            *cell = true;
+                        }
+                    }
+                    placements.push(GridPlacement {
+                        item,
+                        pos_idx: pos_idx + 1,
+                        row: placed_r,
+                        col: placed_c,
+                        row_span: rs,
+                        col_span: cs,
+                    });
                 }
 
+                placements.sort_by_key(|p| (p.row, p.col));
+                let total_rows = placements.iter().map(|p| p.row + p.row_span).max().unwrap_or(1);
+                let mut row_top_y = vec![grid_start_y; total_rows];
+                let mut row_bot_y = vec![grid_start_y; total_rows];
+                let mut multi_row_boxes: Vec<(usize, usize, usize, usize)> = Vec::new();
+                let mut last_row = 0usize;
+
+                for p in &placements {
+                    if p.row > last_row {
+                        for r in (last_row + 1)..=p.row {
+                            row_top_y[r] = row_top_y[r].max(row_bot_y[r - 1] + gap);
+                            row_bot_y[r] = row_bot_y[r].max(row_top_y[r]);
+                        }
+                        last_row = p.row;
+                    }
+                    let col_x = col_x_starts[p.col];
+                    let span_w: u32 = col_widths[p.col..p.col + p.col_span]
+                        .iter()
+                        .sum::<u32>()
+                        + gap.saturating_mul((p.col_span - 1) as u32);
+                    let cw = span_w.min(inner_w).max(24);
+                    let mut item_ctx = next_ctx.clone();
+                    item_ctx.current_child_pos = p.pos_idx;
+                    item_ctx.current_sibling_count = grid_sibs;
+                    let mut col_y = row_top_y[p.row];
+                    let mut col_inline_x = col_x;
+                    let mut col_inline_h = 0;
+                    let before = boxes.len();
+                    layout_node(
+                        p.item,
+                        &item_ctx,
+                        rules,
+                        image_sizes,
+                        col_x,
+                        cw,
+                        &mut col_y,
+                        &mut col_inline_x,
+                        &mut col_inline_h,
+                        boxes,
+                    );
+                    if col_inline_x > col_x {
+                        col_y += col_inline_h + 6;
+                    }
+                    let after = boxes.len();
+                    let actual_bottom = boxes[before..after]
+                        .iter()
+                        .map(|b| b.y + b.height)
+                        .max()
+                        .unwrap_or(col_y);
+                    let end_r = p.row + p.row_span - 1;
+                    row_bot_y[end_r] = row_bot_y[end_r].max(actual_bottom);
+                    if p.row_span > 1 && before < after {
+                        multi_row_boxes.push((p.row, end_r, before, after));
+                    }
+                }
+
+                for r in 1..total_rows {
+                    row_top_y[r] = row_top_y[r].max(row_bot_y[r - 1] + gap);
+                    row_bot_y[r] = row_bot_y[r].max(row_top_y[r]);
+                }
+                for (r_st, r_en, b_st, b_en) in multi_row_boxes {
+                    let target_h = row_bot_y[r_en].saturating_sub(row_top_y[r_st]);
+                    if b_st < b_en {
+                        let first = &mut boxes[b_st];
+                        if first.bg_color.is_some() || first.border_color.is_some() {
+                            first.height = first.height.max(target_h);
+                        }
+                    }
+                }
+                let row_start_y = row_bot_y.into_iter().max().unwrap_or(grid_start_y);
+
                 if let Some((ci, box_start_y)) = container_idx {
-                    let mut total_h = (row_start_y + pad_b)
+                    let natural_h = (row_start_y + pad_b)
                         .saturating_sub(box_start_y)
                         .max(pad_t + pad_b + 16);
+                    let mut total_h = natural_h;
                     if let Some(mh_spec) = own_style.min_height {
                         total_h = total_h.max(mh_spec.resolve(anchor.3).max(pad_t + pad_b + 12));
                     }
+                    if let Some(h_spec) = own_style.height {
+                        total_h = h_spec.resolve(anchor.3).max(pad_t + pad_b + 12);
+                    }
+                    if let Some(mh_spec) = own_style.max_height {
+                        total_h = total_h.min(mh_spec.resolve(anchor.3).max(pad_t + pad_b + 12));
+                    }
                     boxes[ci].height = total_h;
+                    finalize_container_overflow(
+                        boxes,
+                        Some(ci),
+                        grid_child_start,
+                        flow_base_x,
+                        box_start_y,
+                        box_avail_w,
+                        natural_h,
+                        total_h,
+                        own_style.overflow,
+                        own_id_for_scroll,
+                        &ctx.scroll_offsets,
+                    );
                     *flow_y = box_start_y + total_h + own_style.margin_bottom.max(12);
                 } else {
                     *flow_y = row_start_y + own_style.margin;
@@ -3540,6 +3870,11 @@ fn layout_node(
                     has_explicit_h: bool,
                     explicit_floor_h: u32,
                     tag: String,
+                    flex_grow: f32,
+                    flex_shrink: f32,
+                    flex_basis: Option<SizeSpec>,
+                    box_sizing_border_box: bool,
+                    pad_x: u32,
                 }
                 let item_meta: Vec<FlexItemMeta> = flex_items
                     .iter()
@@ -3560,12 +3895,13 @@ fn layout_node(
                             ctx.viewport_width,
                             &next_ctx.inherited_css_vars,
                         );
+                        let pad_x = c_style.padding_left + c_style.padding_right;
                         let explicit_w = if let Some(w_spec) = c_style.width {
                             let resolved = w_spec.resolve(if is_col { inner_w } else { usable_w });
                             let outer = if c_style.box_sizing_border_box {
                                 resolved
                             } else {
-                                resolved + c_style.padding_left + c_style.padding_right
+                                resolved + pad_x
                             }
                             .clamp(24, inner_w.max(24));
                             fixed_sum += outer;
@@ -3574,9 +3910,7 @@ fn layout_node(
                             flex_count += 1;
                             None
                         };
-                        let intrinsic_w = (estimate_inline_flex_item_w(item, c_style.font_size)
-                            + c_style.padding_left
-                            + c_style.padding_right)
+                        let intrinsic_w = (estimate_inline_flex_item_w(item, c_style.font_size) + pad_x)
                             .clamp(24, inner_w.max(24));
                         let pad_v = c_style.padding_top + c_style.padding_bottom + 12;
                         let explicit_floor_h = c_style
@@ -3590,6 +3924,11 @@ fn layout_node(
                             has_explicit_h: c_style.height.is_some(),
                             explicit_floor_h,
                             tag: c_tag,
+                            flex_grow: c_style.flex_grow,
+                            flex_shrink: c_style.flex_shrink,
+                            flex_basis: c_style.flex_basis,
+                            box_sizing_border_box: c_style.box_sizing_border_box,
+                            pad_x,
                         }
                     })
                     .collect();
@@ -3692,7 +4031,26 @@ fn layout_node(
                     if let Some(th) = target_outer_h {
                         let target_inner_h = th.saturating_sub(pad_t + pad_b);
                         let free_h = target_inner_h.saturating_sub(sum_h + min_gaps);
-                        if free_h > 0 && justify != "flex-start" {
+                        let sum_grow: f32 = item_meta.iter().map(|m| m.flex_grow).sum();
+                        if free_h > 0 && sum_grow > 0.0 {
+                            let mut acc_dy = 0i32;
+                            for (idx, p) in placed_cols.iter().enumerate() {
+                                if acc_dy != 0 {
+                                    for b in &mut boxes[p.start..p.end] {
+                                        b.y = ((b.y as i32) + acc_dy).max(0) as u32;
+                                    }
+                                }
+                                let g = item_meta[idx].flex_grow;
+                                if g > 0.0 {
+                                    let add_h = ((free_h as f32) * (g / sum_grow)).round() as u32;
+                                    if add_h > 0 && p.start < p.end {
+                                        boxes[p.start].height = boxes[p.start].height.max(p.height) + add_h;
+                                        acc_dy += add_h as i32;
+                                        cur_y += add_h;
+                                    }
+                                }
+                            }
+                        } else if free_h > 0 && justify != "flex-start" {
                             let (start_off_y, step_gap_y) =
                                 flex_distribute_offsets(justify, count, free_h, gap);
                             let mut target_y = start_y + start_off_y;
@@ -3714,15 +4072,36 @@ fn layout_node(
                     }
                     cur_y
                 } else {
+                    let any_flex_sizing = item_meta.iter().any(|m| {
+                        m.flex_grow > 0.0 || m.flex_shrink != 1.0 || m.flex_basis.is_some()
+                    });
                     let flex_col_w = if flex_count > 0 && fixed_sum > 0 && fixed_sum < usable_w {
                         (usable_w - fixed_sum) / flex_count
                     } else {
                         usable_w / count
                     };
-                    let item_slot_w: Vec<u32> = item_meta
+                    let resolve_item_base_w = |m: &FlexItemMeta| -> u32 {
+                        if let Some(b_spec) = m.flex_basis {
+                            let r = b_spec.resolve(usable_w);
+                            if r == 0 {
+                                0
+                            } else if m.box_sizing_border_box {
+                                r
+                            } else {
+                                r + m.pad_x
+                            }
+                        } else if let Some(ew) = m.explicit_w {
+                            ew
+                        } else {
+                            m.intrinsic_w
+                        }
+                    };
+                    let mut item_slot_w: Vec<u32> = item_meta
                         .iter()
                         .map(|m| {
-                            if is_wrap {
+                            if any_flex_sizing {
+                                resolve_item_base_w(m).clamp(24, inner_w.max(24))
+                            } else if is_wrap {
                                 m.explicit_w.unwrap_or(m.intrinsic_w).clamp(24, inner_w.max(24))
                             } else if justify != "flex-start" {
                                 if let Some(ew) = m.explicit_w {
@@ -3740,6 +4119,34 @@ fn layout_node(
                             .max(24)
                         })
                         .collect();
+                    if any_flex_sizing && !is_wrap {
+                        let base_vals: Vec<u32> = item_meta.iter().map(resolve_item_base_w).collect();
+                        let sum_base: u32 = base_vals.iter().sum();
+                        if sum_base <= usable_w {
+                            let sum_grow: f32 = item_meta.iter().map(|m| m.flex_grow).sum();
+                            if sum_grow > 0.0 {
+                                let extra = (usable_w - sum_base) as f32;
+                                for (idx, m) in item_meta.iter().enumerate() {
+                                    let grown = base_vals[idx] as f32 + extra * (m.flex_grow / sum_grow);
+                                    item_slot_w[idx] = (grown.round() as u32).clamp(24, inner_w.max(24));
+                                }
+                            }
+                        } else {
+                            let overflow = (sum_base - usable_w) as f32;
+                            let denom: f32 = item_meta
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, m)| (base_vals[idx].max(24) as f32) * m.flex_shrink)
+                                .sum();
+                            if denom > 0.0 {
+                                for (idx, m) in item_meta.iter().enumerate() {
+                                    let w = base_vals[idx].max(24) as f32;
+                                    let cut = overflow * ((w * m.flex_shrink) / denom);
+                                    item_slot_w[idx] = ((w - cut).round().max(24.0) as u32).min(inner_w.max(24));
+                                }
+                            }
+                        }
+                    }
 
                     let mut flex_lines: Vec<Vec<(usize, u32)>> = Vec::new();
                     if is_wrap {
@@ -3804,6 +4211,8 @@ fn layout_node(
                                 .saturating_sub(cur_line_y)
                                 .max(item_meta[idx].explicit_floor_h);
                             let actual_w = if item_meta[idx].explicit_w.is_some()
+                                || item_meta[idx].flex_grow > 0.0
+                                || item_meta[idx].flex_basis.is_some()
                                 || (!is_wrap && justify == "flex-start")
                             {
                                 cw
@@ -4112,6 +4521,15 @@ fn layout_node(
                     if !b.is_fixed && b.sticky_top.is_none() {
                         let offset = b.y.saturating_sub(origin_y) as i32;
                         b.sticky_top = Some(base_sticky + offset);
+                    }
+                }
+            }
+
+            if let Some(root_z) = ctx.stack_root_z {
+                let local_z = next_ctx.stack_local_z;
+                for b in &mut boxes[elem_box_start..] {
+                    if b.z_ctx.is_none() {
+                        b.z_ctx = Some((root_z, local_z));
                     }
                 }
             }
@@ -6049,5 +6467,105 @@ mod tests {
             compute_layout_with_images_and_scrolls(&dom, &rules, 800, &empty_imgs, &scrolls);
         assert!(!scrolled.iter().any(|b| b.text == "Satir1"));
         assert!(scrolled.iter().any(|b| b.text == "Satir5"));
+    }
+
+    #[test]
+    fn test_v047_flex_grow_shrink_grid_span_ve_stacking_context() {
+        let css = concat!(
+            "body { margin: 0; padding: 0; }",
+            ".grow-row { display: flex; width: 600px; }",
+            ".g1 { flex: 1; }",
+            ".g2 { flex: 2; }",
+            ".shrink-row { display: flex; width: 220px; }",
+            ".s1 { width: 180px; flex-shrink: 1; }",
+            ".s2 { width: 180px; flex-shrink: 1; }",
+            ".col-flex { display: flex; flex-direction: column; width: 200px; height: 240px; }",
+            ".cf-top { height: 40px; }",
+            ".cf-grow { flex-grow: 1; }",
+            ".grid-s { display: grid; grid-template-columns: repeat(3, 1fr); width: 320px; gap: 10px; }",
+            ".span2 { grid-column: span 2; }",
+            ".row2 { grid-row: span 2; background-color: #dbeafe; }",
+            ".ctx-a { position: relative; z-index: 10; }",
+            ".ctx-a-kid { position: relative; z-index: 999; }",
+            ".ctx-b { position: relative; z-index: 20; }",
+            ".ctx-b-kid { position: relative; z-index: 1; }",
+        );
+        let html = concat!(
+            "<body>",
+            "<div class=\"grow-row\"><div class=\"g1\">Buyu1</div><div class=\"g2\">Buyu2</div></div>",
+            "<div class=\"shrink-row\"><div class=\"s1\">Daral1</div><div class=\"s2\">Daral2</div></div>",
+            "<div class=\"col-flex\"><div class=\"cf-top\">SabitUst</div><div class=\"cf-grow\">DikeyBuyu</div></div>",
+            "<div class=\"grid-s\">",
+            "  <div class=\"span2\">Genis2</div>",
+            "  <div class=\"row2\">Uzun2</div>",
+            "  <div style=\"height: 40px;\">HucreA</div>",
+            "  <div style=\"height: 40px;\">HucreB</div>",
+            "</div>",
+            "<div class=\"ctx-a\"><div class=\"ctx-a-kid\">AltUst</div></div>",
+            "<div class=\"ctx-b\"><div class=\"ctx-b-kid\">UstAlt</div></div>",
+            "</body>"
+        );
+        let dom = parse_html(html);
+        let rules = parse_css(css);
+        let boxes = compute_layout_with_images_and_scrolls(
+            &dom,
+            &rules,
+            800,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+        );
+
+        let b1 = boxes.iter().find(|b| b.text == "Buyu1").unwrap();
+        let b2 = boxes.iter().find(|b| b.text == "Buyu2").unwrap();
+        assert!(
+            b2.width >= b1.width + 120,
+            "flex: 2 kutusu flex: 1 kutusundan belirgin genis olmali (b1={}, b2={})",
+            b1.width,
+            b2.width
+        );
+
+        let s1 = boxes.iter().find(|b| b.text == "Daral1").unwrap();
+        let s2 = boxes.iter().find(|b| b.text == "Daral2").unwrap();
+        assert!(
+            s1.width + s2.width <= 224,
+            "flex-shrink 220px konteynere sigmali (s1={}, s2={})",
+            s1.width,
+            s2.width
+        );
+
+        let cf_grow = boxes.iter().find(|b| b.text == "DikeyBuyu").unwrap();
+        assert!(
+            cf_grow.height >= 160,
+            "sutun flex-grow kalan dikey boslugu doldurmali (h={})",
+            cf_grow.height
+        );
+
+        let g_wide = boxes.iter().find(|b| b.text == "Genis2").unwrap();
+        let g_tall = boxes.iter().find(|b| b.bg_color.as_deref() == Some("#dbeafe")).unwrap();
+        let hucre_a = boxes.iter().find(|b| b.text == "HucreA").unwrap();
+        assert!(
+            g_wide.width >= 190,
+            "grid-column: span 2 iki sutunu kapsamali (w={})",
+            g_wide.width
+        );
+        assert!(
+            g_tall.x >= g_wide.x + g_wide.width,
+            "span 2 sonrasinda 3. sutuna yerlesmeli"
+        );
+        assert!(
+            g_tall.height >= 60,
+            "grid-row: span 2 iki satiri kapsamali (h={})",
+            g_tall.height
+        );
+        assert!(
+            hucre_a.y > g_wide.y && hucre_a.x < g_tall.x,
+            "HucreA 2. satirin 1. sutununa yerlesmeli"
+        );
+
+        let a_kid = boxes.iter().find(|b| b.text == "AltUst").unwrap();
+        let b_kid = boxes.iter().find(|b| b.text == "UstAlt").unwrap();
+        assert_eq!(a_kid.z_ctx, Some((10, 999)));
+        assert_eq!(b_kid.z_ctx, Some((20, 1)));
+        assert!(a_kid.z_ctx < b_kid.z_ctx);
     }
 }

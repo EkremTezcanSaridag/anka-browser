@@ -262,23 +262,115 @@ impl DomNode {
             return;
         }
         if self.matches_simple_selector(sel) {
-            if let Some(id) = self.get_attribute("id").filter(|v| !v.trim().is_empty()) {
-                out.push(id.trim().to_string());
-            } else if let Some(qref) = self
-                .get_attribute("data-anka-qsa")
-                .filter(|v| !v.trim().is_empty())
-            {
-                out.push(format!("qsa:{qref}"));
-            } else {
-                *counter += 1;
-                let qid = format!("_qsa_{counter}");
-                self.set_attribute("data-anka-qsa", &qid);
-                out.push(format!("qsa:{qid}"));
-            }
+            out.push(self.ensure_element_ref(counter));
         }
         for child in &mut self.children {
             child.collect_selector_refs(sel, counter, out);
         }
+    }
+
+    /// Bu element düğümü için kararlı JS referansı (`id`, `created:...` veya `qsa:...`) döndürür; yoksa atar.
+    pub fn ensure_element_ref(&mut self, counter: &mut usize) -> String {
+        if let Some(id) = self.get_attribute("id").filter(|v| !v.trim().is_empty()) {
+            return id.trim().to_string();
+        }
+        if let Some(uid) = self
+            .get_attribute("data-anka-ref")
+            .filter(|v| !v.trim().is_empty())
+        {
+            return format!("created:{uid}");
+        }
+        if let Some(qref) = self
+            .get_attribute("data-anka-qsa")
+            .filter(|v| !v.trim().is_empty())
+        {
+            return format!("qsa:{qref}");
+        }
+        *counter += 1;
+        let qid = format!("_qsa_{counter}");
+        self.set_attribute("data-anka-qsa", &qid);
+        format!("qsa:{qid}")
+    }
+
+    /// Düğümün sığ veya derin (`deep`) taze bir kopyasını üretir; iç takip kimliklerini yeniler.
+    pub fn clone_subtree_fresh(&self, deep: bool, uid_alloc: &mut usize) -> DomNode {
+        let mut cloned_attrs = Vec::with_capacity(self.attributes.len());
+        let mut had_created_ref = false;
+        for (k, v) in &self.attributes {
+            if k == "data-anka-qsa" {
+                continue;
+            }
+            if k == "data-anka-ref" {
+                *uid_alloc += 1;
+                cloned_attrs.push((k.clone(), format!("__anka_c_{uid_alloc}")));
+                had_created_ref = true;
+            } else {
+                cloned_attrs.push((k.clone(), v.clone()));
+            }
+        }
+        if !had_created_ref && matches!(self.node_type, NodeType::Element(_)) {
+            *uid_alloc += 1;
+            cloned_attrs.push(("data-anka-ref".to_string(), format!("__anka_c_{uid_alloc}")));
+        }
+        let cloned_children = if deep {
+            self.children
+                .iter()
+                .map(|c| c.clone_subtree_fresh(true, uid_alloc))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        DomNode {
+            node_type: self.node_type.clone(),
+            attributes: cloned_attrs,
+            children: cloned_children,
+        }
+    }
+
+    /// `target_id` öğesinin ileri (`nextElementSibling`) veya geri (`previousElementSibling`) kardeşini bulur.
+    pub fn sibling_ref(
+        &mut self,
+        target_id: &str,
+        forward: bool,
+        counter: &mut usize,
+    ) -> Option<String> {
+        if let Some(idx) = self.children.iter().position(|c| c.matches_target(target_id)) {
+            let sibling_opt = if forward {
+                self.children[(idx + 1)..]
+                    .iter_mut()
+                    .find(|c| matches!(c.node_type, NodeType::Element(_)))
+            } else {
+                self.children[..idx]
+                    .iter_mut()
+                    .rev()
+                    .find(|c| matches!(c.node_type, NodeType::Element(_)))
+            };
+            return sibling_opt.map(|sib| sib.ensure_element_ref(counter));
+        }
+        for child in &mut self.children {
+            if let Some(found) = child.sibling_ref(target_id, forward, counter) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// `target_id` öğesinin ebeveyn element referansını (`parentElement` / `parentNode`) döndürür.
+    pub fn parent_ref(&mut self, target_id: &str, counter: &mut usize) -> Option<String> {
+        if self.children.iter().any(|c| c.matches_target(target_id)) {
+            if let NodeType::Element(ref tag) = self.node_type
+                && !matches!(tag.as_str(), "document" | "#document")
+            {
+                return Some(self.ensure_element_ref(counter));
+            }
+            return None;
+        }
+        for child in &mut self.children {
+            if let Some(found) = child.parent_ref(target_id, counter) {
+                return Some(found);
+            }
+        }
+        None
     }
 
     /// Bir DOM düğümünün `anka-js` referans dizesiyle (`id`, `created:...`, `qsa:...`, `qs:...`) eşleşip eşleşmediğini kontrol eder.

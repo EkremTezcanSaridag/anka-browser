@@ -1290,9 +1290,9 @@ fn blend_with_white(c: RgbColor, opacity_pct: u8) -> RgbColor {
 /// ekranın doğrudan boyayabileceği RGB renkli çizim emirlerine (`PaintCommand`) dönüştürür.
 pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
     let mut ordered: Vec<&LayoutBox> = boxes.iter().collect();
-    // `sort_by_key` kararlı (stable) olduğu için aynı katmandaki DOM sırası bozulmaz,
-    // yüksek `z-index` değerine sahip öğeler en üstte çizilir.
-    ordered.sort_by_key(|b| b.z_index);
+    // `sort_by_key` kararlı (stable) olduğu için aynı katmandaki DOM sırası bozulmaz;
+    // iç içe yığınlama bağlamı (`z_ctx = Some((root_z, local_z))`) dış komşuların üstüne taşmaz.
+    ordered.sort_by_key(|b| b.z_ctx.unwrap_or((b.z_index, 0)));
 
     let mut commands = Vec::with_capacity(ordered.len());
 
@@ -1761,5 +1761,37 @@ mod tests {
         assert_eq!(effective_draw_y(&cmds[1], 300), 24);
         assert_eq!(effective_draw_y(&cmds[0], 50), 150);
         assert_eq!(effective_draw_y(&cmds[0], 250), 12);
+    }
+
+    #[test]
+    fn test_v047_stacking_context_siralama() {
+        let b_20_1 = LayoutBox {
+            tag: "div".to_string(),
+            text: "S20_1".to_string(),
+            width: 40,
+            height: 20,
+            z_index: 1,
+            z_ctx: Some((20, 1)),
+            ..LayoutBox::default()
+        };
+
+        let mut b_15_0 = b_20_1.clone();
+        b_15_0.text = "S15_0".to_string();
+        b_15_0.z_index = 0;
+        b_15_0.z_ctx = Some((15, 0));
+
+        let mut b_15_neg = b_20_1.clone();
+        b_15_neg.text = "S15_neg1".to_string();
+        b_15_neg.z_index = -1;
+        b_15_neg.z_ctx = Some((15, -1));
+
+        let mut b_10_999 = b_20_1.clone();
+        b_10_999.text = "S10_999".to_string();
+        b_10_999.z_index = 999;
+        b_10_999.z_ctx = Some((10, 999));
+
+        let cmds = build_display_list(&[b_20_1, b_15_0, b_15_neg, b_10_999]);
+        let sira: Vec<&str> = cmds.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(sira, vec!["S10_999", "S15_neg1", "S15_0", "S20_1"]);
     }
 }
