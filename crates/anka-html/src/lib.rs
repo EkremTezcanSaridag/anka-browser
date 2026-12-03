@@ -281,44 +281,71 @@ impl DomNode {
         }
     }
 
-    /// Belirli özelliğe sahip ilk eşleşen alt düğümü DOM ağacından siler (`element.remove()`).
-    pub fn remove_by_attr(&mut self, attr_name: &str, attr_val: &str) -> bool {
+    /// Bir DOM düğümünün `anka-js` referans dizesiyle (`id`, `created:...`, `qsa:...`, `qs:...`) eşleşip eşleşmediğini kontrol eder.
+    pub fn matches_target(&self, target_id: &str) -> bool {
+        if !matches!(self.node_type, NodeType::Element(_)) {
+            return false;
+        }
+        if let Some(uid) = target_id.strip_prefix("created:") {
+            self.get_attribute("data-anka-ref")
+                .is_some_and(|v| v.trim() == uid)
+        } else if let Some(qref) = target_id.strip_prefix("qsa:") {
+            self.get_attribute("data-anka-qsa")
+                .is_some_and(|v| v.trim() == qref)
+        } else if let Some(sel) = target_id.strip_prefix("qs:") {
+            self.matches_simple_selector(sel.trim())
+        } else {
+            self.get_attribute("id")
+                .is_some_and(|v| v.trim() == target_id)
+        }
+    }
+
+    /// Belirli özelliğe sahip ilk eşleşen alt düğümü DOM ağacından çıkarıp döndürür.
+    pub fn take_by_attr(&mut self, attr_name: &str, attr_val: &str) -> Option<DomNode> {
         if let Some(idx) = self.children.iter().position(|c| {
             matches!(c.node_type, NodeType::Element(_))
                 && c.get_attribute(attr_name)
                     .is_some_and(|v| v.trim() == attr_val)
         }) {
-            self.children.remove(idx);
-            return true;
+            return Some(self.children.remove(idx));
         }
         for child in &mut self.children {
-            if child.remove_by_attr(attr_name, attr_val) {
-                return true;
+            if let Some(taken) = child.take_by_attr(attr_name, attr_val) {
+                return Some(taken);
             }
         }
-        false
+        None
     }
 
-    /// Basit CSS seçiciyle eşleşen ilk alt düğümü DOM ağacından siler (`element.remove()`).
-    pub fn remove_by_selector(&mut self, selector: &str) -> bool {
+    /// Belirli özelliğe sahip ilk eşleşen alt düğümü DOM ağacından siler (`element.remove()`).
+    pub fn remove_by_attr(&mut self, attr_name: &str, attr_val: &str) -> bool {
+        self.take_by_attr(attr_name, attr_val).is_some()
+    }
+
+    /// Basit CSS seçiciyle eşleşen ilk alt düğümü DOM ağacından çıkarıp döndürür.
+    pub fn take_by_selector(&mut self, selector: &str) -> Option<DomNode> {
         let sel = selector.trim();
         if sel.is_empty() {
-            return false;
+            return None;
         }
         if let Some(idx) = self
             .children
             .iter()
             .position(|c| c.matches_simple_selector(sel))
         {
-            self.children.remove(idx);
-            return true;
+            return Some(self.children.remove(idx));
         }
         for child in &mut self.children {
-            if child.remove_by_selector(sel) {
-                return true;
+            if let Some(taken) = child.take_by_selector(sel) {
+                return Some(taken);
             }
         }
-        false
+        None
+    }
+
+    /// Basit CSS seçiciyle eşleşen ilk alt düğümü DOM ağacından siler (`element.remove()`).
+    pub fn remove_by_selector(&mut self, selector: &str) -> bool {
+        self.take_by_selector(selector).is_some()
     }
 }
 

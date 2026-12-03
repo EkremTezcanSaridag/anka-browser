@@ -1176,6 +1176,9 @@ pub struct PaintCommand {
     pub border_sides: u8,
     pub has_onkey: bool,
     pub has_onsubmit: bool,
+    pub scroll_key: Option<String>,
+    pub scroll_max_y: u32,
+    pub scroll_offset_y: u32,
 }
 
 /// `is_fixed` ve `sticky_top` konumlandırmasını dikkate alarak çizim Y koordinatını hesaplar.
@@ -1380,6 +1383,9 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             border_sides: if border_color.is_some() { b.border_sides } else { 0 },
             has_onkey: b.has_onkey,
             has_onsubmit: b.has_onsubmit,
+            scroll_key: b.scroll_key.clone(),
+            scroll_max_y: b.scroll_max_y,
+            scroll_offset_y: b.scroll_offset_y,
         });
     }
 
@@ -1437,6 +1443,7 @@ mod tests {
                 border_sides: 0,
                 has_onkey: false,
                 has_onsubmit: false,
+                ..LayoutBox::default()
             },
             LayoutBox {
                 tag: "h1".to_string(),
@@ -1482,6 +1489,7 @@ mod tests {
                 border_sides: 15,
                 has_onkey: false,
                 has_onsubmit: false,
+                ..LayoutBox::default()
             },
         ];
 
@@ -1701,6 +1709,7 @@ mod tests {
                 border_sides: 0,
                 has_onkey: false,
                 has_onsubmit: false,
+                ..LayoutBox::default()
             },
             LayoutBox {
                 tag: "div".to_string(),
@@ -1746,6 +1755,7 @@ mod tests {
                 border_sides: 0,
                 has_onkey: false,
                 has_onsubmit: false,
+                ..LayoutBox::default()
             },
         ]);
         assert_eq!(effective_draw_y(&cmds[1], 300), 24);

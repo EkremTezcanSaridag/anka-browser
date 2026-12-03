@@ -7,7 +7,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::browser_state::{BrowserState, ClickAction};
@@ -50,6 +50,12 @@ const EN_CHANGE: usize = 0x0300;
 const WM_SETFONT: u32 = 0x0030;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_CHAR: u32 = 0x0102;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const EM_SETSEL: u32 = 0x00B1;
+const CF_UNICODETEXT: u32 = 13;
+const GMEM_MOVEABLE: u32 = 0x0002;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_RBUTTONUP: u32 = 0x0205;
@@ -68,6 +74,7 @@ const VK_TAB: usize = 0x09;
 const VK_RETURN: usize = 0x0D;
 const VK_SHIFT: i32 = 0x10;
 const VK_CONTROL: i32 = 0x11;
+const VK_MENU: i32 = 0x12;
 const VK_ESCAPE: usize = 0x1B;
 const VK_PRIOR: usize = 0x21;
 const VK_NEXT: usize = 0x22;
@@ -82,7 +89,9 @@ const VK_NUMPAD0: usize = 0x60;
 const VK_ADD: usize = 0x6B;
 const VK_SUBTRACT: usize = 0x6D;
 const VK_F5: usize = 0x74;
+const VK_F12: usize = 0x7B;
 const VK_OEM_PLUS: usize = 0xBB;
+const VK_OEM_COMMA: usize = 0xBC;
 const VK_OEM_MINUS: usize = 0xBD;
 const PS_SOLID: i32 = 0;
 const NULL_BRUSH: i32 = 5;
@@ -248,6 +257,9 @@ const SRCCOPY: u32 = 0x00CC_0020;
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
+    fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> *mut c_void;
+    fn GlobalLock(hMem: *mut c_void) -> *mut c_void;
+    fn GlobalUnlock(hMem: *mut c_void) -> i32;
 }
 
 #[link(name = "user32")]
@@ -291,6 +303,12 @@ unsafe extern "system" {
     fn SetTimer(hWnd: HWND, nIDEvent: usize, uElapse: u32, lpTimerFunc: *const c_void) -> usize;
     fn KillTimer(hWnd: HWND, uIDEvent: usize) -> i32;
     fn ClientToScreen(hWnd: HWND, lpPoint: *mut POINT) -> i32;
+    fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> i32;
+    fn OpenClipboard(hWndNewOwner: HWND) -> i32;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(uFormat: u32, hMem: *mut c_void) -> *mut c_void;
+    fn GetClipboardData(uFormat: u32) -> *mut c_void;
+    fn CloseClipboard() -> i32;
     fn CreatePopupMenu() -> HMENU;
     fn AppendMenuW(
         hMenu: HMENU,
@@ -333,6 +351,7 @@ unsafe extern "system" {
     ) -> i32;
     fn DeleteObject(ho: HGDIOBJ) -> i32;
     fn SetBkMode(hdc: HDC, mode: i32) -> i32;
+    fn SetBkColor(hdc: HDC, color: u32) -> u32;
     fn SetTextColor(hdc: HDC, color: u32) -> u32;
     fn TextOutW(hdc: HDC, x: i32, y: i32, lpString: *const u16, c: i32) -> i32;
     fn CreateFontW(
@@ -533,6 +552,53 @@ struct PencereDurumu {
 
 static DURUM: Mutex<Option<PencereDurumu>> = Mutex::new(None);
 static SUPPRESS_WIN32_URL_CHANGE: AtomicBool = AtomicBool::new(false);
+static DARK_EDIT_BRUSH: AtomicUsize = AtomicUsize::new(0);
+
+unsafe fn win32_copy_to_clipboard(hwnd: HWND, text: &str) {
+    let utf16 = to_wide(text);
+    let byte_len = utf16.len() * std::mem::size_of::<u16>();
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem.is_null() {
+            return;
+        }
+        let locked = GlobalLock(hmem) as *mut u16;
+        if locked.is_null() {
+            return;
+        }
+        std::ptr::copy_nonoverlapping(utf16.as_ptr(), locked, utf16.len());
+        GlobalUnlock(hmem);
+        if OpenClipboard(hwnd) != 0 {
+            EmptyClipboard();
+            SetClipboardData(CF_UNICODETEXT, hmem);
+            CloseClipboard();
+        }
+    }
+}
+
+unsafe fn win32_read_from_clipboard(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return None;
+        }
+        let mut out = None;
+        let hdata = GetClipboardData(CF_UNICODETEXT);
+        if !hdata.is_null() {
+            let ptr = GlobalLock(hdata) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while len < 1_048_576 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                out = Some(String::from_utf16_lossy(slice));
+                GlobalUnlock(hdata);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -811,6 +877,13 @@ fn pencereyi_yenile(hwnd: HWND, st: &mut PencereDurumu) {
         }
         if st.find_info_label != 0 {
             SetWindowTextW(st.find_info_label as HWND, wide_find_info.as_ptr());
+            InvalidateRect(st.find_info_label as HWND, null(), 1);
+        }
+        if st.url_edit != 0 {
+            InvalidateRect(st.url_edit as HWND, null(), 1);
+        }
+        if st.find_edit != 0 {
+            InvalidateRect(st.find_edit as HWND, null(), 1);
         }
         if st.find_edit != 0 && st.state.is_find_open() {
             let edit_hwnd = st.find_edit as HWND;
@@ -2478,20 +2551,52 @@ unsafe extern "system" fn wnd_proc(
                 right: 900,
                 bottom: 600,
             };
+            let mut pt = POINT {
+                x: (lparam & 0xFFFF) as i16 as i32,
+                y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+            };
             unsafe {
                 GetClientRect(hwnd, &mut rc);
+                ScreenToClient(hwnd, &mut pt);
             }
+            let mut changed = false;
             if let Ok(mut guard) = DURUM.lock()
                 && let Some(st) = guard.as_mut()
             {
-                let visible_h = (rc.bottom - top_canvas_offset(st) - STATUS_HEIGHT).max(200);
-                let zoom_vh = ((visible_h * 100) / st.state.zoom_percent().max(50) as i32).max(200);
-                st.state.scroll_by_clamped(-(delta / 3), zoom_vh);
+                let top_y = top_canvas_offset(st);
+                let visible_h = (rc.bottom - top_y - STATUS_HEIGHT).max(200);
+                changed = st
+                    .state
+                    .scroll_wheel_at(pt.x, pt.y - top_y, -(delta / 3), visible_h);
             }
-            unsafe {
-                InvalidateRect(hwnd, null(), 1);
+            if changed {
+                unsafe {
+                    InvalidateRect(hwnd, null(), 1);
+                }
             }
             0
+        }
+
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+            let is_dark = DURUM
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.state.is_dark_theme()))
+                .unwrap_or(false);
+            if is_dark {
+                let hdc = wparam as HDC;
+                let mut brush = DARK_EDIT_BRUSH.load(Ordering::Relaxed);
+                if brush == 0 {
+                    brush = unsafe { CreateSolidBrush(rgb(15, 23, 42)) } as usize;
+                    DARK_EDIT_BRUSH.store(brush, Ordering::Relaxed);
+                }
+                unsafe {
+                    SetTextColor(hdc, rgb(248, 250, 252));
+                    SetBkColor(hdc, rgb(15, 23, 42));
+                }
+                return brush as LRESULT;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
         WM_PAINT => {
@@ -3165,7 +3270,18 @@ unsafe extern "system" fn wnd_proc(
                                     } else {
                                         typed.to_string()
                                     };
-                                    if is_focused_input {
+                                    if is_focused_input && st.state.is_input_all_selected() {
+                                        let sel_rect = RECT {
+                                            left: box_rect.left + 2,
+                                            top: box_rect.top + 2,
+                                            right: (box_rect.right - 2).max(box_rect.left + 3),
+                                            bottom: (box_rect.bottom - 2).max(box_rect.top + 3),
+                                        };
+                                        let sel_brush = CreateSolidBrush(rgb(219, 234, 254));
+                                        FillRect(hdc, &sel_rect, sel_brush);
+                                        DeleteObject(sel_brush as HGDIOBJ);
+                                        visible
+                                    } else if is_focused_input {
                                         BrowserState::format_focused_with_caret(
                                             &visible,
                                             st.state.input_cursor(),
@@ -3237,6 +3353,43 @@ unsafe extern "system" fn wnd_proc(
                                     );
                                 }
                             }
+
+                            if komut.scroll_max_y > 0
+                                && box_rect.bottom - box_rect.top > 14
+                                && box_rect.right - box_rect.left > 16
+                            {
+                                let track_rect = RECT {
+                                    left: (box_rect.right - 7).max(box_rect.left),
+                                    top: box_rect.top + 2,
+                                    right: (box_rect.right - 2).max(box_rect.left + 1),
+                                    bottom: (box_rect.bottom - 2).max(box_rect.top + 4),
+                                };
+                                let track_brush = CreateSolidBrush(rgb(226, 232, 240));
+                                FillRect(hdc, &track_rect, track_brush);
+                                DeleteObject(track_brush as HGDIOBJ);
+
+                                let track_h = (track_rect.bottom - track_rect.top).max(8);
+                                let box_h_px = (box_rect.bottom - box_rect.top).max(1);
+                                let total_h =
+                                    box_h_px + scale_px(komut.scroll_max_y as i32, zoom).max(1);
+                                let thumb_h = ((box_h_px * track_h) / total_h.max(1))
+                                    .clamp(14, track_h);
+                                let off_px =
+                                    scale_px(komut.scroll_offset_y as i32, zoom).max(0);
+                                let max_px =
+                                    scale_px(komut.scroll_max_y as i32, zoom).max(1);
+                                let thumb_top = track_rect.top
+                                    + (((track_h - thumb_h) * off_px) / max_px).clamp(0, track_h - thumb_h);
+                                let thumb_rect = RECT {
+                                    left: track_rect.left,
+                                    top: thumb_top,
+                                    right: track_rect.right,
+                                    bottom: thumb_top + thumb_h,
+                                };
+                                let thumb_brush = CreateSolidBrush(rgb(100, 116, 139));
+                                FillRect(hdc, &thumb_rect, thumb_brush);
+                                DeleteObject(thumb_brush as HGDIOBJ);
+                            }
                         }
 
                         SelectObject(hdc, old_font);
@@ -3277,6 +3430,24 @@ unsafe extern "system" fn wnd_proc(
                         wide_status.as_ptr(),
                         (wide_status.len() - 1) as i32,
                     );
+                    let (load_txt, load_kind) = st.state.page_load_badge();
+                    let load_color = match load_kind {
+                        "busy" => rgb(37, 99, 235),
+                        "cache" => rgb(180, 83, 9),
+                        "err" => rgb(220, 38, 38),
+                        _ => rgb(22, 163, 74),
+                    };
+                    SetTextColor(hdc, load_color);
+                    let wide_load = to_wide(&load_txt);
+                    let approx_load_w = (load_txt.chars().count() as i32) * 7;
+                    let load_x = (client.right - approx_load_w - 16).max(20);
+                    TextOutW(
+                        hdc,
+                        load_x,
+                        client.bottom - STATUS_HEIGHT + 6,
+                        wide_load.as_ptr(),
+                        (wide_load.len() - 1) as i32,
+                    );
                     SelectObject(hdc, old_font);
                     DeleteObject(status_font as HGDIOBJ);
                 }
@@ -3288,6 +3459,10 @@ unsafe extern "system" fn wnd_proc(
 
         WM_DESTROY => {
             unsafe {
+                let b = DARK_EDIT_BRUSH.swap(0, Ordering::Relaxed);
+                if b != 0 {
+                    DeleteObject(b as HGDIOBJ);
+                }
                 KillTimer(hwnd, ID_TIMER_ASYNC);
                 PostQuitMessage(0);
             }
@@ -3384,6 +3559,16 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_SYSKEYDOWN {
+                let alt = (GetKeyState(VK_MENU) as u16 & 0x8000) != 0;
+                if alt && msg.wParam == VK_LEFT {
+                    SendMessageW(hwnd, WM_COMMAND, ID_BTN_BACK, 0);
+                    continue;
+                } else if alt && msg.wParam == VK_RIGHT {
+                    SendMessageW(hwnd, WM_COMMAND, ID_BTN_FORWARD, 0);
+                    continue;
+                }
+            }
             if msg.message == WM_KEYDOWN {
                 let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
                 let shift = (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
@@ -3402,7 +3587,51 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                     })
                     .unwrap_or((false, false, null_mut(), null_mut()));
 
-                if input_focused && msg.wParam == VK_TAB {
+                if input_focused
+                    && ctrl
+                    && msg.hwnd != url_edit_hwnd
+                    && msg.hwnd != find_edit_hwnd
+                    && matches!(
+                        msg.wParam,
+                        w if w == b'A' as usize
+                            || w == b'C' as usize
+                            || w == b'X' as usize
+                            || w == b'V' as usize
+                    )
+                {
+                    if msg.wParam == b'A' as usize {
+                        if let Ok(mut guard) = DURUM.lock()
+                            && let Some(st) = guard.as_mut()
+                            && st.state.select_all_input()
+                        {
+                            InvalidateRect(hwnd, null(), 1);
+                        }
+                    } else if msg.wParam == b'C' as usize {
+                        let copy_txt = DURUM
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().and_then(|s| s.state.copy_focused_input()));
+                        if let Some(txt) = copy_txt {
+                            win32_copy_to_clipboard(hwnd, &txt);
+                        }
+                    } else if msg.wParam == b'X' as usize {
+                        let cut_txt = DURUM
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.as_mut().and_then(|s| s.state.cut_focused_input()));
+                        if let Some(txt) = cut_txt {
+                            win32_copy_to_clipboard(hwnd, &txt);
+                            InvalidateRect(hwnd, null(), 1);
+                        }
+                    } else if let Some(pasted) = win32_read_from_clipboard(hwnd)
+                        && let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                        && st.state.paste_into_focused_input(&pasted)
+                    {
+                        InvalidateRect(hwnd, null(), 1);
+                    }
+                    continue;
+                } else if input_focused && msg.wParam == VK_TAB {
                     if let Ok(mut guard) = DURUM.lock()
                         && let Some(st) = guard.as_mut()
                         && st.state.focus_next_input(shift)
@@ -3521,9 +3750,16 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                         st.state.blur_input();
                         if st.url_edit != 0 {
                             SetFocus(st.url_edit as HWND);
+                            SendMessageW(st.url_edit as HWND, EM_SETSEL, 0, -1isize);
                         }
                     }
                     InvalidateRect(hwnd, null(), 1);
+                    continue;
+                } else if msg.wParam == VK_F12 {
+                    sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/gelistirici", true);
+                    continue;
+                } else if ctrl && msg.wParam == VK_OEM_COMMA {
+                    sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/ayarlar", true);
                     continue;
                 } else if ctrl && shift && msg.wParam == VK_PRIOR {
                     if let Ok(mut guard) = DURUM.lock()
