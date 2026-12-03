@@ -1013,6 +1013,7 @@ struct LinuxGuiApp {
     sec_badge_label: usize,
     site_info_bar: usize,
     site_info_label: usize,
+    btn_reload: usize,
     btn_bookmark_toggle: usize,
     btn_shield: usize,
     btn_zoom_reset: usize,
@@ -1039,6 +1040,7 @@ static OMNIBOX_SUGGEST_URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static SUPPRESS_URL_SUGGESTIONS: AtomicBool = AtomicBool::new(false);
 static ACTIVE_DARK_THEME: AtomicBool = AtomicBool::new(false);
 static CANVAS_LMB_DOWN: AtomicBool = AtomicBool::new(false);
+static LAST_SYNCED_URL_KEY: Mutex<(usize, String)> = Mutex::new((usize::MAX, String::new()));
 
 fn to_cstr(s: &str) -> CString {
     CString::new(s).unwrap_or_else(|_| CString::new("").unwrap())
@@ -1127,8 +1129,9 @@ fn yukleme_rozetini_yenile(api: &GtkCairoApi, app: &LinuxGuiApp) {
 
 fn arayuzu_guncelle(api: &GtkCairoApi, app: &LinuxGuiApp) {
     let title_c = to_cstr(&app.state.window_title());
-    let url_c = to_cstr(app.state.current_url());
+    let url_c = to_cstr(app.state.display_url());
     let status_c = to_cstr(&app.state.status_message());
+    let reload_c = to_cstr(app.state.reload_button_label());
     let bookmarked = app.state.is_current_bookmarked();
     let bm_label = if bookmarked { "★" } else { "☆" };
     let bm_c = to_cstr(bm_label);
@@ -1160,6 +1163,7 @@ fn arayuzu_guncelle(api: &GtkCairoApi, app: &LinuxGuiApp) {
 
     unsafe {
         (api.gtk_window_set_title)(app.window as *mut GtkWindow, title_c.as_ptr());
+        (api.gtk_button_set_label)(app.btn_reload as *mut GtkButton, reload_c.as_ptr());
         (api.gtk_button_set_label)(app.sec_badge_label as *mut GtkButton, sec_c.as_ptr());
         let sec_w = app.sec_badge_label as *mut GtkWidget;
         set_widget_class(api, sec_w, "anka-sec-safe", sec_kind == "safe");
@@ -1173,10 +1177,25 @@ fn arayuzu_guncelle(api: &GtkCairoApi, app: &LinuxGuiApp) {
         } else {
             (api.gtk_widget_hide)(app.site_info_bar as *mut GtkWidget);
         }
-        SUPPRESS_URL_SUGGESTIONS.store(true, Ordering::SeqCst);
-        (api.gtk_entry_set_text)(app.url_entry as *mut GtkEntry, url_c.as_ptr());
-        SUPPRESS_URL_SUGGESTIONS.store(false, Ordering::SeqCst);
-        (api.gtk_widget_hide)(app.suggest_bar as *mut GtkWidget);
+        let cur_url_key = (app.state.active_tab, app.state.display_url().to_string());
+        let url_changed = LAST_SYNCED_URL_KEY
+            .lock()
+            .ok()
+            .map(|mut prev| {
+                if *prev != cur_url_key {
+                    *prev = cur_url_key;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(true);
+        if url_changed {
+            SUPPRESS_URL_SUGGESTIONS.store(true, Ordering::SeqCst);
+            (api.gtk_entry_set_text)(app.url_entry as *mut GtkEntry, url_c.as_ptr());
+            SUPPRESS_URL_SUGGESTIONS.store(false, Ordering::SeqCst);
+            (api.gtk_widget_hide)(app.suggest_bar as *mut GtkWidget);
+        }
         if let Some(dl_msg) = app.state.download_notice() {
             let dl_c = to_cstr(dl_msg);
             (api.gtk_label_set_text)(app.dl_toast_label as *mut GtkLabel, dl_c.as_ptr());
@@ -1275,11 +1294,7 @@ fn istegi_yukle(hedef: &str, post_body: Option<&str>, gecmise_ekle: bool) {
         if alloc_w > 300 {
             app.state.viewport_width = alloc_w as u32;
         }
-        if let Some(body) = post_body {
-            app.state.submit_post(hedef, body, gecmise_ekle);
-        } else {
-            app.state.navigate(hedef, gecmise_ekle);
-        }
+        let _ = app.state.start_navigate_async(hedef, post_body, gecmise_ekle);
         arayuzu_guncelle(api, app);
     }
 }
@@ -1629,21 +1644,45 @@ unsafe extern "C" fn on_url_entry_changed(widget: *mut GtkWidget, _data: *mut c_
 }
 
 unsafe extern "C" fn on_url_entry_key_press(
-    _widget: *mut GtkWidget,
+    widget: *mut GtkWidget,
     event: *const GdkEvent,
-    _data: *mut c_void,
+    data: *mut c_void,
 ) -> c_int {
     let Some(api) = gtk_api() else { return 0 };
     let mut keyval: u32 = 0;
-    if unsafe { (api.gdk_event_get_keyval)(event, &mut keyval) } != 0
-        && keyval == GDK_KEY_ESCAPE
-        && let Ok(guard) = LINUX_APP.lock()
-        && let Some(app) = guard.as_ref()
+    if unsafe { (api.gdk_event_get_keyval)(event, &mut keyval) } != 0 {
+        if matches!(keyval, GDK_KEY_RETURN | GDK_KEY_KP_ENTER) {
+            unsafe {
+                on_navigate_triggered(widget, data);
+            }
+            return 1;
+        }
+        if keyval == GDK_KEY_ESCAPE
+            && let Ok(guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_ref()
+        {
+            unsafe {
+                (api.gtk_widget_hide)(app.suggest_bar as *mut GtkWidget);
+            }
+            return 1;
+        }
+    }
+    0
+}
+
+unsafe extern "C" fn on_url_entry_focus_in(
+    _widget: *mut GtkWidget,
+    _event: *const GdkEvent,
+    _data: *mut c_void,
+) -> c_int {
+    let Some(api) = gtk_api() else { return 0 };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+        && app.state.blur_input()
     {
         unsafe {
-            (api.gtk_widget_hide)(app.suggest_bar as *mut GtkWidget);
+            (api.gtk_widget_queue_draw)(app.canvas as *mut GtkWidget);
         }
-        return 1;
     }
     0
 }
@@ -1665,7 +1704,9 @@ unsafe extern "C" fn on_dl_toast_open(_widget: *mut GtkWidget, _data: *mut c_voi
         && let Some(app) = guard.as_mut()
     {
         app.state.dismiss_download_notice();
-        app.state.navigate("http://anka.local/indirilenler", true);
+        let _ = app
+            .state
+            .start_navigate_async("http://anka.local/indirilenler", None, true);
         arayuzu_guncelle(api, app);
     }
 }
@@ -1717,10 +1758,13 @@ unsafe extern "C" fn on_shield_toggle_clicked(_widget: *mut GtkWidget, _data: *m
 
 unsafe extern "C" fn on_navigate_triggered(_widget: *mut GtkWidget, _data: *mut c_void) {
     let Some(api) = gtk_api() else { return };
-    let girilen_adres = if let Ok(guard) = LINUX_APP.lock()
-        && let Some(app) = guard.as_ref()
+    let girilen_adres = if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
     {
+        app.state.blur_input();
         unsafe {
+            (api.gtk_widget_hide)(app.suggest_bar as *mut GtkWidget);
+            (api.gtk_widget_grab_focus)(app.canvas as *mut GtkWidget);
             let ptr = (api.gtk_entry_get_text)(app.url_entry as *mut GtkEntry);
             if ptr.is_null() {
                 String::new()
@@ -1741,7 +1785,7 @@ unsafe extern "C" fn on_back_clicked(_widget: *mut GtkWidget, _data: *mut c_void
     let Some(api) = gtk_api() else { return };
     if let Ok(mut guard) = LINUX_APP.lock()
         && let Some(app) = guard.as_mut()
-        && app.state.go_back()
+        && app.state.go_back_async()
     {
         arayuzu_guncelle(api, app);
     }
@@ -1751,7 +1795,7 @@ unsafe extern "C" fn on_forward_clicked(_widget: *mut GtkWidget, _data: *mut c_v
     let Some(api) = gtk_api() else { return };
     if let Ok(mut guard) = LINUX_APP.lock()
         && let Some(app) = guard.as_mut()
-        && app.state.go_forward()
+        && app.state.go_forward_async()
     {
         arayuzu_guncelle(api, app);
     }
@@ -1761,8 +1805,8 @@ unsafe extern "C" fn on_reload_clicked(_widget: *mut GtkWidget, _data: *mut c_vo
     let Some(api) = gtk_api() else { return };
     if let Ok(mut guard) = LINUX_APP.lock()
         && let Some(app) = guard.as_mut()
+        && app.state.reload_or_stop_async()
     {
-        app.state.reload();
         arayuzu_guncelle(api, app);
     }
 }
@@ -1854,9 +1898,9 @@ unsafe extern "C" fn on_ctx_open_new_tab(_widget: *mut GtkWidget, _data: *mut c_
         && let Some(app) = guard.as_mut()
     {
         if app.state.tabs.len() < MAX_TAB_SLOTS {
-            app.state.new_tab(&url);
+            app.state.new_tab_async(&url);
         } else {
-            app.state.navigate(&url, true);
+            let _ = app.state.start_navigate_async(&url, None, true);
         }
         arayuzu_guncelle(api, app);
     }
@@ -2176,7 +2220,7 @@ unsafe extern "C" fn on_async_timer_tick(_data: *mut c_void) -> c_int {
     let Some(api) = gtk_api() else { return 0 };
     if let Ok(mut guard) = LINUX_APP.lock()
         && let Some(app) = guard.as_mut()
-        && app.state.tick_async(200)
+        && app.state.tick_async(100)
     {
         arayuzu_guncelle(api, app);
     }
@@ -2763,7 +2807,7 @@ unsafe extern "C" fn on_window_key_press(
     if alt && keyval == GDK_KEY_LEFT {
         if let Ok(mut guard) = LINUX_APP.lock()
             && let Some(app) = guard.as_mut()
-            && app.state.go_back()
+            && app.state.go_back_async()
         {
             arayuzu_guncelle(api, app);
         }
@@ -2773,7 +2817,7 @@ unsafe extern "C" fn on_window_key_press(
     if alt && keyval == GDK_KEY_RIGHT {
         if let Ok(mut guard) = LINUX_APP.lock()
             && let Some(app) = guard.as_mut()
-            && app.state.go_forward()
+            && app.state.go_forward_async()
         {
             arayuzu_guncelle(api, app);
         }
@@ -2849,8 +2893,8 @@ unsafe extern "C" fn on_window_key_press(
     if keyval == GDK_KEY_F5 || (ctrl && matches!(keyval, 0x0072 | 0x0052)) {
         if let Ok(mut guard) = LINUX_APP.lock()
             && let Some(app) = guard.as_mut()
+            && app.state.reload_or_stop_async()
         {
-            app.state.reload();
             arayuzu_guncelle(api, app);
         }
         return 1;
@@ -3737,6 +3781,57 @@ unsafe extern "C" fn on_canvas_draw(
                 }
             }
             (api.cairo_restore)(cr);
+            if app.state.is_loading() {
+                let tick = app.state.loading_tick() as c_double;
+                (api.cairo_set_source_rgba)(cr, 37.0 / 255.0, 99.0 / 255.0, 235.0 / 255.0, 0.16);
+                (api.cairo_rectangle)(cr, 0.0, 0.0, width, 3.0);
+                (api.cairo_fill)(cr);
+
+                let bar_w = (width * 0.28).clamp(72.0, 240.0);
+                let travel = (width - bar_w).max(0.0);
+                let cycle = ((tick * 0.16) % 2.0) - 1.0;
+                let phase = 1.0 - cycle.abs();
+                (api.cairo_set_source_rgb)(cr, 37.0 / 255.0, 99.0 / 255.0, 235.0 / 255.0);
+                (api.cairo_rectangle)(cr, phase * travel, 0.0, bar_w, 3.0);
+                (api.cairo_fill)(cr);
+
+                let bx = (width - 134.0).max(8.0);
+                let by = 10.0;
+                let bw = 122.0;
+                let bh = 28.0;
+                (api.cairo_set_source_rgba)(cr, 15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.88);
+                cairo_draw_box_path(api, cr, bx, by, bw, bh, 14);
+                (api.cairo_fill)(cr);
+                (api.cairo_set_source_rgba)(cr, 59.0 / 255.0, 130.0 / 255.0, 246.0 / 255.0, 0.85);
+                (api.cairo_set_line_width)(cr, 1.0);
+                cairo_draw_box_path(api, cr, bx, by, bw, bh, 14);
+                (api.cairo_stroke)(cr);
+
+                let spin_angle = tick * 0.65;
+                (api.cairo_set_source_rgb)(cr, 96.0 / 255.0, 165.0 / 255.0, 250.0 / 255.0);
+                (api.cairo_set_line_width)(cr, 2.2);
+                (api.cairo_new_sub_path)(cr);
+                (api.cairo_arc)(cr, bx + 16.0, by + 14.0, 6.5, spin_angle, spin_angle + 4.4);
+                (api.cairo_stroke)(cr);
+
+                (api.cairo_set_source_rgb)(cr, 248.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0);
+                (api.cairo_select_font_face)(
+                    cr,
+                    font_family.as_ptr(),
+                    CAIRO_FONT_SLANT_NORMAL,
+                    CAIRO_FONT_WEIGHT_BOLD,
+                );
+                (api.cairo_set_font_size)(cr, 12.0);
+                let dots = match app.state.loading_tick() % 4 {
+                    0 => "",
+                    1 => ".",
+                    2 => "..",
+                    _ => "...",
+                };
+                let badge_c = to_cstr(&format!("Yukleniyor{dots}"));
+                (api.cairo_move_to)(cr, bx + 28.0, by + 18.5);
+                (api.cairo_show_text)(cr, badge_c.as_ptr());
+            }
         } else {
             (api.cairo_set_source_rgb)(cr, 1.0, 1.0, 1.0);
             (api.cairo_rectangle)(cr, 0.0, 0.0, width, height);
@@ -3969,6 +4064,12 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         );
         connect_signal(
             api,
+            url_entry,
+            "focus-in-event",
+            on_url_entry_focus_in as GCallback,
+        );
+        connect_signal(
+            api,
             btn_bookmark_toggle,
             "clicked",
             on_bookmark_toggle_clicked as GCallback,
@@ -4173,6 +4274,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             sec_badge_label: sec_badge_label as usize,
             site_info_bar: site_info_bar as usize,
             site_info_label: site_info_label as usize,
+            btn_reload: btn_reload as usize,
             btn_bookmark_toggle: btn_bookmark_toggle as usize,
             btn_shield: btn_shield as usize,
             btn_zoom_reset: btn_zoom_reset as usize,
@@ -4197,7 +4299,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             *guard = Some(app);
         }
 
-        (api.gdk_threads_add_timeout)(200, on_async_timer_tick, null_mut());
+        (api.gdk_threads_add_timeout)(100, on_async_timer_tick, null_mut());
         (api.gtk_main)();
         true
     }

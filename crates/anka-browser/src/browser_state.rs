@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::{Mutex, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anka_net::cookies::CookieJar;
@@ -31,6 +32,13 @@ pub enum ClickAction {
     None,
 }
 
+/// Arka planda asenkron yüklenen sayfa görevi (`TabState` sekme kilitlemeden indirir):
+struct PendingNavLoad {
+    clean_url: String,
+    requested_vw: u32,
+    rx: Mutex<mpsc::Receiver<(u64, TabWorkerClient, RenderSnapshot)>>,
+}
+
 /// Tek bir tarayıcı sekmesinin (Tab) bağımsız canlı durumunu tutan veri yapısı:
 /// Her sekme kendi izole `--renderer-worker` işçi sürecine (`worker`) sahiptir!
 pub struct TabState {
@@ -40,6 +48,14 @@ pub struct TabState {
     pub page: RenderSnapshot,
     /// Bu sekmeye ait izole OS alt süreci (Renderer Process) istemcisi
     pub worker: TabWorkerClient,
+    /// Şu an arka planda yüklenmekte olan hedef adres (`None` ise sekme boşta)
+    pub loading_url: Option<String>,
+    /// Animasyonlu yüklenme göstergesi adım sayacı
+    pub loading_tick: u8,
+    /// İptal edilen eski istekleri ayırt eden artan navigasyon kimliği
+    nav_seq: u64,
+    /// Arka plan sayfa yükleme kanalı
+    pending_load: Option<PendingNavLoad>,
     /// Bu sekmenin kendi Geri (`<-`) geçmişi yığını
     pub history: Vec<String>,
     /// Bu sekmenin kendi İleri (`->`) geçmişi yığını
@@ -687,6 +703,10 @@ impl BrowserState {
                 current_url: String::new(),
                 page: RenderSnapshot::empty(),
                 worker: TabWorkerClient::new(!cfg!(test)),
+                loading_url: None,
+                loading_tick: 0,
+                nav_seq: 0,
+                pending_load: None,
                 history: Vec::new(),
                 forward_history: Vec::new(),
                 scroll_y: 0,
@@ -1203,9 +1223,48 @@ impl BrowserState {
         }
     }
 
+    pub fn is_loading(&self) -> bool {
+        self.active().loading_url.is_some()
+    }
+
+    pub fn loading_tick(&self) -> u8 {
+        self.active().loading_tick
+    }
+
+    pub fn loading_spinner_frame(&self) -> &'static str {
+        match self.active().loading_tick % 2 {
+            0 => "⟳",
+            _ => "↻",
+        }
+    }
+
+    pub fn reload_button_label(&self) -> &'static str {
+        if self.is_loading() { "✕" } else { "↻" }
+    }
+
+    pub fn display_url(&self) -> &str {
+        self.active()
+            .loading_url
+            .as_deref()
+            .unwrap_or(self.active().current_url.as_str())
+    }
+
     /// Aktif sekmenin ağ / önbellek / asenkron JS yükleme durumunu kısa rozet ve CSS sınıfıyla döndürür.
     pub fn page_load_badge(&self) -> (String, &'static str) {
-        let p = &self.active().page;
+        let tab = self.active();
+        if tab.loading_url.is_some() {
+            let dots = match tab.loading_tick % 4 {
+                0 => "",
+                1 => ".",
+                2 => "..",
+                _ => "...",
+            };
+            return (
+                format!("{} Yukleniyor{dots}", self.loading_spinner_frame()),
+                "busy",
+            );
+        }
+        let p = &tab.page;
         if p.has_pending_async {
             ("⟳ Isleniyor".to_string(), "busy")
         } else if p.crashed || (p.status_code != 0 && p.status_code >= 400) {
@@ -1405,7 +1464,9 @@ impl BrowserState {
         } else {
             format!("PID:{}", active.page.pid)
         };
-        let tail = if let Some(href) = self.hovered_href() {
+        let tail = if let Some(ref loading_u) = active.loading_url {
+            format!("{} Baglaniyor: {loading_u}", self.loading_spinner_frame())
+        } else if let Some(href) = self.hovered_href() {
             format!("Baglanti -> {href}")
         } else {
             active.page.status_message.clone()
@@ -1431,6 +1492,12 @@ impl BrowserState {
 
     pub fn window_title(&self) -> String {
         let tab_info = format!("[Sekme {}/{}]", self.active_tab + 1, self.tabs.len());
+        if self.active().loading_url.is_some() {
+            return format!(
+                "{} Yukleniyor... {tab_info} — Anka Browser v0.4.7",
+                self.loading_spinner_frame()
+            );
+        }
         match &self.active().page.page_title {
             Some(t) => format!("{t} {tab_info} — Anka Browser v0.4.7"),
             None => format!("Anka Browser v0.4.7 {tab_info} — Telek Engine"),
@@ -1453,7 +1520,7 @@ impl BrowserState {
     /// Anka Kalkan korumasını açıp kapatır ve aktif sekmeyi yeni kurala göre yeniden yükler.
     pub fn toggle_shield(&mut self) -> bool {
         self.shield_enabled = !self.shield_enabled;
-        self.reload();
+        let _ = self.reload_or_stop_async();
         self.shield_enabled
     }
 
@@ -1523,6 +1590,17 @@ impl BrowserState {
         let Some(tab) = self.tabs.get(index) else {
             return format!("Sekme {}", index + 1);
         };
+        if tab.loading_url.is_some() {
+            let spin = if tab.loading_tick % 2 == 0 {
+                "⟳"
+            } else {
+                "↻"
+            };
+            if tab.pinned {
+                return format!("📌 {spin}");
+            }
+            return format!("{spin} Yukleniyor...");
+        }
         let badge = self.tab_favicon_badge(index);
         if tab.pinned {
             return format!("📌 {badge}");
@@ -1564,6 +1642,10 @@ impl BrowserState {
             current_url: String::new(),
             page: RenderSnapshot::empty(),
             worker: TabWorkerClient::new(!cfg!(test)),
+            loading_url: None,
+            loading_tick: 0,
+            nav_seq: 0,
+            pending_load: None,
             history: Vec::new(),
             forward_history: Vec::new(),
             scroll_y: 0,
@@ -1583,6 +1665,37 @@ impl BrowserState {
         });
         self.active_tab = self.tabs.len() - 1;
         self.open_request(initial_address, None, false);
+        self.active_tab
+    }
+
+    pub fn new_tab_async(&mut self, initial_address: &str) -> usize {
+        self.tabs.push(TabState {
+            current_url: String::new(),
+            page: RenderSnapshot::empty(),
+            worker: TabWorkerClient::new(!cfg!(test)),
+            loading_url: None,
+            loading_tick: 0,
+            nav_seq: 0,
+            pending_load: None,
+            history: Vec::new(),
+            forward_history: Vec::new(),
+            scroll_y: 0,
+            focused_input: None,
+            input_values: HashMap::new(),
+            input_cursor: 0,
+            input_sel_anchor: None,
+            input_selected_all: false,
+            pinned: false,
+            zoom_percent: 100,
+            find_open: false,
+            find_query: String::new(),
+            find_matches: Vec::new(),
+            find_active: 0,
+            hovered_cmd: None,
+            hovered_href: None,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        let _ = self.start_navigate_async(initial_address, None, false);
         self.active_tab
     }
 
@@ -2310,10 +2423,10 @@ impl BrowserState {
         )
     }
 
-    fn open_request(&mut self, raw_address: &str, post_body: Option<&str>, push_history: bool) {
+    fn prepare_navigation(&mut self, raw_address: &str, push_history: bool) -> Option<String> {
         let mut clean_url = normalize_address(raw_address);
         if clean_url.is_empty() {
-            return;
+            return None;
         }
         if self.shield_enabled {
             let (cleaned, _) = anka_net::shield::strip_tracking_params(&clean_url);
@@ -2323,7 +2436,7 @@ impl BrowserState {
         let current_url_before = self.active().current_url.clone();
         if push_history && !current_url_before.is_empty() && current_url_before != clean_url {
             let tab = self.active_mut();
-            tab.history.push(current_url_before.clone());
+            tab.history.push(current_url_before);
             tab.forward_history.clear();
         }
 
@@ -2336,6 +2449,18 @@ impl BrowserState {
         } else if clean_url == "http://anka.local/depolama-temizle" {
             self.clear_local_storage();
         }
+        Some(clean_url)
+    }
+
+    fn open_request(&mut self, raw_address: &str, post_body: Option<&str>, push_history: bool) {
+        let Some(clean_url) = self.prepare_navigation(raw_address, push_history) else {
+            return;
+        };
+        self.open_request_prepared(clean_url, post_body);
+    }
+
+    fn open_request_prepared(&mut self, clean_url: String, post_body: Option<&str>) {
+        let current_url_before = self.active().current_url.clone();
 
         if let Ok(parsed_orig) = Url::parse(&clean_url) {
             let origin = storage_origin_from_url(&parsed_orig);
@@ -2350,7 +2475,7 @@ impl BrowserState {
         let cookie_hdr = self.cookie_header_for_str(&clean_url);
         let loaded = if let Some(body) = post_body {
             self.active_mut().worker.post_url(
-                raw_address,
+                &clean_url,
                 body,
                 viewport_w,
                 shield_on,
@@ -2527,24 +2652,42 @@ impl BrowserState {
                 .load_html(&clean_url, &raw_http, viewport_w, shield_now)
         } else {
             self.active_mut().worker.load_url(
-                raw_address,
+                &clean_url,
                 viewport_w,
                 shield_on,
                 cookie_hdr.as_deref(),
             )
         };
 
+        let active_idx = self.active_tab;
+        self.apply_loaded_snapshot(active_idx, clean_url, loaded);
+    }
+
+    fn apply_loaded_snapshot(
+        &mut self,
+        tab_idx: usize,
+        clean_url: String,
+        loaded: RenderSnapshot,
+    ) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
         self.record_snapshot_cookies(&clean_url, &loaded.set_cookies);
         self.sync_snapshot_storage(&loaded);
         let loaded_title = loaded.page_title.clone();
         let loaded_crashed = loaded.crashed;
 
-        self.site_info_open = false;
-        self.scrollbar_drag = None;
-        self.input_drag_start_x = None;
+        if tab_idx == self.active_tab {
+            self.site_info_open = false;
+            self.scrollbar_drag = None;
+            self.input_drag_start_x = None;
+        }
         {
-            let tab = self.active_mut();
+            let tab = &mut self.tabs[tab_idx];
             tab.current_url = clean_url.clone();
+            tab.loading_url = None;
+            tab.loading_tick = 0;
+            tab.pending_load = None;
             tab.page = loaded;
             tab.scroll_y = 0;
             tab.focused_input = None;
@@ -2565,14 +2708,159 @@ impl BrowserState {
         }
     }
 
+    /// Ağ/dosya isteklerini GUI iş parçacığını kilitlemeden arka planda başlatır (`anka.local` anlık açılır).
+    /// Arka plan indirmesi başladıysa `true`, anlık tamamlandıysa `false` döndürür.
+    pub fn start_navigate_async(
+        &mut self,
+        raw_address: &str,
+        post_body: Option<&str>,
+        push_history: bool,
+    ) -> bool {
+        let Some(clean_url) = self.prepare_navigation(raw_address, push_history) else {
+            return false;
+        };
+        if clean_url == "http://anka.local" || clean_url.starts_with("http://anka.local/") {
+            self.open_request_prepared(clean_url, post_body);
+            return false;
+        }
+
+        let viewport_w = self.viewport_width;
+        let shield_on = self.shield_enabled;
+        let cookie_hdr = self.cookie_header_for_str(&clean_url);
+        let orig_storage = Url::parse(&clean_url).ok().map(|parsed_orig| {
+            let origin = storage_origin_from_url(&parsed_orig);
+            let entries = self.local_storage.get(&origin).cloned().unwrap_or_default();
+            (origin, entries)
+        });
+
+        self.site_info_open = false;
+        self.scrollbar_drag = None;
+        self.input_drag_start_x = None;
+
+        let nav_id = {
+            let tab = self.active_mut();
+            tab.nav_seq = tab.nav_seq.wrapping_add(1);
+            tab.loading_url = Some(clean_url.clone());
+            tab.loading_tick = 0;
+            tab.focused_input = None;
+            tab.input_sel_anchor = None;
+            tab.input_selected_all = false;
+            tab.hovered_cmd = None;
+            tab.hovered_href = None;
+            tab.nav_seq
+        };
+
+        let mut worker = if self.active().pending_load.is_some() {
+            TabWorkerClient::new(!cfg!(test))
+        } else {
+            std::mem::replace(&mut self.active_mut().worker, TabWorkerClient::new(false))
+        };
+        if let Some((origin, entries)) = orig_storage {
+            worker.sync_origin_storage(&origin, &entries);
+        }
+
+        let body_owned = post_body.map(str::to_string);
+        let url_for_thread = clean_url.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let snap = if let Some(body) = body_owned {
+                worker.post_url(
+                    &url_for_thread,
+                    &body,
+                    viewport_w,
+                    shield_on,
+                    cookie_hdr.as_deref(),
+                )
+            } else {
+                worker.load_url(
+                    &url_for_thread,
+                    viewport_w,
+                    shield_on,
+                    cookie_hdr.as_deref(),
+                )
+            };
+            let _ = tx.send((nav_id, worker, snap));
+        });
+
+        self.active_mut().pending_load = Some(PendingNavLoad {
+            clean_url,
+            requested_vw: viewport_w,
+            rx: Mutex::new(rx),
+        });
+        true
+    }
+
+    pub fn stop_loading(&mut self) -> bool {
+        let tab = self.active_mut();
+        if tab.loading_url.is_none() && tab.pending_load.is_none() {
+            return false;
+        }
+        tab.nav_seq = tab.nav_seq.wrapping_add(1);
+        tab.loading_url = None;
+        tab.loading_tick = 0;
+        tab.pending_load = None;
+        true
+    }
+
+    pub fn poll_pending_loads(&mut self) -> bool {
+        let mut completed: Vec<(usize, u64, String, u32, TabWorkerClient, RenderSnapshot)> =
+            Vec::new();
+        let mut active_loading = false;
+
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            let received = tab.pending_load.as_ref().and_then(|pending| {
+                pending
+                    .rx
+                    .lock()
+                    .ok()
+                    .and_then(|rx| rx.try_recv().ok())
+                    .map(|(nid, worker, snap)| {
+                        (
+                            nid,
+                            pending.clean_url.clone(),
+                            pending.requested_vw,
+                            worker,
+                            snap,
+                        )
+                    })
+            });
+            if let Some((nid, clean_url, req_vw, worker, snap)) = received {
+                if nid == tab.nav_seq {
+                    completed.push((idx, nid, clean_url, req_vw, worker, snap));
+                }
+            } else if tab.loading_url.is_some() {
+                tab.loading_tick = tab.loading_tick.wrapping_add(1);
+                if idx == self.active_tab {
+                    active_loading = true;
+                }
+            }
+        }
+
+        let any_finished = !completed.is_empty();
+        for (idx, nid, clean_url, req_vw, mut worker, mut snap) in completed {
+            if idx >= self.tabs.len() || self.tabs[idx].nav_seq != nid {
+                continue;
+            }
+            if self.viewport_width != req_vw && !snap.crashed {
+                snap = worker.resize(self.viewport_width);
+            }
+            self.tabs[idx].worker = worker;
+            self.apply_loaded_snapshot(idx, clean_url, snap);
+        }
+
+        any_finished || active_loading
+    }
+
     pub fn navigate(&mut self, raw_address: &str, push_history: bool) {
         self.open_request(raw_address, None, push_history);
     }
 
+    #[allow(dead_code)]
     pub fn submit_post(&mut self, raw_address: &str, body: &str, push_history: bool) {
         self.open_request(raw_address, Some(body), push_history);
     }
 
+    #[allow(dead_code)]
     pub fn go_back(&mut self) -> bool {
         let prev_opt = self.active_mut().history.pop();
         if let Some(prev_url) = prev_opt {
@@ -2585,6 +2873,7 @@ impl BrowserState {
         }
     }
 
+    #[allow(dead_code)]
     pub fn go_forward(&mut self) -> bool {
         let next_opt = self.active_mut().forward_history.pop();
         if let Some(next_url) = next_opt {
@@ -2597,9 +2886,46 @@ impl BrowserState {
         }
     }
 
+    pub fn go_back_async(&mut self) -> bool {
+        let prev_opt = self.active_mut().history.pop();
+        if let Some(prev_url) = prev_opt {
+            let current = self.active().current_url.clone();
+            self.active_mut().forward_history.push(current);
+            self.start_navigate_async(&prev_url, None, false);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn go_forward_async(&mut self) -> bool {
+        let next_opt = self.active_mut().forward_history.pop();
+        if let Some(next_url) = next_opt {
+            let current = self.active().current_url.clone();
+            self.active_mut().history.push(current);
+            self.start_navigate_async(&next_url, None, false);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn reload(&mut self) {
         let current = self.current_url().to_string();
         self.navigate(&current, false);
+    }
+
+    pub fn reload_or_stop_async(&mut self) -> bool {
+        if self.is_loading() {
+            return self.stop_loading();
+        }
+        let current = self.current_url().to_string();
+        if current.is_empty() {
+            return false;
+        }
+        self.start_navigate_async(&current, None, false);
+        true
     }
 
     /// Pencere genişliği anlamlı ölçüde (`>= 12px`) değiştiğinde aktif sekmeyi
@@ -2611,7 +2937,7 @@ impl BrowserState {
         }
         self.viewport_width = clamped;
         let tab = self.active_mut();
-        if tab.page.crashed || tab.current_url.is_empty() {
+        if tab.loading_url.is_some() || tab.page.crashed || tab.current_url.is_empty() {
             return false;
         }
         tab.page = tab.worker.resize(clamped);
@@ -2839,13 +3165,13 @@ impl BrowserState {
     /// Aktif ve arka plan sekmelerindeki asenkron JS zamanlayıcılarını (`setTimeout` / `fetch`)
     /// `elapsed_ms` kadar ilerletir. Aktif sekmede DOM/çizim değiştiyse `true` döndürür.
     pub fn tick_async(&mut self, elapsed_ms: u64) -> bool {
+        let mut active_changed = self.poll_pending_loads();
         let vw = self.viewport_width;
         let active_idx = self.active_tab;
-        let mut active_changed = false;
         let mut dirty_snaps = Vec::new();
 
         for (idx, tab) in self.tabs.iter_mut().enumerate() {
-            if !tab.page.has_pending_async {
+            if tab.loading_url.is_some() || !tab.page.has_pending_async {
                 continue;
             }
             let prev_len = tab.page.display_list.len();
@@ -5779,5 +6105,79 @@ mod tests {
                 .iter()
                 .any(|c| c.text.contains("Secilen filtreyle eslesen indirme kaydi bulunamadi."))
         );
+    }
+
+    #[test]
+    fn test_v047_asenkron_yukleme_sembolu_ve_yerel_adres_normalizasyonu() {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener};
+        use std::time::Duration;
+
+        assert_eq!(normalize_address("anka.local/ayarlar"), "http://anka.local/ayarlar");
+        assert_eq!(normalize_address("localhost:8080/api"), "http://localhost:8080/api");
+        assert_eq!(normalize_address("127.0.0.1:3000"), "http://127.0.0.1:3000");
+        assert_eq!(normalize_address("example.com"), "https://example.com");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let _ = gate_rx.recv_timeout(Duration::from_secs(3));
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n\
+                      <html><head><title>CanliTest</title></head><body><p>YuklendiTamam</p></body></html>",
+                );
+                let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Write);
+            }
+        });
+
+        let mut st = BrowserState::with_bookmarks_path("http://anka.local/hosgeldiniz", 900, None);
+        let raw_input = format!("127.0.0.1:{port}/deneme");
+        let resolved = st.resolve_omnibox_address(&raw_input);
+        assert_eq!(resolved, format!("http://127.0.0.1:{port}/deneme"));
+
+        assert!(st.start_navigate_async(&resolved, None, true));
+        assert!(st.is_loading());
+        assert_eq!(st.display_url(), resolved);
+        assert_eq!(st.reload_button_label(), "✕");
+        assert_eq!(st.page_load_badge(), ("⟳ Yukleniyor".to_string(), "busy"));
+        assert!(st.tab_label(0).contains("Yukleniyor"));
+        assert!(st.status_message().contains("Baglaniyor: http://127.0.0.1:"));
+
+        // Timer tikinde yuklenme animasyonu ilerlemeli:
+        assert!(st.tick_async(100));
+        assert!(st.loading_tick() >= 1);
+        assert_eq!(st.page_load_badge(), ("↻ Yukleniyor.".to_string(), "busy"));
+
+        // Sunucu yaniti serbest birakilinca sayfa arka plandan oturur:
+        gate_tx.send(()).unwrap();
+        for _ in 0..40 {
+            let _ = st.tick_async(100);
+            if !st.is_loading() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = server.join();
+
+        assert!(!st.is_loading());
+        assert_eq!(st.reload_button_label(), "↻");
+        assert_eq!(st.page_load_badge(), ("✓ 200".to_string(), "ok"));
+        assert_eq!(st.current_url(), resolved);
+        assert!(st.display_list().iter().any(|c| c.text == "YuklendiTamam"));
+
+        // Yuklemeyi durdurma (`stop_loading`):
+        let slow2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = slow2.local_addr().unwrap().port();
+        let target2 = format!("http://127.0.0.1:{port2}/iptal");
+        assert!(st.start_navigate_async(&target2, None, true));
+        assert!(st.is_loading());
+        assert!(st.stop_loading());
+        assert!(!st.is_loading());
+        assert_eq!(st.reload_button_label(), "↻");
     }
 }

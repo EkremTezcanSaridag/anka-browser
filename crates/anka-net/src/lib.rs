@@ -1,7 +1,8 @@
 // Anka Browser - Ağ Katmanı (HTTP ve TCP İstemcisi)
 
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
 // Bir önceki modülde yazdığımız Url paketini buraya çağırıyoruz.
 // Böylece anka-net, anka-url'in parçaladığı adresleri anlayabilir.
@@ -307,6 +308,33 @@ fn fetch_local_file(url: &Url) -> Result<HttpResponse, NetError> {
     })
 }
 
+/// Verilen host/port için önce IPv4 adreslerini deneyerek zaman aşımlı TCP soketi açar.
+pub(crate) fn connect_tcp_with_timeout(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let mut addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            ErrorKind::AddrNotAvailable,
+            "DNS sonucu bos dondu",
+        ));
+    }
+    addrs.sort_by_key(|a| u8::from(!a.is_ipv4()));
+    let timeout = Duration::from_secs(6);
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
+                return Ok(stream);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(ErrorKind::TimedOut, "TCP baglanti zaman asimi")
+    }))
+}
+
 /// Verilen `Url` adresine TCP üzerinden tek bir HTTP/1.1 (`GET`/`POST`) isteği atar
 /// ve sunucudan dönen yanıtı `HttpResponse` paketi olarak döndürür.
 fn fetch_once_with_headers(
@@ -325,15 +353,83 @@ fn fetch_once_with_headers(
         None => return Err(NetError::MissingPort),
     };
 
-    let mut stream = TcpStream::connect((url.host.as_str(), port))?;
+    let mut stream = connect_tcp_with_timeout(url.host.as_str(), port)?;
     let request =
         build_http_request_with_headers(method, url, cookie_header, post_body, false, extra_headers);
     stream.write_all(request.as_bytes())?;
 
     let mut raw_response = Vec::new();
-    stream.read_to_end(&mut raw_response)?;
+    let mut buf = [0u8; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw_response.extend_from_slice(&buf[..n]);
+                if is_http_response_complete(&raw_response) {
+                    break;
+                }
+            }
+            Err(e)
+                if !raw_response.is_empty()
+                    && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                break;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 
     parse_http_response_bytes(&raw_response)
+}
+
+/// Sunucu `Connection: keep-alive` soketini kapatmayı bekletse bile `Content-Length` veya
+/// `Transfer-Encoding: chunked` sonuna ulaşıldıysa okuma döngüsünü anında sonlandırabilmek için denetler.
+pub(crate) fn is_http_response_complete(raw: &[u8]) -> bool {
+    let Some(split_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let header_section = String::from_utf8_lossy(&raw[..split_pos]);
+    let mut lines = header_section.lines();
+    let Some(status_line) = lines.next() else {
+        return false;
+    };
+    let Some(status_code) = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+    else {
+        return false;
+    };
+    if status_code == 204 || status_code == 304 || (100..200).contains(&status_code) {
+        return true;
+    }
+
+    let body_bytes = &raw[split_pos + 4..];
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if key.eq_ignore_ascii_case("content-length")
+                && let Ok(len) = val.parse::<usize>()
+            {
+                content_length = Some(len);
+            }
+        }
+    }
+
+    if is_chunked {
+        return body_bytes.ends_with(b"\r\n") && decode_chunked_bytes(body_bytes).is_ok();
+    }
+    if let Some(len) = content_length {
+        return body_bytes.len() >= len;
+    }
+    false
 }
 
 /// Önbelleğe alınmış bir HTTP yanıtı (`ETag` ve/veya `Last-Modified` doğrulayıcılarıyla birlikte).
@@ -652,6 +748,21 @@ mod tests {
             yanit.body,
             "<html><body><h1>Merhaba Anka!</h1></body></html>"
         );
+        assert!(is_http_response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n12345"
+        ));
+        assert!(!is_http_response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n123"
+        ));
+        assert!(is_http_response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nTest\r\n0\r\n\r\n"
+        ));
+        assert!(!is_http_response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nTest\r\n"
+        ));
+        assert!(is_http_response_complete(
+            b"HTTP/1.1 304 Not Modified\r\nETag: \"a\"\r\n\r\n"
+        ));
     }
 
     #[test]
