@@ -101,6 +101,10 @@ enum Token {
     Break,
     Continue,
     Return,
+    Try,
+    Catch,
+    Finally,
+    Throw,
     True,
     False,
     Null,
@@ -142,6 +146,28 @@ enum LoopFlow {
     Return(JsValue),
     Break,
     Continue,
+    Throw(JsValue),
+}
+
+fn format_thrown_message(val: &JsValue) -> String {
+    if let JsValue::Object(map) = val
+        && let Some(msg) = map.get("message")
+    {
+        return msg.to_js_string();
+    }
+    val.to_js_string()
+}
+
+fn wrap_error_object(val: JsValue) -> JsValue {
+    if let JsValue::Object(ref map) = val
+        && map.contains_key("message")
+    {
+        return val;
+    }
+    let mut err_map = BTreeMap::new();
+    err_map.insert("name".to_string(), JsValue::Str("Error".to_string()));
+    err_map.insert("message".to_string(), JsValue::Str(val.to_js_string()));
+    JsValue::Object(err_map)
 }
 
 /// Kullanıcı tarafından tanımlanan bir JavaScript fonksiyonu (`function artir() { ... }`):
@@ -242,6 +268,10 @@ fn tokenize(src: &str) -> Vec<Token> {
                 "break" => Token::Break,
                 "continue" => Token::Continue,
                 "return" => Token::Return,
+                "try" => Token::Try,
+                "catch" => Token::Catch,
+                "finally" => Token::Finally,
+                "throw" => Token::Throw,
                 "true" => Token::True,
                 "false" => Token::False,
                 "null" => Token::Null,
@@ -387,12 +417,13 @@ fn tokenize(src: &str) -> Vec<Token> {
     tokens
 }
 
-/// `setTimeout(callback, delayMs)` ile kuyruğa alınan zamanlayıcı görevi:
+/// `setTimeout(callback, delayMs)` veya `setInterval(callback, intervalMs)` zamanlayıcı görevi:
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsTimer {
     pub id: u64,
     pub delay_ms: u64,
     pub code: String,
+    pub repeat_ms: Option<u64>,
 }
 
 /// `fetch(url).then(callback)` ile kuyruğa alınan asenkron ağ görevi:
@@ -432,6 +463,9 @@ pub struct JsRuntime {
     pub session_storage_dirty: bool,
     /// Olay dinleyicisi `event.preventDefault()` çağırdıysa veya `false` döndürdüyse `true` olur
     pub event_default_prevented: bool,
+    /// Yakalanmayan son JS çalışma hatası mesajı (`DevTools` konsol denetimi için)
+    pub last_error: Option<String>,
+    pending_throw: Option<JsValue>,
 }
 
 impl JsRuntime {
@@ -462,7 +496,7 @@ impl JsRuntime {
             let arg_val = args.get(idx).cloned().unwrap_or(JsValue::Undefined);
             self.variables.insert(param.clone(), arg_val);
         }
-        let ret = self.exec_block(&func.body, dom, steps);
+        let mut body_flow = self.exec_block_flow(&func.body, dom, steps);
         for (param, old_val) in saved {
             match old_val {
                 Some(v) => {
@@ -473,7 +507,14 @@ impl JsRuntime {
                 }
             }
         }
-        ret
+        match &mut body_flow {
+            LoopFlow::Throw(err) => {
+                self.pending_throw = Some(err.clone());
+                JsValue::Undefined
+            }
+            LoopFlow::Normal(v) | LoopFlow::Return(v) => v.clone(),
+            LoopFlow::Break | LoopFlow::Continue => JsValue::Undefined,
+        }
     }
 
     /// `fetch(...).then(...)` veya zamanlayıcı dönüşünde geri çağrıyı argümanıyla yürütür.
@@ -530,12 +571,20 @@ impl JsRuntime {
         self.event_default_prevented
     }
 
-    /// Belirtilen süre (`elapsed_ms`) dolan bekleyen `setTimeout` görevlerini yürütür.
+    /// Belirtilen süre (`elapsed_ms`) dolan bekleyen `setTimeout` ve `setInterval` görevlerini yürütür.
     pub fn tick_timers(&mut self, dom: &mut DomNode, elapsed_ms: u64) -> usize {
         let mut due = Vec::new();
         let mut remaining = Vec::new();
         for mut timer in self.pending_timers.drain(..) {
             if timer.delay_ms <= elapsed_ms {
+                if let Some(period) = timer.repeat_ms {
+                    remaining.push(JsTimer {
+                        id: timer.id,
+                        delay_ms: period,
+                        code: timer.code.clone(),
+                        repeat_ms: Some(period),
+                    });
+                }
                 due.push(timer.code);
             } else {
                 timer.delay_ms -= elapsed_ms;
@@ -704,6 +753,18 @@ impl JsRuntime {
             "lastChild" | "lastElementChild" => {
                 Some(self.edge_element_child_ref(dom, target_id, true))
             }
+            "nextSibling" | "nextElementSibling" => {
+                let found = dom.sibling_ref(target_id, true, &mut self.next_created_id);
+                Some(found.map_or(JsValue::Null, JsValue::ElementRef))
+            }
+            "previousSibling" | "previousElementSibling" => {
+                let found = dom.sibling_ref(target_id, false, &mut self.next_created_id);
+                Some(found.map_or(JsValue::Null, JsValue::ElementRef))
+            }
+            "parentNode" | "parentElement" => {
+                let found = dom.parent_ref(target_id, &mut self.next_created_id);
+                Some(found.map_or(JsValue::Null, JsValue::ElementRef))
+            }
             _ => None,
         }
     }
@@ -712,6 +773,7 @@ impl JsRuntime {
     /// üzerinde çalıştırır. DOM'da bir değişiklik yapıldıysa veya kod başarıyla yürütüldüyse
     /// dönen son değeri (`JsValue`) verir.
     pub fn eval(&mut self, code: &str, dom: &mut DomNode) -> JsValue {
+        self.pending_throw = None;
         let tokens = tokenize(code);
         let mut steps = 0usize;
         self.exec_block(&tokens, dom, &mut steps)
@@ -721,6 +783,12 @@ impl JsRuntime {
     fn exec_block(&mut self, tokens: &[Token], dom: &mut DomNode, steps: &mut usize) -> JsValue {
         match self.exec_block_flow(tokens, dom, steps) {
             LoopFlow::Normal(v) | LoopFlow::Return(v) => v,
+            LoopFlow::Throw(err) => {
+                let msg = format_thrown_message(&err);
+                self.logs.push(format!("[Hata] {msg}"));
+                self.last_error = Some(msg);
+                JsValue::Undefined
+            }
             LoopFlow::Break | LoopFlow::Continue => JsValue::Undefined,
         }
     }
@@ -753,6 +821,9 @@ impl JsRuntime {
                         } else {
                             JsValue::Undefined
                         };
+                        if let Some(err) = self.pending_throw.take() {
+                            return LoopFlow::Throw(err);
+                        }
                         self.variables.insert(name, val.clone());
                         last_val = val;
                     }
@@ -852,6 +923,7 @@ impl JsRuntime {
                             LoopFlow::Continue => {}
                             LoopFlow::Break => break,
                             LoopFlow::Return(v) => return LoopFlow::Return(v),
+                            LoopFlow::Throw(err) => return LoopFlow::Throw(err),
                         }
                     }
                 }
@@ -882,12 +954,96 @@ impl JsRuntime {
                             LoopFlow::Continue => {}
                             LoopFlow::Break => break,
                             LoopFlow::Return(v) => return LoopFlow::Return(v),
+                            LoopFlow::Throw(err) => return LoopFlow::Throw(err),
                         }
                         if !step_toks.is_empty() {
                             let mut spos = 0;
                             let _ = self.exec_statement_expr(&step_toks, &mut spos, dom, steps);
+                            if let Some(err) = self.pending_throw.take() {
+                                return LoopFlow::Throw(err);
+                            }
                         }
                     }
+                }
+
+                // 3.7. `try { ... } catch (err) { ... } finally { ... }`
+                Token::Try => {
+                    pos += 1;
+                    let try_body = extract_brace_block(tokens, &mut pos);
+                    let mut catch_param: Option<String> = None;
+                    let mut catch_body = Vec::new();
+                    if matches!(tokens.get(pos), Some(Token::Catch)) {
+                        pos += 1;
+                        if matches!(tokens.get(pos), Some(Token::LParen)) {
+                            pos += 1;
+                            if let Some(Token::Ident(pname)) = tokens.get(pos).cloned() {
+                                catch_param = Some(pname);
+                            }
+                            while pos < tokens.len() && !matches!(tokens[pos], Token::RParen) {
+                                pos += 1;
+                            }
+                            if matches!(tokens.get(pos), Some(Token::RParen)) {
+                                pos += 1;
+                            }
+                        }
+                        if matches!(tokens.get(pos), Some(Token::LBrace)) {
+                            catch_body = extract_brace_block(tokens, &mut pos);
+                        }
+                    }
+                    let finally_body = if matches!(tokens.get(pos), Some(Token::Finally)) {
+                        pos += 1;
+                        if matches!(tokens.get(pos), Some(Token::LBrace)) {
+                            extract_brace_block(tokens, &mut pos)
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+
+                    self.pending_throw = None;
+                    let mut flow_res = self.exec_block_flow(&try_body, dom, steps);
+                    if let Some(pending) = self.pending_throw.take() {
+                        flow_res = LoopFlow::Throw(pending);
+                    }
+                    if let LoopFlow::Throw(err_val) = flow_res {
+                        let prev = catch_param.as_ref().and_then(|p| {
+                            self.variables
+                                .insert(p.clone(), wrap_error_object(err_val.clone()))
+                                .map(|old| (p.clone(), old))
+                        });
+                        flow_res = self.exec_block_flow(&catch_body, dom, steps);
+                        if let Some(pending) = self.pending_throw.take() {
+                            flow_res = LoopFlow::Throw(pending);
+                        }
+                        if let Some(ref pname) = catch_param {
+                            if let Some((k, old)) = prev {
+                                self.variables.insert(k, old);
+                            } else {
+                                self.variables.remove(pname);
+                            }
+                        }
+                    }
+                    if !finally_body.is_empty() {
+                        let fin_flow = self.exec_block_flow(&finally_body, dom, steps);
+                        if let Some(pending) = self.pending_throw.take() {
+                            return LoopFlow::Throw(pending);
+                        }
+                        if !matches!(fin_flow, LoopFlow::Normal(_)) {
+                            return fin_flow;
+                        }
+                    }
+                    match flow_res {
+                        LoopFlow::Normal(v) => last_val = v,
+                        other => return other,
+                    }
+                }
+
+                // 3.8. `throw ifade;`
+                Token::Throw => {
+                    pos += 1;
+                    let err_val = self.eval_expr(tokens, &mut pos, dom, steps);
+                    return LoopFlow::Throw(err_val);
                 }
 
                 Token::Break => {
@@ -901,12 +1057,19 @@ impl JsRuntime {
                 // 4. `return ifade;`
                 Token::Return => {
                     pos += 1;
-                    return LoopFlow::Return(self.eval_expr(tokens, &mut pos, dom, steps));
+                    let ret_val = self.eval_expr(tokens, &mut pos, dom, steps);
+                    if let Some(err) = self.pending_throw.take() {
+                        return LoopFlow::Throw(err);
+                    }
+                    return LoopFlow::Return(ret_val);
                 }
 
                 // 5. İfade veya Atama Deyimi (`x = x + 1;`, `x++;`, `document.getElementById("a").innerText = "Selam";`)
                 _ => {
                     last_val = self.exec_statement_expr(tokens, &mut pos, dom, steps);
+                    if let Some(err) = self.pending_throw.take() {
+                        return LoopFlow::Throw(err);
+                    }
                     if matches!(tokens.get(pos), Some(Token::Semicolon)) {
                         pos += 1;
                     }
@@ -1159,6 +1322,12 @@ impl JsRuntime {
                     "lineHeight" => "line-height".to_string(),
                     "zIndex" => "z-index".to_string(),
                     "flexDirection" => "flex-direction".to_string(),
+                    "flexWrap" => "flex-wrap".to_string(),
+                    "flexGrow" => "flex-grow".to_string(),
+                    "flexShrink" => "flex-shrink".to_string(),
+                    "flexBasis" => "flex-basis".to_string(),
+                    "gridColumn" => "grid-column".to_string(),
+                    "gridRow" => "grid-row".to_string(),
                     "justifyContent" => "justify-content".to_string(),
                     "alignItems" => "align-items".to_string(),
                     "maxHeight" => "max-height".to_string(),
@@ -1682,17 +1851,36 @@ impl JsRuntime {
             Token::Ident(name) => {
                 *pos += 1;
 
-                // 1. `console.log(...)`
+                // 0. `new Error("...")` ve `Error("...")` oluşturucuları
+                if name == "new" {
+                    return self.eval_primary(tokens, pos, dom, steps);
+                }
+                if name == "Error" && matches!(tokens.get(*pos), Some(Token::LParen)) {
+                    *pos += 1;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let msg = args.first().map_or_else(String::new, JsValue::to_js_string);
+                    return wrap_error_object(JsValue::Str(msg));
+                }
+
+                // 1. `console.log(...)`, `console.warn(...)` ve `console.error(...)`
                 if name == "console"
                     && matches!(tokens.get(*pos), Some(Token::Dot))
                     && let Some(Token::Ident(m)) = tokens.get(*pos + 1).cloned()
-                    && m == "log"
+                    && matches!(m.as_str(), "log" | "warn" | "error")
                     && matches!(tokens.get(*pos + 2), Some(Token::LParen))
                 {
                     *pos += 3;
                     let args = self.parse_call_args(tokens, pos, dom, steps);
                     let msg: Vec<String> = args.iter().map(JsValue::to_js_string).collect();
-                    self.logs.push(msg.join(" "));
+                    let joined = msg.join(" ");
+                    match m.as_str() {
+                        "warn" => self.logs.push(format!("[Uyari] {joined}")),
+                        "error" => {
+                            self.logs.push(format!("[Hata] {joined}"));
+                            self.last_error = Some(joined);
+                        }
+                        _ => self.logs.push(joined),
+                    }
                     return JsValue::Undefined;
                 }
 
@@ -1785,8 +1973,11 @@ impl JsRuntime {
                     return JsValue::Undefined;
                 }
 
-                // 2.5. `setTimeout(fnOrCode, delayMs)` ve `clearTimeout(id)`
-                if name == "setTimeout" && matches!(tokens.get(*pos), Some(Token::LParen)) {
+                // 2.5. `setTimeout(fnOrCode, delayMs)`, `setInterval(fnOrCode, intervalMs)` ve `clearTimeout`/`clearInterval(id)`
+                if (name == "setTimeout" || name == "setInterval")
+                    && matches!(tokens.get(*pos), Some(Token::LParen))
+                {
+                    let is_interval = name == "setInterval";
                     *pos += 1;
                     let args = self.parse_call_args(tokens, pos, dom, steps);
                     self.next_timer_id += 1;
@@ -1801,7 +1992,12 @@ impl JsRuntime {
                                 format!("{h}()")
                             };
                             let delay_ms = args.get(1).map_or(0, |v| v.to_number().max(0.0) as u64);
-                            self.pending_timers.push(JsTimer { id, delay_ms, code });
+                            self.pending_timers.push(JsTimer {
+                                id,
+                                delay_ms: if is_interval { delay_ms.max(16) } else { delay_ms },
+                                code,
+                                repeat_ms: is_interval.then(|| delay_ms.max(16)),
+                            });
                         }
                     }
                     return JsValue::Number(id as f64);
@@ -2130,6 +2326,51 @@ impl JsRuntime {
                         }
                     }
                     return Some(JsValue::Undefined);
+                }
+                "removeChild" => {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    if let Some(JsValue::ElementRef(child_ref)) = args.first().cloned() {
+                        let removed = self
+                            .with_target_node_mut(dom, target_id, |parent| {
+                                parent
+                                    .children
+                                    .iter()
+                                    .position(|c| c.matches_target(&child_ref))
+                                    .map(|idx| parent.children.remove(idx))
+                            })
+                            .flatten();
+                        if let Some(mut node) = removed {
+                            self.next_created_id += 1;
+                            let uid = format!("__anka_c_{}", self.next_created_id);
+                            node.set_attribute("data-anka-ref", &uid);
+                            self.created_nodes.insert(uid.clone(), node);
+                            return Some(JsValue::ElementRef(format!("created:{uid}")));
+                        }
+                    }
+                    return Some(JsValue::Null);
+                }
+                "cloneNode" => {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let deep = args.first().is_some_and(JsValue::is_truthy);
+                    let mut next_id = self.next_created_id;
+                    let cloned_opt = self.with_target_node_mut(dom, target_id, |node| {
+                        node.clone_subtree_fresh(deep, &mut next_id)
+                    });
+                    self.next_created_id = next_id;
+                    if let Some(cloned) = cloned_opt {
+                        let uid = cloned
+                            .get_attribute("data-anka-ref")
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                self.next_created_id += 1;
+                                format!("__anka_c_{}", self.next_created_id)
+                            });
+                        self.created_nodes.insert(uid.clone(), cloned);
+                        return Some(JsValue::ElementRef(format!("created:{uid}")));
+                    }
+                    return Some(JsValue::Null);
                 }
                 "remove" => {
                     *pos += 3;
@@ -3315,5 +3556,77 @@ mod tests {
                 .get_attribute("data-fetch"),
             Some("200:{\"method\":\"POST\"}")
         );
+    }
+
+    #[test]
+    fn test_v047_try_catch_finally_remove_clone_ve_set_interval() {
+        let mut dom = parse_html(concat!(
+            "<body>",
+            "<ul id=\"liste\"><li id=\"a\" class=\"item\">Bir</li><li id=\"b\">Iki</li><li id=\"c\">Uc</li></ul>",
+            "<p id=\"out\"></p>",
+            "<p id=\"nav\"></p>",
+            "<p id=\"tick_sayac\"></p>",
+            "</body>"
+        ));
+        let mut js = JsRuntime::new();
+
+        js.eval(
+            r##"
+            let iz = "";
+            try {
+                throw new Error("Patladi");
+            } catch (err) {
+                iz = iz + "C:" + err.message;
+            } finally {
+                iz = iz + "|F";
+            }
+            console.warn("UyariTest");
+            console.error("HataTest");
+
+            let liste = document.getElementById("liste");
+            let b = document.getElementById("b");
+            let a = document.getElementById("a");
+            document.getElementById("nav").innerText =
+                b.previousElementSibling.getAttribute("id")
+                + ">" + b.nextElementSibling.getAttribute("id")
+                + "@" + b.parentElement.getAttribute("id");
+
+            let kopya = a.cloneNode(true);
+            kopya.setAttribute("id", "kopya1");
+            let bosKopya = a.cloneNode(false);
+            bosKopya.setAttribute("id", "kopya0");
+            liste.removeChild(b);
+            liste.appendChild(kopya);
+            liste.appendChild(bosKopya);
+
+            let tick = 0;
+            let iv = setInterval(function() {
+                tick++;
+                document.getElementById("tick_sayac").innerText = "T:" + tick;
+            }, 100);
+            document.getElementById("out").innerText = iz;
+            "##,
+            &mut dom,
+        );
+
+        assert_eq!(dom.find_by_id_mut("out").unwrap().get_text(), "C:Patladi|F");
+        assert_eq!(dom.find_by_id_mut("nav").unwrap().get_text(), "a>c@liste");
+        assert!(dom.find_by_id_mut("b").is_none());
+        assert_eq!(dom.find_by_id_mut("kopya1").unwrap().get_text(), "Bir");
+        assert_eq!(dom.find_by_id_mut("kopya0").unwrap().get_text(), "");
+        assert!(js.logs.iter().any(|l| l == "[Uyari] UyariTest"));
+        assert!(js.logs.iter().any(|l| l == "[Hata] HataTest"));
+
+        assert_eq!(js.tick_timers(&mut dom, 100), 1);
+        assert_eq!(dom.find_by_id_mut("tick_sayac").unwrap().get_text(), "T:1");
+        assert_eq!(js.tick_timers(&mut dom, 100), 1);
+        assert_eq!(dom.find_by_id_mut("tick_sayac").unwrap().get_text(), "T:2");
+
+        js.eval("clearInterval(iv);", &mut dom);
+        assert_eq!(js.tick_timers(&mut dom, 100), 0);
+
+        js.eval("throw \"AcikHata\";", &mut dom);
+        assert_eq!(js.last_error.as_deref(), Some("AcikHata"));
+        assert!(js.logs.iter().any(|l| l == "[Hata] AcikHata"));
     }
 }

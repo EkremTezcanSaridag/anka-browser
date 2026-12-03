@@ -58,7 +58,9 @@ const CF_UNICODETEXT: u32 = 13;
 const GMEM_MOVEABLE: u32 = 0x0002;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
+const MK_LBUTTON: usize = 0x0001;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_CONTEXTMENU: u32 = 0x007B;
 const WM_TIMER: u32 = 0x0113;
@@ -154,6 +156,7 @@ const ID_TAB_CTX_CLOSE: usize = 312;
 const ID_CTX_SETTINGS: usize = 313;
 const ID_TAB_CTX_MOVE_LEFT: usize = 314;
 const ID_TAB_CTX_MOVE_RIGHT: usize = 315;
+const ID_TAB_CTX_PIN: usize = 316;
 const ID_SELECT_OPT_BASE: usize = 400;
 
 const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
@@ -326,6 +329,8 @@ unsafe extern "system" {
         prcRect: *const RECT,
     ) -> i32;
     fn DestroyMenu(hMenu: HMENU) -> i32;
+    fn SetCapture(hWnd: HWND) -> HWND;
+    fn ReleaseCapture() -> i32;
     fn DrawTextW(
         hdc: HDC,
         lpchText: *const u16,
@@ -893,7 +898,7 @@ fn pencereyi_yenile(hwnd: HWND, st: &mut PencereDurumu) {
             }
         }
         win32_relayout_bars(hwnd, st);
-        let tab_w = 148;
+        let mut cur_x = 8i32;
         let show_close_x = st.state.tabs.len() > 1;
         for (idx, (&btn_ptr, &close_ptr)) in st
             .tab_buttons
@@ -901,8 +906,17 @@ fn pencereyi_yenile(hwnd: HWND, st: &mut PencereDurumu) {
             .zip(st.tab_close_buttons.iter())
             .enumerate()
         {
-            let tab_x = 8 + (idx as i32 * (tab_w + 4));
-            let main_w = if show_close_x { tab_w - 22 } else { tab_w };
+            let is_pinned = idx < st.state.tabs.len() && st.state.is_tab_pinned(idx);
+            let tab_w = if is_pinned { 92 } else { 148 };
+            let tab_x = cur_x;
+            let main_w = if show_close_x && !is_pinned {
+                tab_w - 22
+            } else {
+                tab_w
+            };
+            if idx < st.state.tabs.len() {
+                cur_x += tab_w + 4;
+            }
             if btn_ptr != 0 {
                 let btn_hwnd = btn_ptr as HWND;
                 if idx < st.state.tabs.len() {
@@ -917,7 +931,7 @@ fn pencereyi_yenile(hwnd: HWND, st: &mut PencereDurumu) {
             }
             if close_ptr != 0 {
                 let close_hwnd = close_ptr as HWND;
-                if idx < st.state.tabs.len() && show_close_x {
+                if idx < st.state.tabs.len() && show_close_x && !is_pinned {
                     MoveWindow(close_hwnd, tab_x + main_w, 6, 22, 32, 1);
                     ShowWindow(close_hwnd, 5); // SW_SHOW
                     InvalidateRect(close_hwnd, null(), 0);
@@ -926,9 +940,8 @@ fn pencereyi_yenile(hwnd: HWND, st: &mut PencereDurumu) {
                 }
             }
         }
-        let next_tab_x = 8 + (st.state.tabs.len() as i32 * (tab_w + 4));
         if st.btn_new_tab != 0 {
-            MoveWindow(st.btn_new_tab as HWND, next_tab_x + 2, 8, 28, 26, 1);
+            MoveWindow(st.btn_new_tab as HWND, cur_x + 2, 8, 28, 26, 1);
         }
         InvalidateRect(hwnd, null(), 1);
     }
@@ -2247,18 +2260,27 @@ unsafe extern "system" fn wnd_proc(
                     x = pt.x;
                     y = pt.y;
                 }
-                let tab_count = DURUM
+                let (tab_count, is_pinned) = DURUM
                     .lock()
                     .ok()
-                    .and_then(|g| g.as_ref().map(|st| st.state.tabs.len()))
-                    .unwrap_or(1);
-                let can_close = tab_count > 1;
+                    .and_then(|g| {
+                        g.as_ref()
+                            .map(|st| (st.state.tabs.len(), st.state.is_tab_pinned(idx)))
+                    })
+                    .unwrap_or((1, false));
+                let can_close = tab_count > 1 && !is_pinned;
                 let chosen = unsafe {
                     let menu = CreatePopupMenu();
+                    let l_pin = to_wide(if is_pinned {
+                        "Sabitlemeyi Kaldir"
+                    } else {
+                        "Sekmeyi Sabitle"
+                    });
                     let l_dup = to_wide("Sekmeyi Cogalt");
                     let l_left = to_wide("Sekmeyi Sola Tasi");
                     let l_right = to_wide("Sekmeyi Saga Tasi");
                     let l_others = to_wide("Diger Sekmeleri Kapat");
+                    AppendMenuW(menu, MF_STRING, ID_TAB_CTX_PIN, l_pin.as_ptr());
                     AppendMenuW(menu, MF_STRING, ID_TAB_CTX_DUPLICATE, l_dup.as_ptr());
                     if idx > 0 {
                         AppendMenuW(menu, MF_STRING, ID_TAB_CTX_MOVE_LEFT, l_left.as_ptr());
@@ -2287,6 +2309,7 @@ unsafe extern "system" fn wnd_proc(
                     && let Some(st) = guard.as_mut()
                 {
                     let changed = match chosen {
+                        ID_TAB_CTX_PIN => st.state.toggle_pin_tab(idx),
                         ID_TAB_CTX_DUPLICATE => {
                             st.state.tabs.len() < MAX_TAB_SLOTS && st.state.duplicate_tab_at(idx)
                         }
@@ -2312,6 +2335,31 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEMOVE => {
             let mouse_x = (lparam & 0xFFFF) as i16 as i32;
             let mouse_y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            if (wparam & MK_LBUTTON) != 0 {
+                let dragged = DURUM
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| {
+                        g.as_mut().map(|st| {
+                            let top_y = top_canvas_offset(st);
+                            let cy = mouse_y - top_y;
+                            if st.state.is_dragging_scrollbar() {
+                                st.state.drag_scrollbar_to(cy)
+                            } else if mouse_y >= top_y {
+                                st.state.drag_input_mouse_to(mouse_x)
+                            } else {
+                                false
+                            }
+                        })
+                    })
+                    .unwrap_or(false);
+                if dragged {
+                    unsafe {
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    return 0;
+                }
+            }
             let (link_var_mi, hover_changed) = {
                 if let Ok(mut g) = DURUM.lock()
                     && let Some(st) = g.as_mut()
@@ -2344,6 +2392,25 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let click_x = (lparam & 0xFFFF) as i16 as i32;
             let click_y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let started_scroll = DURUM
+                .lock()
+                .ok()
+                .and_then(|mut g| {
+                    g.as_mut().map(|st| {
+                        let top_y = top_canvas_offset(st);
+                        click_y >= top_y
+                            && st.state.try_start_scrollbar_drag(click_x, click_y - top_y)
+                    })
+                })
+                .unwrap_or(false);
+            if started_scroll {
+                unsafe {
+                    SetFocus(hwnd);
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                return 0;
+            }
             let select_popup = DURUM.lock().ok().and_then(|g| {
                 g.as_ref().and_then(|st| {
                     let top_y = top_canvas_offset(st);
@@ -2398,7 +2465,7 @@ unsafe extern "system" fn wnd_proc(
                 return 0;
             }
 
-            let action = {
+            let (action, capture_input) = {
                 let mut guard = DURUM.lock().ok();
                 if let Some(st) = guard.as_mut().and_then(|g| g.as_mut()) {
                     let top_y = top_canvas_offset(st);
@@ -2419,13 +2486,42 @@ unsafe extern "system" fn wnd_proc(
                             InvalidateRect(hwnd, null(), 1);
                         }
                     }
-                    act
+                    let cap = click_y >= top_y && st.state.focused_input().is_some();
+                    (act, cap)
                 } else {
-                    ClickAction::None
+                    (ClickAction::None, false)
                 }
             };
+            if capture_input {
+                unsafe {
+                    SetCapture(hwnd);
+                }
+            }
 
             win32_sayfa_eylemi_uygula(hwnd, action);
+            0
+        }
+
+        WM_LBUTTONUP => {
+            unsafe {
+                ReleaseCapture();
+            }
+            let changed = DURUM
+                .lock()
+                .ok()
+                .and_then(|mut g| {
+                    g.as_mut().map(|st| {
+                        let s = st.state.end_scrollbar_drag();
+                        let i = st.state.end_input_mouse_drag();
+                        s || i
+                    })
+                })
+                .unwrap_or(false);
+            if changed {
+                unsafe {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
             0
         }
 
@@ -3270,15 +3366,51 @@ unsafe extern "system" fn wnd_proc(
                                     } else {
                                         typed.to_string()
                                     };
-                                    if is_focused_input && st.state.is_input_all_selected() {
-                                        let sel_rect = RECT {
-                                            left: box_rect.left + 2,
-                                            top: box_rect.top + 2,
-                                            right: (box_rect.right - 2).max(box_rect.left + 3),
-                                            bottom: (box_rect.bottom - 2).max(box_rect.top + 3),
-                                        };
+                                    if is_focused_input
+                                        && let Some((sel_s, sel_e)) =
+                                            st.state.input_selection_range()
+                                    {
+                                        let char_len = visible.chars().count();
                                         let sel_brush = CreateSolidBrush(rgb(219, 234, 254));
-                                        FillRect(hdc, &sel_rect, sel_brush);
+                                        if (sel_s == 0 && sel_e >= char_len) || komut.is_multiline {
+                                            let sel_rect = RECT {
+                                                left: box_rect.left + 2,
+                                                top: box_rect.top + 2,
+                                                right: (box_rect.right - 2).max(box_rect.left + 3),
+                                                bottom: (box_rect.bottom - 2).max(box_rect.top + 3),
+                                            };
+                                            FillRect(hdc, &sel_rect, sel_brush);
+                                        } else {
+                                            let pad_px = scale_px(komut.padding as i32, zoom);
+                                            let char_w = ((font_px * 56) / 100).max(4);
+                                            let base_x = draw_x + pad_x + pad_px;
+                                            let min_x = box_rect.left + 2;
+                                            let max_x = (box_rect.right - 2).max(min_x + 2);
+                                            let x0 = (base_x + (sel_s as i32) * char_w)
+                                                .clamp(min_x, max_x);
+                                            let x1 = (base_x + (sel_e as i32) * char_w)
+                                                .clamp(min_x, max_x)
+                                                .max(x0 + 3);
+                                            let sel_rect = RECT {
+                                                left: x0,
+                                                top: box_rect.top + 3,
+                                                right: x1,
+                                                bottom: (box_rect.bottom - 3).max(box_rect.top + 5),
+                                            };
+                                            FillRect(hdc, &sel_rect, sel_brush);
+                                            let cx = (base_x
+                                                + (st.state.input_cursor() as i32) * char_w)
+                                                .clamp(min_x, max_x.saturating_sub(2).max(min_x));
+                                            let caret_rect = RECT {
+                                                left: cx,
+                                                top: box_rect.top + 3,
+                                                right: cx + 2,
+                                                bottom: (box_rect.bottom - 3).max(box_rect.top + 5),
+                                            };
+                                            let caret_brush = CreateSolidBrush(rgb(37, 99, 235));
+                                            FillRect(hdc, &caret_rect, caret_brush);
+                                            DeleteObject(caret_brush as HGDIOBJ);
+                                        }
                                         DeleteObject(sel_brush as HGDIOBJ);
                                         visible
                                     } else if is_focused_input {
@@ -3658,10 +3790,34 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                         && let Some(st) = guard.as_mut()
                     {
                         let changed = match msg.wParam {
-                            VK_LEFT => st.state.move_input_cursor_left(),
-                            VK_RIGHT => st.state.move_input_cursor_right(),
-                            VK_HOME => st.state.move_input_cursor_home(),
-                            VK_END => st.state.move_input_cursor_end(),
+                            VK_LEFT => {
+                                if shift {
+                                    st.state.extend_input_selection_left()
+                                } else {
+                                    st.state.move_input_cursor_left()
+                                }
+                            }
+                            VK_RIGHT => {
+                                if shift {
+                                    st.state.extend_input_selection_right()
+                                } else {
+                                    st.state.move_input_cursor_right()
+                                }
+                            }
+                            VK_HOME => {
+                                if shift {
+                                    st.state.extend_input_selection_home()
+                                } else {
+                                    st.state.move_input_cursor_home()
+                                }
+                            }
+                            VK_END => {
+                                if shift {
+                                    st.state.extend_input_selection_end()
+                                } else {
+                                    st.state.move_input_cursor_end()
+                                }
+                            }
                             VK_DELETE => st.state.delete_input_char(),
                             _ => false,
                         };

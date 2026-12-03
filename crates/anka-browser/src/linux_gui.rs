@@ -289,6 +289,12 @@ const ANKA_CHROME_CSS_LIGHT: &str = r#"
     background-color: #fee2e2;
     color: #dc2626;
 }
+#anka-tabbar .anka-tab-pinned button.anka-tab {
+    padding: 6px 10px;
+}
+#anka-tabbar .anka-tab-pinned {
+    background-color: rgba(37, 99, 235, 0.12);
+}
 #anka-tabbar button.anka-tab-action {
     background-image: none;
     background-color: transparent;
@@ -543,6 +549,12 @@ const ANKA_CHROME_CSS_DARK: &str = r#"
 #anka-tabbar button.anka-tab-close:hover {
     background-color: #7f1d1d;
     color: #fecaca;
+}
+#anka-tabbar .anka-tab-pinned button.anka-tab {
+    padding: 6px 10px;
+}
+#anka-tabbar .anka-tab-pinned {
+    background-color: rgba(59, 130, 246, 0.18);
 }
 #anka-tabbar button.anka-tab-action {
     background-image: none;
@@ -1026,6 +1038,7 @@ static TAB_DRAG_PRESS: Mutex<Option<(usize, f64)>> = Mutex::new(None);
 static OMNIBOX_SUGGEST_URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static SUPPRESS_URL_SUGGESTIONS: AtomicBool = AtomicBool::new(false);
 static ACTIVE_DARK_THEME: AtomicBool = AtomicBool::new(false);
+static CANVAS_LMB_DOWN: AtomicBool = AtomicBool::new(false);
 
 fn to_cstr(s: &str) -> CString {
     CString::new(s).unwrap_or_else(|_| CString::new("").unwrap())
@@ -1228,19 +1241,22 @@ fn arayuzu_guncelle(api: &GtkCairoApi, app: &LinuxGuiApp) {
             let close_btn = close_ptr as *mut GtkWidget;
             if idx < app.state.tabs.len() {
                 let is_active = idx == app.state.active_tab;
+                let is_pinned = app.state.is_tab_pinned(idx);
                 let lbl_c = to_cstr(&app.state.tab_label(idx));
                 (api.gtk_button_set_label)(btn as *mut GtkButton, lbl_c.as_ptr());
                 set_widget_class(api, wrap, "anka-tab-wrap-active", is_active);
+                set_widget_class(api, wrap, "anka-tab-pinned", is_pinned);
                 set_widget_class(api, btn, "anka-tab-active", is_active);
                 (api.gtk_widget_show)(wrap);
                 (api.gtk_widget_show)(btn);
-                if show_close_x {
+                if show_close_x && !is_pinned {
                     (api.gtk_widget_show)(close_btn);
                 } else {
                     (api.gtk_widget_hide)(close_btn);
                 }
             } else {
                 set_widget_class(api, wrap, "anka-tab-wrap-active", false);
+                set_widget_class(api, wrap, "anka-tab-pinned", false);
                 set_widget_class(api, btn, "anka-tab-active", false);
                 (api.gtk_widget_hide)(wrap);
             }
@@ -1385,6 +1401,17 @@ unsafe extern "C" fn on_tab_ctx_close(_widget: *mut GtkWidget, _data: *mut c_voi
     }
 }
 
+unsafe extern "C" fn on_tab_ctx_toggle_pin(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    let idx = RIGHT_CLICKED_TAB.lock().ok().and_then(|g| *g).unwrap_or(0);
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+        && app.state.toggle_pin_tab(idx)
+    {
+        arayuzu_guncelle(api, app);
+    }
+}
+
 unsafe extern "C" fn on_tab_button_press(
     _widget: *mut GtkWidget,
     event: *const GdkEvent,
@@ -1407,6 +1434,7 @@ unsafe extern "C" fn on_tab_button_press(
     if button == 2 {
         if let Ok(mut guard) = LINUX_APP.lock()
             && let Some(app) = guard.as_mut()
+            && !app.state.is_tab_pinned(tab_index)
             && app.state.close_tab_at(tab_index)
         {
             arayuzu_guncelle(api, app);
@@ -1417,13 +1445,24 @@ unsafe extern "C" fn on_tab_button_press(
         if let Ok(mut g) = RIGHT_CLICKED_TAB.lock() {
             *g = Some(tab_index);
         }
-        let tab_count = LINUX_APP
+        let (tab_count, is_pinned) = LINUX_APP
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|a| a.state.tabs.len()))
-            .unwrap_or(1);
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|a| (a.state.tabs.len(), a.state.is_tab_pinned(tab_index)))
+            })
+            .unwrap_or((1, false));
         unsafe {
             let menu = (api.gtk_menu_new)();
+            let pin_lbl = if is_pinned {
+                "Sabitlemeyi Kaldir"
+            } else {
+                "Sekmeyi Sabitle"
+            };
+            let item_pin = (api.gtk_menu_item_new_with_label)(to_cstr(pin_lbl).as_ptr());
+            (api.gtk_menu_shell_append)(menu, item_pin);
+            connect_signal(api, item_pin, "activate", on_tab_ctx_toggle_pin as GCallback);
             let item_dup = (api.gtk_menu_item_new_with_label)(to_cstr("Sekmeyi Cogalt").as_ptr());
             (api.gtk_menu_shell_append)(menu, item_dup);
             connect_signal(api, item_dup, "activate", on_tab_ctx_duplicate as GCallback);
@@ -1451,17 +1490,19 @@ unsafe extern "C" fn on_tab_button_press(
             }
             let item_others =
                 (api.gtk_menu_item_new_with_label)(to_cstr("Diger Sekmeleri Kapat").as_ptr());
-            let item_close =
-                (api.gtk_menu_item_new_with_label)(to_cstr("Sekmeyi Kapat").as_ptr());
             (api.gtk_menu_shell_append)(menu, item_others);
-            (api.gtk_menu_shell_append)(menu, item_close);
             connect_signal(
                 api,
                 item_others,
                 "activate",
                 on_tab_ctx_close_others as GCallback,
             );
-            connect_signal(api, item_close, "activate", on_tab_ctx_close as GCallback);
+            if !is_pinned && tab_count > 1 {
+                let item_close =
+                    (api.gtk_menu_item_new_with_label)(to_cstr("Sekmeyi Kapat").as_ptr());
+                (api.gtk_menu_shell_append)(menu, item_close);
+                connect_signal(api, item_close, "activate", on_tab_ctx_close as GCallback);
+            }
             (api.gtk_widget_show_all)(menu);
             (api.gtk_menu_popup_at_pointer)(menu, event);
         }
@@ -2142,6 +2183,91 @@ unsafe extern "C" fn on_async_timer_tick(_data: *mut c_void) -> c_int {
     1
 }
 
+fn pango_font_desc_string(
+    tag: &str,
+    font_family: Option<&str>,
+    font_weight: u16,
+    is_bold_flag: bool,
+    is_italic_flag: bool,
+) -> String {
+    let is_bold = is_bold_flag
+        || font_weight >= 600
+        || matches!(tag, "h1" | "h2" | "h3" | "strong" | "b");
+    let eff_weight = if font_weight >= 100 {
+        font_weight
+    } else if is_bold {
+        700
+    } else {
+        400
+    };
+    let is_italic = is_italic_flag || matches!(tag, "em" | "i");
+    let is_code = tag == "code" || tag == "pre";
+    let base_fam = if is_code {
+        "Monospace"
+    } else {
+        font_family.unwrap_or("Sans")
+    };
+    let mut pango_desc = base_fam.to_string();
+    match eff_weight {
+        100..=349 => pango_desc.push_str(" Light"),
+        450..=549 => pango_desc.push_str(" Medium"),
+        550..=649 => pango_desc.push_str(" Semi-Bold"),
+        650..=749 => pango_desc.push_str(" Bold"),
+        750..=849 => pango_desc.push_str(" Ultra-Bold"),
+        850..=900 => pango_desc.push_str(" Heavy"),
+        _ => {}
+    }
+    if is_italic {
+        pango_desc.push_str(" Italic");
+    }
+    pango_desc
+}
+
+unsafe fn measure_pango_prefix_px(
+    api: &GtkCairoApi,
+    cr: *mut CairoT,
+    pango_desc: &str,
+    font_size: u32,
+    prefix: &str,
+) -> c_double {
+    if prefix.is_empty() {
+        return 0.0;
+    }
+    if let Some(pango) = &api.pango {
+        let font_desc_c = to_cstr(pango_desc);
+        let layout = unsafe { (pango.pango_cairo_create_layout)(cr) };
+        let desc = unsafe { (pango.pango_font_description_from_string)(font_desc_c.as_ptr()) };
+        let mut tw: c_int = 0;
+        let mut th: c_int = 0;
+        if !layout.is_null() {
+            if !desc.is_null() {
+                unsafe {
+                    (pango.pango_font_description_set_absolute_size)(
+                        desc,
+                        (font_size as c_double) * 1024.0,
+                    );
+                    (pango.pango_layout_set_font_description)(layout, desc);
+                }
+            }
+            let c_txt = to_cstr(prefix);
+            unsafe {
+                (pango.pango_layout_set_text)(layout, c_txt.as_ptr(), -1);
+                (pango.pango_layout_get_pixel_size)(layout, &mut tw, &mut th);
+            }
+        }
+        if !desc.is_null() {
+            unsafe { (pango.pango_font_description_free)(desc) };
+        }
+        if !layout.is_null() {
+            unsafe { (pango.g_object_unref)(layout.cast()) };
+        }
+        if tw > 0 {
+            return tw as c_double;
+        }
+    }
+    (prefix.chars().count() as c_double) * (font_size as c_double * 0.56)
+}
+
 unsafe extern "C" fn on_canvas_motion_notify(
     widget: *mut GtkWidget,
     event: *const GdkEvent,
@@ -2152,6 +2278,23 @@ unsafe extern "C" fn on_canvas_motion_notify(
     let mut y: c_double = 0.0;
     if unsafe { (api.gdk_event_get_coords)(event, &mut x, &mut y) } == 0 {
         return 0;
+    }
+    if CANVAS_LMB_DOWN.load(Ordering::SeqCst) {
+        let dragged = LINUX_APP.lock().ok().and_then(|mut g| {
+            g.as_mut().map(|app| {
+                if app.state.is_dragging_scrollbar() {
+                    app.state.drag_scrollbar_to(y as i32)
+                } else {
+                    app.state.drag_input_mouse_to(x as i32)
+                }
+            })
+        });
+        if dragged == Some(true) {
+            unsafe {
+                (api.gtk_widget_queue_draw)(widget);
+            }
+            return 1;
+        }
     }
     let update_res = LINUX_APP.lock().ok().and_then(|mut g| {
         g.as_mut().and_then(|app| {
@@ -2209,6 +2352,24 @@ unsafe extern "C" fn on_canvas_button_press(
         (api.gtk_widget_grab_focus)(widget);
     }
 
+    if button == 1 {
+        CANVAS_LMB_DOWN.store(true, Ordering::SeqCst);
+        let started_scroll = LINUX_APP
+            .lock()
+            .ok()
+            .and_then(|mut g| {
+                g.as_mut()
+                    .map(|app| app.state.try_start_scrollbar_drag(x as i32, y as i32))
+            })
+            .unwrap_or(false);
+        if started_scroll {
+            unsafe {
+                (api.gtk_widget_queue_draw)(widget);
+            }
+            return 1;
+        }
+    }
+
     let select_popup = LINUX_APP.lock().ok().and_then(|g| {
         g.as_ref().and_then(|app| {
             app.state
@@ -2240,6 +2401,37 @@ unsafe extern "C" fn on_canvas_button_press(
     0
 }
 
+unsafe extern "C" fn on_canvas_button_release(
+    widget: *mut GtkWidget,
+    event: *const GdkEvent,
+    _data: *mut c_void,
+) -> c_int {
+    let Some(api) = gtk_api() else { return 0 };
+    let mut button: u32 = 1;
+    let _ = unsafe { (api.gdk_event_get_button)(event, &mut button) };
+    if button == 1 {
+        CANVAS_LMB_DOWN.store(false, Ordering::SeqCst);
+        let changed = LINUX_APP
+            .lock()
+            .ok()
+            .and_then(|mut g| {
+                g.as_mut().map(|app| {
+                    let s = app.state.end_scrollbar_drag();
+                    let i = app.state.end_input_mouse_drag();
+                    s || i
+                })
+            })
+            .unwrap_or(false);
+        if changed {
+            unsafe {
+                (api.gtk_widget_queue_draw)(widget);
+            }
+        }
+        return 1;
+    }
+    0
+}
+
 /// Tuval üzerindeki klavye olaylarını (form girişi, `Tab`/`Shift+Tab` veya ok tuşlarıyla sayfa kaydırma) işler!
 unsafe extern "C" fn on_canvas_key_press(
     widget: *mut GtkWidget,
@@ -2254,6 +2446,7 @@ unsafe extern "C" fn on_canvas_key_press(
     let mut mod_state: u32 = 0;
     let _ = unsafe { (api.gdk_event_get_state)(event, &mut mod_state) };
     let ctrl = (mod_state & GDK_CONTROL_MASK) != 0;
+    let shift = (mod_state & GDK_SHIFT_MASK) != 0;
     let alt = (mod_state & GDK_MOD1_MASK) != 0;
     if alt || keyval == GDK_KEY_F5 || keyval == GDK_KEY_F12 {
         // Pencere seviyesi kısayolların üst pencereye kabarcıklanmasına izin ver!
@@ -2330,13 +2523,29 @@ unsafe extern "C" fn on_canvas_key_press(
             } else if keyval == GDK_KEY_DELETE {
                 handled = app.state.delete_input_char();
             } else if keyval == GDK_KEY_LEFT {
-                handled = app.state.move_input_cursor_left();
+                handled = if shift {
+                    app.state.extend_input_selection_left()
+                } else {
+                    app.state.move_input_cursor_left()
+                };
             } else if keyval == GDK_KEY_RIGHT {
-                handled = app.state.move_input_cursor_right();
+                handled = if shift {
+                    app.state.extend_input_selection_right()
+                } else {
+                    app.state.move_input_cursor_right()
+                };
             } else if keyval == GDK_KEY_HOME {
-                handled = app.state.move_input_cursor_home();
+                handled = if shift {
+                    app.state.extend_input_selection_home()
+                } else {
+                    app.state.move_input_cursor_home()
+                };
             } else if keyval == GDK_KEY_END {
-                handled = app.state.move_input_cursor_end();
+                handled = if shift {
+                    app.state.extend_input_selection_end()
+                } else {
+                    app.state.move_input_cursor_end()
+                };
             } else if keyval == GDK_KEY_RETURN || keyval == GDK_KEY_KP_ENTER {
                 if app.state.focused_is_multiline() {
                     handled = app.state.type_char('\n');
@@ -3210,16 +3419,89 @@ unsafe extern "C" fn on_canvas_draw(
                         } else {
                             typed.to_string()
                         };
-                        if is_focused_input && app.state.is_input_all_selected() {
-                            (api.cairo_set_source_rgba)(cr, 219.0 / 255.0, 234.0 / 255.0, 254.0 / 255.0, 0.92);
-                            (api.cairo_rectangle)(
+                        if is_focused_input
+                            && let Some((sel_s, sel_e)) = app.state.input_selection_range()
+                        {
+                            let char_len = visible.chars().count();
+                            let pad_v = komut.padding as c_double;
+                            let max_hl_w = (box_w - 6.0).max(4.0);
+                            (api.cairo_set_source_rgba)(
                                 cr,
-                                draw_x - 1.0,
-                                draw_y + 1.0,
-                                (box_w - 6.0).max(4.0),
-                                (box_h - 4.0).max(6.0),
+                                219.0 / 255.0,
+                                234.0 / 255.0,
+                                254.0 / 255.0,
+                                0.92,
                             );
-                            (api.cairo_fill)(cr);
+                            if (sel_s == 0 && sel_e >= char_len) || komut.is_multiline {
+                                (api.cairo_rectangle)(
+                                    cr,
+                                    draw_x - 1.0,
+                                    draw_y + 1.0,
+                                    max_hl_w,
+                                    (box_h - 4.0).max(6.0),
+                                );
+                                (api.cairo_fill)(cr);
+                            } else {
+                                let pango_desc = pango_font_desc_string(
+                                    &komut.tag,
+                                    komut.font_family.as_deref(),
+                                    komut.font_weight,
+                                    komut.is_bold,
+                                    komut.is_italic,
+                                );
+                                let prefix_s: String = visible.chars().take(sel_s).collect();
+                                let prefix_e: String = visible.chars().take(sel_e).collect();
+                                let x0 = measure_pango_prefix_px(
+                                    api,
+                                    cr,
+                                    &pango_desc,
+                                    komut.font_size,
+                                    &prefix_s,
+                                );
+                                let x1 = measure_pango_prefix_px(
+                                    api,
+                                    cr,
+                                    &pango_desc,
+                                    komut.font_size,
+                                    &prefix_e,
+                                );
+                                let base_x = draw_x + 4.0 + pad_v;
+                                let hl_x = (base_x + x0).max(draw_x - 1.0);
+                                let hl_right = (base_x + x1).min(draw_x - 1.0 + max_hl_w);
+                                let hl_w = (hl_right - hl_x).max(4.0);
+                                (api.cairo_rectangle)(
+                                    cr,
+                                    hl_x,
+                                    draw_y + 2.0,
+                                    hl_w,
+                                    (box_h - 6.0).max(6.0),
+                                );
+                                (api.cairo_fill)(cr);
+                                let cursor_prefix: String =
+                                    visible.chars().take(app.state.input_cursor()).collect();
+                                let cx = measure_pango_prefix_px(
+                                    api,
+                                    cr,
+                                    &pango_desc,
+                                    komut.font_size,
+                                    &cursor_prefix,
+                                );
+                                let caret_x = (base_x + cx).min(draw_x - 1.0 + max_hl_w);
+                                (api.cairo_set_source_rgb)(
+                                    cr,
+                                    37.0 / 255.0,
+                                    99.0 / 255.0,
+                                    235.0 / 255.0,
+                                );
+                                (api.cairo_rectangle)(
+                                    cr,
+                                    caret_x,
+                                    draw_y + 3.0,
+                                    1.5,
+                                    (box_h - 8.0).max(6.0),
+                                );
+                                (api.cairo_fill)(cr);
+                            }
                             visible
                         } else if is_focused_input {
                             BrowserState::format_focused_with_caret(
@@ -3245,13 +3527,6 @@ unsafe extern "C" fn on_canvas_draw(
                             komut.tag.as_str(),
                             "h1" | "h2" | "h3" | "strong" | "b"
                         );
-                    let eff_weight = if komut.font_weight >= 100 {
-                        komut.font_weight
-                    } else if is_bold {
-                        700
-                    } else {
-                        400
-                    };
                     let is_italic = komut.is_italic || matches!(komut.tag.as_str(), "em" | "i");
                     let is_code = komut.tag == "code" || komut.tag == "pre";
                     let is_link_text = komut.tag == "a"
@@ -3282,24 +3557,13 @@ unsafe extern "C" fn on_canvas_draw(
                     let max_bottom = draw_y - 2.0 + box_h - (komut.font_size as c_double) * 0.4;
 
                     if let Some(pango) = &api.pango {
-                        let base_fam = if is_code {
-                            "Monospace"
-                        } else {
-                            komut.font_family.as_deref().unwrap_or("Sans")
-                        };
-                        let mut pango_desc = base_fam.to_string();
-                        match eff_weight {
-                            100..=349 => pango_desc.push_str(" Light"),
-                            450..=549 => pango_desc.push_str(" Medium"),
-                            550..=649 => pango_desc.push_str(" Semi-Bold"),
-                            650..=749 => pango_desc.push_str(" Bold"),
-                            750..=849 => pango_desc.push_str(" Ultra-Bold"),
-                            850..=900 => pango_desc.push_str(" Heavy"),
-                            _ => {}
-                        }
-                        if is_italic {
-                            pango_desc.push_str(" Italic");
-                        }
+                        let pango_desc = pango_font_desc_string(
+                            &komut.tag,
+                            komut.font_family.as_deref(),
+                            komut.font_weight,
+                            komut.is_bold,
+                            komut.is_italic,
+                        );
                         let font_desc_c = to_cstr(&pango_desc);
                         let layout = (pango.pango_cairo_create_layout)(cr);
                         let desc = (pango.pango_font_description_from_string)(font_desc_c.as_ptr());
@@ -3843,6 +4107,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             canvas,
             GDK_POINTER_MOTION_MASK
                 | GDK_BUTTON_PRESS_MASK
+                | GDK_BUTTON_RELEASE_MASK
                 | GDK_KEY_PRESS_MASK
                 | GDK_SCROLL_MASK
                 | GDK_SMOOTH_SCROLL_MASK,
@@ -3861,6 +4126,12 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             canvas,
             "button-press-event",
             on_canvas_button_press as GCallback,
+        );
+        connect_signal(
+            api,
+            canvas,
+            "button-release-event",
+            on_canvas_button_release as GCallback,
         );
         connect_signal(
             api,
