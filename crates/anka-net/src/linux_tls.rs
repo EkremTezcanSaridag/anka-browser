@@ -6,7 +6,6 @@
 #![cfg(not(windows))]
 
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
-use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 use std::sync::OnceLock;
 
@@ -131,8 +130,8 @@ pub fn request_https_once_with_headers(
     // 1. ADIM: Kapı numarasını (port) al (https için varsayılan: 443)
     let port = url.effective_port().ok_or(NetError::MissingPort)?;
 
-    // 2. ADIM: İşletim sisteminden standart TCP soketini aç (Henüz şifresiz ham hat)
-    let stream = TcpStream::connect((url.host.as_str(), port))?;
+    // 2. ADIM: İşletim sisteminden IPv4 öncelikli, zaman aşımlı TCP soketini aç
+    let stream = crate::connect_tcp_with_timeout(url.host.as_str(), port)?;
     let c_host = CString::new(url.host.as_str()).map_err(|_| NetError::InvalidResponse)?;
 
     unsafe {
@@ -214,6 +213,9 @@ pub fn request_https_once_with_headers(
                 break;
             }
             raw_bytes.extend_from_slice(&buf[..n as usize]);
+            if crate::is_http_response_complete(&raw_bytes) {
+                break;
+            }
         }
 
         // 10. ADIM: Ham baytları bozmadan HTTP doğrayıcımıza (`parse_http_response_bytes`) ver!

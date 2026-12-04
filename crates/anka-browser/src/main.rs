@@ -849,6 +849,15 @@ pub fn normalize_address(raw: &str) -> String {
         let normalized_slashes = trimmed.replace('\\', "/");
         return format!("file:///{normalized_slashes}");
     }
+    let authority = trimmed
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let host_only = authority.split(':').next().unwrap_or("");
+    if host_only == "anka.local" || host_only == "localhost" || host_only == "127.0.0.1" {
+        return format!("http://{trimmed}");
+    }
     format!("https://{trimmed}")
 }
 

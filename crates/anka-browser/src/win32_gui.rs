@@ -46,6 +46,7 @@ const DT_CENTER: u32 = 0x0000_0001;
 const DT_VCENTER: u32 = 0x0000_0004;
 const DT_SINGLELINE: u32 = 0x0000_0020;
 const DT_END_ELLIPSIS: u32 = 0x0000_8000;
+const EN_SETFOCUS: usize = 0x0100;
 const EN_CHANGE: usize = 0x0300;
 const WM_SETFONT: u32 = 0x0030;
 const WM_KEYDOWN: u32 = 0x0100;
@@ -532,6 +533,7 @@ struct PencereDurumu {
     suggest_buttons: [usize; MAX_OMNIBOX_SUGGESTIONS],
     suggest_urls: Vec<String>,
     btn_new_tab: usize,
+    btn_reload: usize,
     btn_sec_badge: usize,
     btn_bookmark_toggle: usize,
     btn_shield: usize,
@@ -558,6 +560,7 @@ struct PencereDurumu {
 static DURUM: Mutex<Option<PencereDurumu>> = Mutex::new(None);
 static SUPPRESS_WIN32_URL_CHANGE: AtomicBool = AtomicBool::new(false);
 static DARK_EDIT_BRUSH: AtomicUsize = AtomicUsize::new(0);
+static LAST_SYNCED_URL_KEY: Mutex<(usize, String)> = Mutex::new((usize::MAX, String::new()));
 
 unsafe fn win32_copy_to_clipboard(hwnd: HWND, text: &str) {
     let utf16 = to_wide(text);
@@ -842,8 +845,9 @@ fn rgb(r: u8, g: u8, b: u8) -> u32 {
 fn pencereyi_yenile(hwnd: HWND, st: &mut PencereDurumu) {
     st.suggest_urls.clear();
     let url_edit = st.url_edit as HWND;
-    let wide_url = to_wide(st.state.current_url());
+    let wide_url = to_wide(st.state.display_url());
     let wide_title = to_wide(&st.state.window_title());
+    let wide_reload = to_wide(st.state.reload_button_label());
     let bookmarked = st.state.is_current_bookmarked();
     let bm_label = if bookmarked { "★" } else { "☆" };
     let wide_bm = to_wide(bm_label);
@@ -853,12 +857,29 @@ fn pencereyi_yenile(hwnd: HWND, st: &mut PencereDurumu) {
     let (sec_text, _) = st.state.security_badge();
     let wide_sec = to_wide(sec_text);
 
+    let cur_url_key = (st.state.active_tab, st.state.display_url().to_string());
+    let url_changed = LAST_SYNCED_URL_KEY
+        .lock()
+        .ok()
+        .map(|mut prev| {
+            if *prev != cur_url_key {
+                *prev = cur_url_key;
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(true);
+
     unsafe {
-        SUPPRESS_WIN32_URL_CHANGE.store(true, Ordering::SeqCst);
-        SetWindowTextW(url_edit, wide_url.as_ptr());
-        SUPPRESS_WIN32_URL_CHANGE.store(false, Ordering::SeqCst);
+        if url_changed {
+            SUPPRESS_WIN32_URL_CHANGE.store(true, Ordering::SeqCst);
+            SetWindowTextW(url_edit, wide_url.as_ptr());
+            SUPPRESS_WIN32_URL_CHANGE.store(false, Ordering::SeqCst);
+        }
         SetWindowTextW(hwnd, wide_title.as_ptr());
         for &(btn_ptr, label_w) in &[
+            (st.btn_reload, wide_reload.as_ptr()),
             (st.btn_sec_badge, wide_sec.as_ptr()),
             (st.btn_bookmark_toggle, wide_bm.as_ptr()),
             (st.btn_shield, wide_shield.as_ptr()),
@@ -960,9 +981,9 @@ fn win32_execute_menu_cmd(
                 && let Some(st) = guard.as_mut()
             {
                 if st.state.tabs.len() < MAX_TAB_SLOTS {
-                    st.state.new_tab(&url);
+                    st.state.new_tab_async(&url);
                 } else {
-                    st.state.navigate(&url, true);
+                    let _ = st.state.start_navigate_async(&url, None, true);
                 }
                 pencereyi_yenile(hwnd, st);
             }
@@ -1340,11 +1361,7 @@ fn sayfayi_istekle_yukle_ve_yenile(
         && let Some(st) = guard.as_mut()
     {
         st.state.viewport_width = viewport_w;
-        if let Some(body) = post_body {
-            st.state.submit_post(adres, body, gecmise_ekle);
-        } else {
-            st.state.navigate(adres, gecmise_ekle);
-        }
+        let _ = st.state.start_navigate_async(adres, post_body, gecmise_ekle);
         pencereyi_yenile(hwnd, st);
     }
 }
@@ -1861,6 +1878,7 @@ unsafe extern "system" fn wnd_proc(
                     st.tab_close_buttons = tab_close_buttons;
                     st.suggest_buttons = suggest_buttons;
                     st.btn_new_tab = btn_new_tab as usize;
+                    st.btn_reload = btn_reload as usize;
                     st.btn_sec_badge = btn_sec_badge as usize;
                     st.btn_bookmark_toggle = btn_bookmark_toggle as usize;
                     st.btn_shield = btn_shield as usize;
@@ -1883,7 +1901,7 @@ unsafe extern "system" fn wnd_proc(
                     st.btn_siteinfo_close = btn_siteinfo_close as usize;
                     pencereyi_yenile(hwnd, st);
                 }
-                SetTimer(hwnd, ID_TIMER_ASYNC, 200, null());
+                SetTimer(hwnd, ID_TIMER_ASYNC, 100, null());
             }
             0
         }
@@ -1960,16 +1978,25 @@ unsafe extern "system" fn wnd_proc(
                     let hedef = DURUM
                         .lock()
                         .ok()
-                        .and_then(|g| g.as_ref().map(|s| s.state.resolve_omnibox_address(&adres)))
+                        .and_then(|mut g| {
+                            g.as_mut().map(|s| {
+                                s.state.blur_input();
+                                s.suggest_urls.clear();
+                                s.state.resolve_omnibox_address(&adres)
+                            })
+                        })
                         .unwrap_or_default();
                     if !hedef.is_empty() {
+                        unsafe {
+                            SetFocus(hwnd);
+                        }
                         sayfayi_yukle_ve_yenile(hwnd, &hedef, true);
                     }
                 }
                 ID_BTN_BACK => {
                     if let Ok(mut guard) = DURUM.lock()
                         && let Some(st) = guard.as_mut()
-                        && st.state.go_back()
+                        && st.state.go_back_async()
                     {
                         pencereyi_yenile(hwnd, st);
                     }
@@ -1977,7 +2004,7 @@ unsafe extern "system" fn wnd_proc(
                 ID_BTN_FORWARD => {
                     if let Ok(mut guard) = DURUM.lock()
                         && let Some(st) = guard.as_mut()
-                        && st.state.go_forward()
+                        && st.state.go_forward_async()
                     {
                         pencereyi_yenile(hwnd, st);
                     }
@@ -1985,8 +2012,8 @@ unsafe extern "system" fn wnd_proc(
                 ID_BTN_RELOAD => {
                     if let Ok(mut guard) = DURUM.lock()
                         && let Some(st) = guard.as_mut()
+                        && st.state.reload_or_stop_async()
                     {
-                        st.state.reload();
                         pencereyi_yenile(hwnd, st);
                     }
                 }
@@ -2140,6 +2167,16 @@ unsafe extern "system" fn wnd_proc(
                     {
                         st.state.zoom_in();
                         pencereyi_yenile(hwnd, st);
+                    }
+                }
+                ID_URL_EDIT if ((wparam >> 16) & 0xFFFF) == EN_SETFOCUS => {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                        && st.state.blur_input()
+                    {
+                        unsafe {
+                            InvalidateRect(hwnd, null(), 0);
+                        }
                     }
                 }
                 ID_URL_EDIT if ((wparam >> 16) & 0xFFFF) == EN_CHANGE => {
@@ -2590,7 +2627,7 @@ unsafe extern "system" fn wnd_proc(
             if wparam == ID_TIMER_ASYNC
                 && let Ok(mut guard) = DURUM.lock()
                 && let Some(st) = guard.as_mut()
-                && st.state.tick_async(200)
+                && st.state.tick_async(100)
             {
                 pencereyi_yenile(hwnd, st);
             }
@@ -3528,6 +3565,88 @@ unsafe extern "system" fn wnd_proc(
                         DeleteObject(font as HGDIOBJ);
                     }
 
+                    if st.state.is_loading() {
+                        let canvas_top = top_canvas_offset(st);
+                        let canvas_w = (client.right - client.left).max(120);
+                        let track_rc = RECT {
+                            left: 0,
+                            top: canvas_top,
+                            right: client.right,
+                            bottom: canvas_top + 3,
+                        };
+                        let track_br = CreateSolidBrush(rgb(219, 234, 254));
+                        FillRect(hdc, &track_rc, track_br);
+                        DeleteObject(track_br as HGDIOBJ);
+
+                        let tick = st.state.loading_tick() as f32;
+                        let bar_w = ((canvas_w as f32) * 0.28).clamp(72.0, 240.0) as i32;
+                        let travel = (canvas_w - bar_w).max(0);
+                        let cycle = ((tick * 0.16) % 2.0) - 1.0;
+                        let phase = 1.0 - cycle.abs();
+                        let bar_x = (phase * (travel as f32)) as i32;
+                        let bar_rc = RECT {
+                            left: bar_x,
+                            top: canvas_top,
+                            right: bar_x + bar_w,
+                            bottom: canvas_top + 3,
+                        };
+                        let bar_br = CreateSolidBrush(rgb(37, 99, 235));
+                        FillRect(hdc, &bar_rc, bar_br);
+                        DeleteObject(bar_br as HGDIOBJ);
+
+                        let bx = (client.right - 134).max(8);
+                        let by = canvas_top + 10;
+                        let badge_rc = RECT {
+                            left: bx,
+                            top: by,
+                            right: bx + 122,
+                            bottom: by + 26,
+                        };
+                        let badge_bg = CreateSolidBrush(rgb(15, 23, 42));
+                        let badge_border = CreateSolidBrush(rgb(59, 130, 246));
+                        FillRect(hdc, &badge_rc, badge_bg);
+                        FrameRect(hdc, &badge_rc, badge_border);
+                        DeleteObject(badge_bg as HGDIOBJ);
+                        DeleteObject(badge_border as HGDIOBJ);
+                        let badge_font = CreateFontW(
+                            -13,
+                            0,
+                            0,
+                            0,
+                            FW_BOLD,
+                            0,
+                            0,
+                            0,
+                            DEFAULT_CHARSET,
+                            OUT_DEFAULT_PRECIS,
+                            CLIP_DEFAULT_PRECIS,
+                            CLEARTYPE_QUALITY,
+                            DEFAULT_PITCH,
+                            face.as_ptr(),
+                        );
+                        let old_bf = SelectObject(hdc, badge_font as HGDIOBJ);
+                        SetTextColor(hdc, rgb(248, 250, 252));
+                        let dots = match st.state.loading_tick() % 4 {
+                            0 => "",
+                            1 => ".",
+                            2 => "..",
+                            _ => "...",
+                        };
+                        let wide_b = to_wide(&format!(
+                            "{} Yukleniyor{dots}",
+                            st.state.loading_spinner_frame()
+                        ));
+                        TextOutW(
+                            hdc,
+                            bx + 10,
+                            by + 5,
+                            wide_b.as_ptr(),
+                            (wide_b.len() - 1) as i32,
+                        );
+                        SelectObject(hdc, old_bf);
+                        DeleteObject(badge_font as HGDIOBJ);
+                    }
+
                     // 5. Alt durum çubuğu yazısını çiz
                     let status_font = CreateFontW(
                         -14,
@@ -3616,6 +3735,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
             suggest_buttons: [0usize; MAX_OMNIBOX_SUGGESTIONS],
             suggest_urls: Vec::new(),
             btn_new_tab: 0,
+            btn_reload: 0,
             btn_sec_badge: 0,
             btn_bookmark_toggle: 0,
             btn_shield: 0,
@@ -3719,7 +3839,20 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                     })
                     .unwrap_or((false, false, null_mut(), null_mut()));
 
-                if input_focused
+                if msg.hwnd == url_edit_hwnd && msg.wParam == VK_RETURN {
+                    SendMessageW(hwnd, WM_COMMAND, ID_BTN_GO, 0);
+                    continue;
+                } else if msg.hwnd == url_edit_hwnd && msg.wParam == VK_ESCAPE {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                        && !st.suggest_urls.is_empty()
+                    {
+                        st.suggest_urls.clear();
+                        win32_relayout_bars(hwnd, st);
+                        InvalidateRect(hwnd, null(), 1);
+                        continue;
+                    }
+                } else if input_focused
                     && ctrl
                     && msg.hwnd != url_edit_hwnd
                     && msg.hwnd != find_edit_hwnd
@@ -3763,7 +3896,11 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                         InvalidateRect(hwnd, null(), 1);
                     }
                     continue;
-                } else if input_focused && msg.wParam == VK_TAB {
+                } else if input_focused
+                    && msg.hwnd != url_edit_hwnd
+                    && msg.hwnd != find_edit_hwnd
+                    && msg.wParam == VK_TAB
+                {
                     if let Ok(mut guard) = DURUM.lock()
                         && let Some(st) = guard.as_mut()
                         && st.state.focus_next_input(shift)
@@ -3772,7 +3909,11 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                         InvalidateRect(hwnd, null(), 1);
                         continue;
                     }
-                } else if input_focused && msg.wParam == VK_ESCAPE {
+                } else if input_focused
+                    && msg.hwnd != url_edit_hwnd
+                    && msg.hwnd != find_edit_hwnd
+                    && msg.wParam == VK_ESCAPE
+                {
                     if let Ok(mut guard) = DURUM.lock()
                         && let Some(st) = guard.as_mut()
                         && st.state.blur_input()
@@ -3781,6 +3922,8 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                         continue;
                     }
                 } else if input_focused
+                    && msg.hwnd != url_edit_hwnd
+                    && msg.hwnd != find_edit_hwnd
                     && matches!(
                         msg.wParam,
                         VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_DELETE
@@ -3826,16 +3969,6 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                         }
                     }
                     continue;
-                } else if msg.hwnd == url_edit_hwnd && msg.wParam == VK_ESCAPE {
-                    if let Ok(mut guard) = DURUM.lock()
-                        && let Some(st) = guard.as_mut()
-                        && !st.suggest_urls.is_empty()
-                    {
-                        st.suggest_urls.clear();
-                        win32_relayout_bars(hwnd, st);
-                        InvalidateRect(hwnd, null(), 1);
-                        continue;
-                    }
                 } else if find_open && msg.wParam == VK_ESCAPE {
                     SendMessageW(hwnd, WM_COMMAND, ID_BTN_FIND_CLOSE, 0);
                     continue;
@@ -4007,10 +4140,6 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                         }
                         InvalidateRect(hwnd, null(), 0);
                     }
-                    continue;
-                } else if !input_focused && msg.wParam == VK_RETURN {
-                    // Adres çubuğunda Enter tuşuna basıldıysa "Git ->" butonunu tetikle!
-                    SendMessageW(hwnd, WM_COMMAND, ID_BTN_GO, 0);
                     continue;
                 }
             }
