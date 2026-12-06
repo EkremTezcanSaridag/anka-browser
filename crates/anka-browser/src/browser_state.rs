@@ -163,6 +163,14 @@ struct ScrollbarDragState {
     max_scroll: i32,
 }
 
+type RawFetchResult = Result<(String, Vec<u8>, String), String>;
+
+struct PendingDownloadTask {
+    entry_idx: usize,
+    paused: bool,
+    rx: Mutex<mpsc::Receiver<RawFetchResult>>,
+}
+
 /// Ana tarayıcı penceresinin tüm sekmelerini, aktif sekme indeksini, yer imlerini,
 /// indirme yöneticisini ve ayarlarını tutan merkezi durum yapısı (`BrowserState`):
 pub struct BrowserState {
@@ -172,6 +180,7 @@ pub struct BrowserState {
     pub history_entries: Vec<HistoryEntry>,
     pub downloads: Vec<DownloadEntry>,
     pub viewport_width: u32,
+    pub viewport_height: u32,
     /// Anka Kalkan (Reklam & İzleyici Engelleyici) açık mı?
     pub shield_enabled: bool,
     /// Tüm sekmeler arasında paylaşılan oturum ve HTTP çerez kavanozu
@@ -196,6 +205,10 @@ pub struct BrowserState {
     pub settings: BrowserSettings,
     /// Ayarların kaydedileceği TSV dosyası (`None` ise disk kaydı yapılmaz)
     settings_file: Option<PathBuf>,
+    /// Açık ve kapalı sekmelerin kaydedileceği oturum kurtarma dosyası (`session.tsv`)
+    session_file: Option<PathBuf>,
+    suppress_session_persist: bool,
+    pending_downloads: Vec<PendingDownloadTask>,
     /// Son indirilen dosya bildirimi (kapatılana dek gösterilir)
     pub download_notice: Option<String>,
     /// Adres çubuğu güvenlik rozetine tıklanınca açılan site bilgi özeti çubuğu açık mı?
@@ -258,6 +271,85 @@ pub fn default_local_storage_path() -> Option<PathBuf> {
 /// Tarayıcı ayarları (`settings.tsv`) dosya yolunu döndürür:
 pub fn default_settings_path() -> Option<PathBuf> {
     default_config_file("settings.tsv")
+}
+
+/// Açık ve kapatılmış sekmelerin oturum kurtarma (`session.tsv`) dosya yolunu döndürür:
+pub fn default_session_path() -> Option<PathBuf> {
+    default_config_file("session.tsv")
+}
+
+fn serialize_session(
+    active_tab: usize,
+    tabs: &[TabState],
+    closed_tabs: &[ClosedTabRecord],
+) -> String {
+    let mut out = format!("ACTIVE\t{active_tab}\n");
+    for t in tabs {
+        let u = if t.current_url.is_empty() {
+            t.loading_url.as_deref().unwrap_or("")
+        } else {
+            t.current_url.as_str()
+        };
+        let clean = u.replace(['\t', '\r', '\n'], "");
+        if !clean.is_empty() {
+            out.push_str(&format!(
+                "TAB\t{}\t{}\t{}\n",
+                u8::from(t.pinned),
+                t.zoom_percent.clamp(50, 200),
+                clean
+            ));
+        }
+    }
+    for c in closed_tabs {
+        let clean = c.url.replace(['\t', '\r', '\n'], "");
+        if !clean.is_empty() {
+            out.push_str(&format!(
+                "CLOSED\t{}\t{}\n",
+                c.zoom_percent.clamp(50, 200),
+                clean
+            ));
+        }
+    }
+    out
+}
+
+fn deserialize_session(raw: &str) -> (usize, Vec<(String, bool, u32)>, Vec<ClosedTabRecord>) {
+    let mut active_tab = 0usize;
+    let mut tabs = Vec::new();
+    let mut closed = Vec::new();
+    for line in raw.lines() {
+        let parts: Vec<&str> = line.splitn(4, '\t').collect();
+        match parts.as_slice() {
+            ["ACTIVE", idx_s] => {
+                if let Ok(idx) = idx_s.trim().parse::<usize>() {
+                    active_tab = idx;
+                }
+            }
+            ["TAB", pin_s, zoom_s, url_s] => {
+                let u = url_s.trim();
+                if !u.is_empty() && tabs.len() < 5 {
+                    let pinned = pin_s.trim() == "1";
+                    let zoom = zoom_s.trim().parse::<u32>().unwrap_or(100).clamp(50, 200);
+                    tabs.push((u.to_string(), pinned, zoom));
+                }
+            }
+            ["CLOSED", zoom_s, url_s] => {
+                let u = url_s.trim();
+                if !u.is_empty() && closed.len() < MAX_CLOSED_TABS {
+                    let zoom = zoom_s.trim().parse::<u32>().unwrap_or(100).clamp(50, 200);
+                    closed.push(ClosedTabRecord {
+                        url: u.to_string(),
+                        history: Vec::new(),
+                        forward_history: Vec::new(),
+                        scroll_y: 0,
+                        zoom_percent: zoom,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    (active_tab, tabs, closed)
 }
 
 pub fn serialize_settings(s: &BrowserSettings) -> String {
@@ -559,6 +651,12 @@ impl BrowserState {
         {
             state.apply_settings_file_on_startup(sp);
         }
+        if !cfg!(test)
+            && let Some(sess_p) = default_session_path()
+        {
+            let restore = initial_address == "http://anka.local/hosgeldiniz";
+            state.apply_session_file_on_startup(sess_p, restore);
+        }
         state
     }
 
@@ -569,6 +667,69 @@ impl BrowserState {
             self.shield_enabled = self.settings.default_shield;
         }
         self.settings_file = Some(path);
+    }
+
+    /// Kayıtlı açık/kapalı sekmeleri (`session.tsv`) başlangıçta geri yükler.
+    fn apply_session_file_on_startup(&mut self, path: PathBuf, restore_tabs: bool) {
+        self.session_file = Some(path.clone());
+        if !restore_tabs {
+            return;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let (saved_active, saved_tabs, saved_closed) = deserialize_session(&raw);
+        if saved_tabs.is_empty() && saved_closed.is_empty() {
+            return;
+        }
+        self.suppress_session_persist = true;
+        if !saved_closed.is_empty() {
+            self.closed_tabs = saved_closed;
+        }
+        if !saved_tabs.is_empty() {
+            let mut created = Vec::with_capacity(saved_tabs.len());
+            for (url, pinned, zoom) in saved_tabs {
+                let is_local = url == "http://anka.local"
+                    || url.starts_with("http://anka.local/")
+                    || url.starts_with("view-source:");
+                let idx = if created.is_empty() {
+                    if is_local {
+                        self.open_request(&url, None, false);
+                    } else {
+                        let _ = self.start_navigate_async(&url, None, false);
+                    }
+                    0
+                } else if is_local {
+                    self.new_tab(&url)
+                } else {
+                    self.new_tab_async(&url)
+                };
+                if let Some(tab) = self.tabs.get_mut(idx) {
+                    tab.pinned = pinned;
+                    tab.zoom_percent = zoom;
+                }
+                created.push(idx);
+            }
+            if !created.is_empty() {
+                self.active_tab = saved_active.min(self.tabs.len().saturating_sub(1));
+            }
+        }
+        self.suppress_session_persist = false;
+        self.persist_session();
+    }
+
+    #[cfg(test)]
+    pub fn with_session_path(
+        initial_address: &str,
+        viewport_width: u32,
+        session_file: Option<PathBuf>,
+        restore_tabs: bool,
+    ) -> Self {
+        let mut state = Self::new(initial_address, viewport_width);
+        if let Some(sp) = session_file {
+            state.apply_session_file_on_startup(sp, restore_tabs);
+        }
+        state
     }
 
     #[cfg(test)]
@@ -729,6 +890,7 @@ impl BrowserState {
             history_entries,
             downloads,
             viewport_width,
+            viewport_height: 720,
             shield_enabled: true,
             cookies,
             local_storage,
@@ -741,6 +903,9 @@ impl BrowserState {
             local_storage_file,
             settings: BrowserSettings::default(),
             settings_file: None,
+            session_file: None,
+            suppress_session_persist: false,
+            pending_downloads: Vec::new(),
             download_notice: None,
             site_info_open: false,
             scrollbar_drag: None,
@@ -758,6 +923,15 @@ impl BrowserState {
             }
             let _ = std::fs::write(path, content);
         }
+    }
+
+    /// Güncel açık/kapalı sekmeleri `session.tsv` dosyasına yazar.
+    fn persist_session(&self) {
+        if self.suppress_session_persist || self.session_file.is_none() {
+            return;
+        }
+        let content = serialize_session(self.active_tab, &self.tabs, &self.closed_tabs);
+        Self::write_config_file(&self.session_file, &content);
     }
 
     /// Güncel yer imlerini diskteki `bookmarks.tsv` dosyasına kalıcı olarak yazar.
@@ -865,11 +1039,51 @@ impl BrowserState {
         self.persist_settings();
     }
 
+    /// Seçili arama motoruna göre standart arama URL'si üretir.
+    pub fn search_url_for_engine(engine: &str, query: &str) -> String {
+        let q = percent_encode_query(query.trim());
+        match engine {
+            "wikipedia_tr" => format!("https://tr.wikipedia.org/w/index.php?search={q}"),
+            "google" => format!("https://www.google.com/search?q={q}"),
+            _ => format!("https://duckduckgo.com/?q={q}"),
+        }
+    }
+
+    /// Adres çubuğunda yazılan arama motoru ön ekini (`@wiki rust`, `@ddg test`, `@google anka`, `wiki: ...`) ayrıştırır.
+    pub fn parse_search_engine_shortcut(raw: &str) -> Option<(&'static str, &str)> {
+        let trimmed = raw.trim();
+        let (tok, rest) = if let Some(sp) = trimmed.find(char::is_whitespace) {
+            (&trimmed[..sp], trimmed[sp..].trim_start())
+        } else {
+            (trimmed, "")
+        };
+        let eng = match tok.to_ascii_lowercase().as_str() {
+            "@ddg" | "@duckduckgo" | "ddg:" => "duckduckgo",
+            "@wiki" | "@wikipedia" | "wiki:" => "wikipedia_tr",
+            "@google" | "@g" | "google:" => "google",
+            _ => return None,
+        };
+        Some((eng, rest))
+    }
+
     /// Adres çubuğu (omnibox) girdisini gerçek URL'ye veya seçili arama motoru sorgusuna dönüştürür.
     pub fn resolve_omnibox_address(&self, raw: &str) -> String {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return String::new();
+        }
+        if let Some((eng, query)) = Self::parse_search_engine_shortcut(trimmed) {
+            if query.is_empty() {
+                return format!("http://anka.local/arama-motoru?sec={eng}");
+            }
+            return Self::search_url_for_engine(eng, query);
+        }
+        if let Some(forced_q) = trimmed.strip_prefix('?') {
+            let fq = forced_q.trim();
+            if fq.is_empty() {
+                return "http://anka.local/ayarlar".to_string();
+            }
+            return Self::search_url_for_engine(&self.settings.search_engine, fq);
         }
         let lower = trimmed.to_ascii_lowercase();
         let b = trimmed.as_bytes();
@@ -889,12 +1103,7 @@ impl BrowserState {
         if is_direct_url {
             return normalize_address(trimmed);
         }
-        let q = percent_encode_query(trimmed);
-        match self.settings.search_engine.as_str() {
-            "wikipedia_tr" => format!("https://tr.wikipedia.org/w/index.php?search={q}"),
-            "google" => format!("https://www.google.com/search?q={q}"),
-            _ => format!("https://duckduckgo.com/?q={q}"),
-        }
+        Self::search_url_for_engine(&self.settings.search_engine, trimmed)
     }
 
     /// Adres çubuğu girdisini URL veya seçili arama motoruna yönlendirerek açar.
@@ -1006,6 +1215,7 @@ impl BrowserState {
         self.save_bytes_download_to(suggested_filename, source_url, bytes, None)
     }
 
+    #[cfg(test)]
     fn record_failed_download(
         &mut self,
         raw_url: &str,
@@ -1039,6 +1249,7 @@ impl BrowserState {
     }
 
     /// Belirtilen URL'yi indirip belirtilen yola veya varsayılan `downloads/` klasörüne kaydeder.
+    #[cfg(test)]
     pub fn download_url_to_path(
         &mut self,
         raw_url: &str,
@@ -1076,13 +1287,235 @@ impl BrowserState {
         self.download_url_to_path(raw_url, None)
     }
 
+    /// Açık sayfanın içeriğini kullanıcının seçtiği dosya yoluna veya `downloads/` klasörüne arka planda kaydeder.
+    pub fn save_current_page_async(&mut self, custom_path: Option<PathBuf>) -> usize {
+        let cur = self.current_url().to_string();
+        self.start_download_async(&cur, custom_path)
+    }
+
     /// Açık sayfanın içeriğini kullanıcının seçtiği dosya yoluna veya `downloads/` klasörüne kaydeder.
+    #[cfg(test)]
     pub fn save_current_page_to(
         &mut self,
         custom_path: Option<PathBuf>,
     ) -> Result<DownloadEntry, String> {
         let cur = self.current_url().to_string();
         self.download_url_to_path(&cur, custom_path)
+    }
+
+    /// Çoklu arka plan indirmesi başlatır ve listedeki indeksini (`0`) döndürür.
+    /// İndirilen dosya `tick_async()` ile tamamlanana kadar `"Indiriliyor"` durumunda görünür.
+    pub fn start_download_async(
+        &mut self,
+        raw_url: &str,
+        custom_path: Option<PathBuf>,
+    ) -> usize {
+        let fallback_name = Url::parse(&normalize_address(raw_url))
+            .ok()
+            .and_then(|u| u.path.rsplit('/').next().map(str::to_string))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "anka-indirme.html".to_string());
+        let saved_path = custom_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let entry = DownloadEntry {
+            filename: sanitize_filename(&fallback_name),
+            url: raw_url.to_string(),
+            size_bytes: 0,
+            saved_path,
+            downloaded_epoch: now,
+            status: "Indiriliyor".to_string(),
+        };
+        for task in &mut self.pending_downloads {
+            task.entry_idx += 1;
+        }
+        self.downloads.insert(0, entry);
+        if self.downloads.len() > MAX_DOWNLOADS {
+            self.downloads.truncate(MAX_DOWNLOADS);
+            self.pending_downloads
+                .retain(|t| t.entry_idx < self.downloads.len());
+        }
+        self.download_notice = Some(format!("⬇ Indiriliyor: {}", self.downloads[0].filename));
+        self.persist_downloads();
+        self.spawn_download_thread_at(0);
+        0
+    }
+
+    fn spawn_download_thread_at(&mut self, index: usize) {
+        let Some(entry) = self.downloads.get(index) else {
+            return;
+        };
+        let raw_url = entry.url.clone();
+        let cookie_hdr = self.cookie_header_for_str(&raw_url);
+        let shield_on = self.shield_enabled;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = crate::fetch_raw_resource(&raw_url, cookie_hdr.as_deref(), shield_on);
+            let _ = tx.send(res);
+        });
+        self.pending_downloads.retain(|t| t.entry_idx != index);
+        self.pending_downloads.push(PendingDownloadTask {
+            entry_idx: index,
+            paused: false,
+            rx: Mutex::new(rx),
+        });
+    }
+
+    /// Bekleyen veya arka planda çalışan bir indirmeyi duraklatır (`"Duraklatildi"`).
+    pub fn pause_download(&mut self, index: usize) -> bool {
+        let Some(entry) = self.downloads.get_mut(index) else {
+            return false;
+        };
+        if entry.status != "Indiriliyor" {
+            return false;
+        }
+        entry.status = "Duraklatildi".to_string();
+        for t in &mut self.pending_downloads {
+            if t.entry_idx == index {
+                t.paused = true;
+            }
+        }
+        self.pending_downloads.retain(|t| !t.paused);
+        self.download_notice = Some(format!("⏸ Duraklatildi: {}", entry.filename));
+        self.persist_downloads();
+        true
+    }
+
+    /// Duraklatılmış veya başarısız olmuş indirmeyi arka planda yeniden başlatır.
+    pub fn resume_download_async(&mut self, index: usize) -> bool {
+        let Some(entry) = self.downloads.get_mut(index) else {
+            return false;
+        };
+        entry.status = "Indiriliyor".to_string();
+        let name = entry.filename.clone();
+        self.download_notice = Some(format!("▶ Surduruluyor: {name}"));
+        self.persist_downloads();
+        self.spawn_download_thread_at(index);
+        true
+    }
+
+    fn finish_download_entry_at(
+        &mut self,
+        index: usize,
+        suggested_filename: &str,
+        source_url: &str,
+        bytes: &[u8],
+        custom_path: Option<PathBuf>,
+    ) -> Result<DownloadEntry, String> {
+        let (dest, filename) = if let Some(path) = custom_path {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| sanitize_filename(suggested_filename));
+            (path, name)
+        } else {
+            let dir = self
+                .downloads_dir
+                .clone()
+                .unwrap_or_else(|| std::env::temp_dir().join("anka-browser-downloads"));
+            std::fs::create_dir_all(&dir).map_err(|e| format!("Klasor olusturulamadi: {e}"))?;
+            let fname = sanitize_filename(suggested_filename);
+            (dir.join(&fname), fname)
+        };
+        std::fs::write(&dest, bytes).map_err(|e| format!("Dosya yazilamadi: {e}"))?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let entry = DownloadEntry {
+            filename,
+            url: source_url.to_string(),
+            size_bytes: bytes.len(),
+            saved_path: dest.to_string_lossy().into_owned(),
+            downloaded_epoch: now,
+            status: "Tamamlandi".to_string(),
+        };
+        if index < self.downloads.len() {
+            self.downloads[index] = entry.clone();
+        } else {
+            self.downloads.insert(0, entry.clone());
+        }
+        self.persist_downloads();
+        self.download_notice = Some(format!(
+            "✓ Indirildi: {} ({} bayt)",
+            entry.filename, entry.size_bytes
+        ));
+        Ok(entry)
+    }
+
+    /// Arka planda süren çoklu indirmelerin tamamlanan sonuçlarını işler (`tick_async`).
+    pub fn poll_pending_downloads(&mut self) -> bool {
+        if self.pending_downloads.is_empty() {
+            return false;
+        }
+        let mut finished: Vec<(usize, RawFetchResult)> = Vec::new();
+        let mut idx = 0usize;
+        while idx < self.pending_downloads.len() {
+            let recv_opt = self.pending_downloads[idx]
+                .rx
+                .lock()
+                .ok()
+                .and_then(|rx| rx.try_recv().ok());
+            if let Some(res) = recv_opt {
+                let task = self.pending_downloads.remove(idx);
+                if !task.paused {
+                    finished.push((task.entry_idx, res));
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        if finished.is_empty() {
+            return false;
+        }
+        for (entry_idx, res) in finished {
+            if self
+                .downloads
+                .get(entry_idx)
+                .is_none_or(|d| d.status != "Indiriliyor")
+            {
+                continue;
+            }
+            let custom_path = self
+                .downloads
+                .get(entry_idx)
+                .filter(|d| !d.saved_path.is_empty())
+                .map(|d| PathBuf::from(&d.saved_path));
+            match res {
+                Ok((final_url, bytes, suggested)) => {
+                    if let Err(e) = self.finish_download_entry_at(
+                        entry_idx,
+                        &suggested,
+                        &final_url,
+                        &bytes,
+                        custom_path,
+                    ) && let Some(d) = self.downloads.get_mut(entry_idx)
+                    {
+                        d.status = format!("Basarisiz: {e}");
+                        self.persist_downloads();
+                    }
+                }
+                Err(e) => {
+                    if let Some(d) = self.downloads.get_mut(entry_idx) {
+                        d.status = format!("Basarisiz: {e}");
+                        self.download_notice = Some(format!("✗ Indirme basarisiz: {e}"));
+                        self.persist_downloads();
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Açık sayfanın içeriğini indirip kaydeder (`Ctrl+S` / Sağ Tık `"Sayfayi Indir"`).
@@ -1312,7 +1745,7 @@ impl BrowserState {
         )
     }
 
-    /// Adres çubuğuna yazılan sorgu için yer imleri, geçmiş ve dahili sayfalardan otomatik tamamlama önerileri üretir.
+    /// Adres çubuğuna yazılan sorgu için arama motoru kısayolları, yer imleri, geçmiş ve dahili sayfalardan otomatik tamamlama önerileri üretir.
     pub fn omnibox_suggestions(
         &self,
         raw_query: &str,
@@ -1324,6 +1757,30 @@ impl BrowserState {
         }
         let cur_url = self.current_url();
         let mut results: Vec<(String, String, &'static str)> = Vec::new();
+
+        if q.starts_with('@') {
+            for (cmd, label, url_prefix) in [
+                ("@ddg", "DuckDuckGo Arama Motorunu Sec (@ddg)", "duckduckgo"),
+                ("@wiki", "Vikipedi TR Arama Motorunu Sec (@wiki)", "wikipedia_tr"),
+                ("@google", "Google Arama Motorunu Sec (@google)", "google"),
+            ] {
+                if results.len() >= limit {
+                    break;
+                }
+                let q_after = q.split_whitespace().skip(1).collect::<Vec<_>>().join(" ");
+                let cmd_tok = q.split_whitespace().next().unwrap_or("");
+                if cmd.starts_with(cmd_tok) || label.to_lowercase().contains(&q) {
+                    let target = if q_after.is_empty() {
+                        format!("http://anka.local/arama-motoru?sec={url_prefix}")
+                    } else {
+                        Self::search_url_for_engine(url_prefix, &q_after)
+                    };
+                    results.push((target, label.to_string(), "Motor"));
+                }
+            }
+            return results;
+        }
+
         let mut push_if_match = |url: &str, title: &str, kind: &'static str| {
             if results.len() >= limit || url == cur_url {
                 return;
@@ -1357,6 +1814,22 @@ impl BrowserState {
             ("http://anka.local/gelistirici", "Gelistirici Araclari (DevTools)"),
         ] {
             push_if_match(url, title, "Dahili");
+        }
+
+        if results.len() < limit && !raw_query.trim().contains("://") {
+            let search_url = self.resolve_omnibox_address(raw_query);
+            if !search_url.is_empty() && !results.iter().any(|(u, _, _)| u == &search_url) {
+                let engine_name = match self.settings.search_engine.as_str() {
+                    "wikipedia_tr" => "Vikipedi TR",
+                    "google" => "Google",
+                    _ => "DuckDuckGo",
+                };
+                results.push((
+                    search_url,
+                    format!("{engine_name}: {}", raw_query.trim()),
+                    "Web Ara",
+                ));
+            }
         }
 
         results
@@ -1409,6 +1882,43 @@ impl BrowserState {
         out.push('|');
         out.push_str(&visible[byte_idx..]);
         out
+    }
+
+    /// Tek satırlı `<input>` içindeki imleç görünür kalacak şekilde yatay kaydırma (karakter) ofsetini hesaplar.
+    pub fn compute_input_horizontal_scroll(
+        total_chars: usize,
+        cursor_chars: usize,
+        visible_cap: usize,
+    ) -> usize {
+        if total_chars <= visible_cap || visible_cap == 0 {
+            return 0;
+        }
+        let keep = visible_cap.saturating_sub(1).max(1);
+        let clamped_cur = cursor_chars.min(total_chars);
+        if clamped_cur <= keep {
+            0
+        } else {
+            (clamped_cur - keep).min(total_chars.saturating_sub(keep))
+        }
+    }
+
+    /// Tek satırlı `<input>` metnini kutu iç genişliğine göre yatay kaydırır ve
+    /// `(gorunur_metin, h_scroll_chars, goreli_imlec_konumu)` döndürür.
+    pub fn format_focused_window_with_caret(
+        visible: &str,
+        cursor_chars: usize,
+        box_inner_w_px: i32,
+        font_size_px: i32,
+    ) -> (String, usize, usize) {
+        let char_w = ((font_size_px * 56) / 100).max(5);
+        let cap = (box_inner_w_px / char_w).max(4) as usize;
+        let total = visible.chars().count();
+        let h_off = Self::compute_input_horizontal_scroll(total, cursor_chars, cap);
+        let window: String = visible.chars().skip(h_off).take(cap).collect();
+        let rel_cur = cursor_chars
+            .saturating_sub(h_off)
+            .min(window.chars().count());
+        (window, h_off, rel_cur)
     }
 
     pub fn focused_is_multiline(&self) -> bool {
@@ -1494,13 +2004,13 @@ impl BrowserState {
         let tab_info = format!("[Sekme {}/{}]", self.active_tab + 1, self.tabs.len());
         if self.active().loading_url.is_some() {
             return format!(
-                "{} Yukleniyor... {tab_info} — Anka Browser v0.4.7",
+                "{} Yukleniyor... {tab_info} — Anka Browser v0.4.8",
                 self.loading_spinner_frame()
             );
         }
         match &self.active().page.page_title {
-            Some(t) => format!("{t} {tab_info} — Anka Browser v0.4.7"),
-            None => format!("Anka Browser v0.4.7 {tab_info} — Telek Engine"),
+            Some(t) => format!("{t} {tab_info} — Anka Browser v0.4.8"),
+            None => format!("Anka Browser v0.4.8 {tab_info} — Telek Engine"),
         }
     }
 
@@ -1583,6 +2093,7 @@ impl BrowserState {
             pinned_count.min(self.tabs.len().saturating_sub(1))
         };
         self.move_tab_raw(index, target_idx);
+        self.persist_session();
         true
     }
 
@@ -1665,6 +2176,7 @@ impl BrowserState {
         });
         self.active_tab = self.tabs.len() - 1;
         self.open_request(initial_address, None, false);
+        self.persist_session();
         self.active_tab
     }
 
@@ -1696,6 +2208,7 @@ impl BrowserState {
         });
         self.active_tab = self.tabs.len() - 1;
         let _ = self.start_navigate_async(initial_address, None, false);
+        self.persist_session();
         self.active_tab
     }
 
@@ -1724,6 +2237,7 @@ impl BrowserState {
         {
             self.active_tab += 1;
         }
+        self.persist_session();
     }
 
     /// Açık sekmeyi `from_idx` konumundan `to_idx` konumuna sürükle-bırak / menü / kısayolla taşır.
@@ -1741,6 +2255,7 @@ impl BrowserState {
     pub fn switch_tab(&mut self, index: usize) -> bool {
         if index < self.tabs.len() {
             self.active_tab = index;
+            self.persist_session();
             true
         } else {
             false
@@ -1765,6 +2280,7 @@ impl BrowserState {
         } else {
             (self.active_tab + 1) % len
         };
+        self.persist_session();
         true
     }
 
@@ -1812,6 +2328,7 @@ impl BrowserState {
         } else if self.active_tab > index {
             self.active_tab -= 1;
         }
+        self.persist_session();
         true
     }
 
@@ -1873,6 +2390,9 @@ impl BrowserState {
         }
         self.tabs = next_tabs;
         self.active_tab = new_active.min(self.tabs.len().saturating_sub(1));
+        if closed_any {
+            self.persist_session();
+        }
         closed_any
     }
 
@@ -1890,6 +2410,7 @@ impl BrowserState {
         tab.forward_history = rec.forward_history;
         tab.scroll_y = rec.scroll_y;
         tab.zoom_percent = rec.zoom_percent;
+        self.persist_session();
         true
     }
 
@@ -2061,11 +2582,14 @@ impl BrowserState {
         let needle = filter_query.trim().to_lowercase();
         let mut items_html = String::new();
         let mut matched_count = 0usize;
-        for d in &self.downloads {
+        for (orig_idx, d) in self.downloads.iter().enumerate() {
             let is_ok = d.status.starts_with("Tamamlandi");
+            let is_paused = d.status == "Duraklatildi";
+            let is_active = d.status == "Indiriliyor";
             match status_filter {
                 "ok" if !is_ok => continue,
-                "err" if is_ok => continue,
+                "durak" if !(is_paused || is_active) => continue,
+                "err" if (is_ok || is_paused || is_active) => continue,
                 _ => {}
             }
             if !needle.is_empty()
@@ -2081,13 +2605,34 @@ impl BrowserState {
             let safe_path = html_escape(&d.saved_path);
             let safe_status = html_escape(&d.status);
             let when = format_epoch_utc(d.downloaded_epoch);
-            let card_cls = if is_ok { "kart" } else { "hata" };
-            let open_btn = if d.saved_path.is_empty() || !is_ok {
-                String::new()
+            let card_cls = if is_ok {
+                "kart"
+            } else if is_paused || is_active {
+                "bekle"
             } else {
-                let file_url = html_escape(&Self::path_to_file_url(&d.saved_path));
-                format!("<a class=\"pill\" href=\"{file_url}\">Dosyayi Tarayicida Ac</a>")
+                "hata"
             };
+            let mut action_btns = String::new();
+            if is_ok && !d.saved_path.is_empty() {
+                let file_url = html_escape(&Self::path_to_file_url(&d.saved_path));
+                action_btns.push_str(&format!(
+                    "<a class=\"pill\" href=\"{file_url}\">Dosyayi Tarayicida Ac</a> "
+                ));
+            }
+            if is_active {
+                action_btns.push_str(&format!(
+                    "<a class=\"pill\" href=\"http://anka.local/indirilenler-duraklat?i={orig_idx}\">Duraklat</a>"
+                ));
+            } else if is_paused {
+                action_btns.push_str(&format!(
+                    "<a class=\"pill\" href=\"http://anka.local/indirilenler-surdur?i={orig_idx}\">Surdur</a>"
+                ));
+            } else {
+                let lbl = if is_ok { "Tekrar Indir" } else { "Yeniden Dene" };
+                action_btns.push_str(&format!(
+                    "<a class=\"pill\" href=\"http://anka.local/indirilenler-surdur?i={orig_idx}\">{lbl}</a>"
+                ));
+            }
             let path_line = if safe_path.is_empty() {
                 String::new()
             } else {
@@ -2098,7 +2643,7 @@ impl BrowserState {
                  <p>{matched_count}. [{safe_status}] {safe_name} ({size} bayt | {when})</p>\
                  <p>Kaynak: {safe_url}</p>\
                  {path_line}\
-                 {open_btn}\
+                 <nav>{action_btns}</nav>\
                  </div>",
                 size = d.size_bytes,
             ));
@@ -2121,6 +2666,7 @@ impl BrowserState {
                 ".pill {{ color: #1e40af; background-color: #dbeafe; border: 1px solid #93c5fd; border-radius: 6px; font-size: 14px; }}",
                 ".cikis {{ color: #ffffff; background-color: #dc2626; border: 1px solid #b91c1c; border-radius: 6px; font-size: 14px; }}",
                 ".kart {{ color: #065f46; background-color: #ecfdf5; border: 1px solid #6ee7b7; border-radius: 8px; padding: 8px; font-size: 15px; }}",
+                ".bekle {{ color: #92400e; background-color: #fef3c7; border: 1px solid #fcd34d; border-radius: 8px; padding: 8px; font-size: 15px; }}",
                 ".hata {{ color: #991b1b; background-color: #fef2f2; border: 1px solid #fca5a5; border-radius: 8px; padding: 8px; font-size: 15px; }}",
                 "#duyuru {{ color: #9a3412; background-color: #ffedd5; border: 1px solid #fdba74; border-radius: 8px; padding: 8px; font-size: 15px; }}",
                 "</style></head><body>",
@@ -2129,6 +2675,7 @@ impl BrowserState {
                 "<a class=\"pill\" href=\"http://anka.local/hosgeldiniz\">Ana Sayfa</a>",
                 "<a class=\"pill\" href=\"http://anka.local/indirilenler\">Tumu ({})</a>",
                 "<a class=\"pill\" href=\"http://anka.local/indirilenler?durum=ok\">Tamamlananlar</a>",
+                "<a class=\"pill\" href=\"http://anka.local/indirilenler?durum=durak\">Bekleyen / Duraklatilan</a>",
                 "<a class=\"pill\" href=\"http://anka.local/indirilenler?durum=err\">Hatalar</a>",
                 "<a class=\"pill\" href=\"http://anka.local/yer-imleri-disa-aktar\">Yer Imlerini HTML Disa Aktar</a>",
                 "<a class=\"pill\" href=\"http://anka.local/gecmis-disa-aktar\">Gecmisi HTML Disa Aktar</a>",
@@ -2369,6 +2916,7 @@ impl BrowserState {
                 "<a class=\"pill\" href=\"http://anka.local/hosgeldiniz\">Ana Sayfa</a>",
                 "<a class=\"pill\" href=\"http://anka.local/yer-imleri\">Yer Imleri</a>",
                 "<a class=\"pill\" href=\"http://anka.local/indirilenler\">Indirilenler</a>",
+                "<a class=\"cikis\" href=\"http://anka.local/oturumu-sifirla\">Oturumu Sifirla</a>",
                 "<a class=\"cikis\" href=\"http://anka.local/ayarlar-sifirla\">Varsayilanlara Sifirla</a>",
                 "</nav>",
                 "{}",
@@ -2501,6 +3049,52 @@ impl BrowserState {
             let res = self.export_history_html();
             let raw_http =
                 Self::build_export_http_response("Gezinme Gecmisi HTML Disa Aktarimi", res);
+            self.active_mut()
+                .worker
+                .load_html(&clean_url, &raw_http, viewport_w, shield_on)
+        } else if clean_url.starts_with("http://anka.local/indirilenler-duraklat?") {
+            let q = clean_url.split_once('?').map(|(_, s)| s).unwrap_or("");
+            if let Ok(idx) = extract_form_field(q, "i").parse::<usize>() {
+                let _ = self.pause_download(idx);
+            }
+            let raw_http = self.build_downloads_http_response("", "");
+            self.active_mut()
+                .worker
+                .load_html(&clean_url, &raw_http, viewport_w, shield_on)
+        } else if clean_url.starts_with("http://anka.local/indirilenler-surdur?") {
+            let q = clean_url.split_once('?').map(|(_, s)| s).unwrap_or("");
+            if let Ok(idx) = extract_form_field(q, "i").parse::<usize>() {
+                let _ = self.resume_download_async(idx);
+            }
+            let raw_http = self.build_downloads_http_response("", "");
+            self.active_mut()
+                .worker
+                .load_html(&clean_url, &raw_http, viewport_w, shield_on)
+        } else if clean_url == "http://anka.local/arama-motoru"
+            || clean_url.starts_with("http://anka.local/arama-motoru?")
+        {
+            let q = clean_url.split_once('?').map(|(_, s)| s).unwrap_or("");
+            let sec = extract_form_field(q, "sec");
+            let banner = if sec.is_empty() {
+                None
+            } else {
+                let home = self.settings.home_url.clone();
+                let kalkan = self.settings.default_shield;
+                let tema = self.settings.theme.clone();
+                self.update_settings_with_theme(&sec, &home, kalkan, &tema);
+                Some("Varsayilan arama motoru adres cubugu kisayoluyla guncellendi!")
+            };
+            let shield_now = self.shield_enabled;
+            let raw_http = self.build_settings_http_response(banner);
+            self.active_mut()
+                .worker
+                .load_html(&clean_url, &raw_http, viewport_w, shield_now)
+        } else if clean_url == "http://anka.local/oturumu-sifirla" {
+            self.closed_tabs.clear();
+            self.persist_session();
+            let raw_http = self.build_settings_http_response(Some(
+                "Kayitli acik/kapali sekme oturumu (session.tsv) sifirlandi.",
+            ));
             self.active_mut()
                 .worker
                 .load_html(&clean_url, &raw_http, viewport_w, shield_on)
@@ -2706,6 +3300,7 @@ impl BrowserState {
         if !loaded_crashed {
             self.record_history_visit(&clean_url, loaded_title.as_deref());
         }
+        self.persist_session();
     }
 
     /// Ağ/dosya isteklerini GUI iş parçacığını kilitlemeden arka planda başlatır (`anka.local` anlık açılır).
@@ -2970,6 +3565,16 @@ impl BrowserState {
     /// Fare tekerleğini tuval koordinatında işler: imlecin altında kaydırılabilir
     /// (`overflow: auto | scroll`) iç kapsayıcı varsa ve o yönde hareket alanı kaldıysa önce
     /// kapsayıcıyı kaydırır; aksi halde ana sayfa dikey kaydırmasına düşer.
+    fn effective_draw_pos_tab(&self, tab: &TabState, cmd: &PaintCommand) -> (i32, i32) {
+        anka_paint::effective_draw_rect(
+            cmd,
+            0,
+            tab.scroll_y,
+            self.viewport_width as i32,
+            self.viewport_height as i32,
+        )
+    }
+
     pub fn scroll_wheel_at(
         &mut self,
         canvas_x: i32,
@@ -2985,8 +3590,8 @@ impl BrowserState {
                     return None;
                 }
                 let key = cmd.scroll_key.as_ref()?;
-                let draw_y = anka_paint::effective_draw_y(cmd, tab.scroll_y);
-                let left = cmd.x as i32;
+                let (ex, draw_y) = self.effective_draw_pos_tab(tab, cmd);
+                let left = ex;
                 let right = left + cmd.width as i32;
                 let bottom = draw_y + cmd.height as i32;
                 if lx >= left && lx <= right && ly >= draw_y && ly <= bottom {
@@ -3034,8 +3639,8 @@ impl BrowserState {
                     return None;
                 }
                 let key = cmd.scroll_key.as_ref()?;
-                let draw_y = anka_paint::effective_draw_y(cmd, tab.scroll_y);
-                let box_left = cmd.x as i32 + 4;
+                let (ex, draw_y) = self.effective_draw_pos_tab(tab, cmd);
+                let box_left = ex + 4;
                 let box_right = box_left + cmd.width as i32;
                 let track_left = box_right - 14;
                 if lx >= track_left
@@ -3166,6 +3771,12 @@ impl BrowserState {
     /// `elapsed_ms` kadar ilerletir. Aktif sekmede DOM/çizim değiştiyse `true` döndürür.
     pub fn tick_async(&mut self, elapsed_ms: u64) -> bool {
         let mut active_changed = self.poll_pending_loads();
+        if self.poll_pending_downloads() {
+            if self.current_url().starts_with("http://anka.local/indirilenler") {
+                self.open_request("http://anka.local/indirilenler", None, false);
+            }
+            active_changed = true;
+        }
         let vw = self.viewport_width;
         let active_idx = self.active_tab;
         let mut dirty_snaps = Vec::new();
@@ -3236,9 +3847,9 @@ impl BrowserState {
         let mut hit_img: Option<String> = None;
 
         for komut in tab.page.display_list.iter().rev() {
-            let draw_x = komut.x as i32 + 4;
+            let (ex, draw_y) = self.effective_draw_pos_tab(tab, komut);
+            let draw_x = ex + 4;
             let draw_right = draw_x + komut.width as i32;
-            let draw_y = anka_paint::effective_draw_y(komut, tab.scroll_y);
             let draw_bottom = draw_y + komut.height as i32;
 
             if lx >= draw_x && lx <= draw_right && ly >= draw_y && ly <= draw_bottom {
@@ -3268,26 +3879,34 @@ impl BrowserState {
 
     /// Aktif sekmeyi bir kademe yakınlaştırır (`Ctrl+` / `Ctrl+=`).
     pub fn zoom_in(&mut self) -> u32 {
-        let tab = self.active_mut();
-        if let Some(&next) = ZOOM_LEVELS.iter().find(|&&z| z > tab.zoom_percent) {
-            tab.zoom_percent = next;
-        }
-        tab.zoom_percent
+        let z = {
+            let tab = self.active_mut();
+            if let Some(&next) = ZOOM_LEVELS.iter().find(|&&z| z > tab.zoom_percent) {
+                tab.zoom_percent = next;
+            }
+            tab.zoom_percent
+        };
+        self.persist_session();
+        z
     }
 
     /// Aktif sekmeyi bir kademe uzaklaştırır (`Ctrl-`).
     pub fn zoom_out(&mut self) -> u32 {
-        let tab = self.active_mut();
-        if let Some(&prev) = ZOOM_LEVELS.iter().rfind(|&&z| z < tab.zoom_percent) {
-            tab.zoom_percent = prev;
-        }
-        tab.zoom_percent
+        let z = {
+            let tab = self.active_mut();
+            if let Some(&prev) = ZOOM_LEVELS.iter().rfind(|&&z| z < tab.zoom_percent) {
+                tab.zoom_percent = prev;
+            }
+            tab.zoom_percent
+        };
+        self.persist_session();
+        z
     }
 
     /// Aktif sekmenin yakınlaştırmasını `%100` varsayılan değerine sıfırlar (`Ctrl+0`).
     pub fn zoom_reset(&mut self) -> u32 {
-        let tab = self.active_mut();
-        tab.zoom_percent = 100;
+        self.active_mut().zoom_percent = 100;
+        self.persist_session();
         100
     }
 
@@ -3633,9 +4252,17 @@ impl BrowserState {
         };
         let val_len = tab.input_values.get(&name).map_or(0, |v| v.chars().count());
         let text_left = cmd.x as i32 + 8 + cmd.padding as i32;
-        let char_px = ((cmd.font_size as i32 * 56) / 100).max(7);
+        let char_px = ((cmd.font_size as i32 * 56) / 100).max(5);
+        let inner_w = (cmd.width as i32 - (cmd.padding as i32 * 2) - 10).max(24);
+        let visible_cap = (inner_w / char_px).max(4) as usize;
+        let h_off = if cmd.is_multiline {
+            0
+        } else {
+            Self::compute_input_horizontal_scroll(val_len, tab.input_cursor, visible_cap)
+        };
         let to_pos = |px_x: i32| -> usize {
-            (((px_x - text_left) + char_px / 2) / char_px).clamp(0, val_len as i32) as usize
+            let local = ((px_x - text_left) + char_px / 2) / char_px;
+            ((local.max(0) as usize) + h_off).min(val_len)
         };
         let anchor_pos = to_pos(start_lx);
         let cur_pos = to_pos(lx);
@@ -4032,9 +4659,9 @@ impl BrowserState {
             if !predicate(komut) {
                 return None;
             }
-            let draw_x = komut.x as i32 + 4;
+            let (ex, draw_y) = self.effective_draw_pos_tab(tab, komut);
+            let draw_x = ex + 4;
             let draw_right = draw_x + komut.width as i32;
-            let draw_y = anka_paint::effective_draw_y(komut, tab.scroll_y);
             let draw_bottom = draw_y + komut.height as i32;
             (lx >= draw_x && lx <= draw_right && ly >= draw_y && ly <= draw_bottom).then_some(idx)
         })
@@ -4133,9 +4760,9 @@ impl BrowserState {
         let mut found_href: Option<String> = None;
 
         for (idx, komut) in tab.page.display_list.iter().enumerate().rev() {
-            let draw_x = komut.x as i32 + 4;
+            let (ex, draw_y) = self.effective_draw_pos_tab(tab, komut);
+            let draw_x = ex + 4;
             let draw_right = draw_x + komut.width as i32;
-            let draw_y = anka_paint::effective_draw_y(komut, tab.scroll_y);
             let draw_bottom = draw_y + komut.height as i32;
 
             if lx >= draw_x && lx <= draw_right && ly >= draw_y && ly <= draw_bottom {
@@ -4598,7 +5225,7 @@ mod tests {
             state
                 .display_list()
                 .iter()
-                .any(|b| b.text.contains("Anka JS v0.4.7 baslatildi"))
+                .any(|b| b.text.contains("Anka JS v0.4.8 baslatildi"))
         );
 
         // view-source: sayfanin ham HTML kaynağını satır numaralarıyla göstermeli:
@@ -5138,15 +5765,15 @@ mod tests {
     #[test]
     fn test_v041_ozellik_vitrin_ve_svg_hover_kontrol() {
         let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 900);
-        assert!(state.window_title().contains("Anka Browser v0.4.7"));
+        assert!(state.window_title().contains("Anka Browser v0.4.8"));
 
         // `fetch("http://anka.local/durum-json")` + `res.json()` + `forEach` calismis olmali:
         assert!(state.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.4.7") && c.text.contains("CSS Tablo+SVG Path")
+            c.text.contains("Telek v0.4.8") && c.text.contains("CSS Tablo+SVG Path")
         }));
 
         // `[data-rol="rozet"]`, gradient, monospace ve `<svg>` bulunmali:
-        assert!(state.display_list().iter().any(|c| c.text == "v0.4.7"));
+        assert!(state.display_list().iter().any(|c| c.text == "v0.4.8"));
         assert!(state.display_list().iter().any(|c| c.bg_gradient.is_some()));
         assert!(
             state
@@ -5789,7 +6416,7 @@ mod tests {
         assert_eq!(st_reloaded.tab_favicon_badge(0), "⌂");
         assert!(st_reloaded.site_info_summary().contains("Tema: Koyu"));
         assert!(st_reloaded.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.4.7 (HTTP 200)")
+            c.text.contains("Telek v0.4.8 (HTTP 200)")
         }));
 
         st.navigate("http://anka.local/ayarlar-sifirla", true);
@@ -6179,5 +6806,165 @@ mod tests {
         assert!(st.stop_loading());
         assert!(!st.is_loading());
         assert_eq!(st.reload_button_label(), "↻");
+    }
+
+    #[test]
+    fn test_v048_input_yatay_kaydirma_penceresi() {
+        let uzun = "abcdefghijklmnopqrstuvwxyz0123456789";
+        // Kutu 80px, font 14px (char_w=7 -> cap=11, keep=10)
+        let (win0, off0, cur0) = BrowserState::format_focused_window_with_caret(uzun, 0, 80, 14);
+        assert_eq!(off0, 0);
+        assert_eq!(cur0, 0);
+        assert!(win0.starts_with("abcdefghijk"));
+
+        // Imlec sona (36) gittiginde metin saga kaymali ve imlec pencere icinde kalmali:
+        let (win_end, off_end, cur_end) =
+            BrowserState::format_focused_window_with_caret(uzun, uzun.len(), 80, 14);
+        assert!(off_end > 20);
+        assert_eq!(cur_end, win_end.chars().count());
+        assert!(win_end.ends_with("6789"));
+
+        // Geriye dogru sola gelince pencere tekrar baslangica dogru kaymali:
+        let (win_mid, off_mid, cur_mid) =
+            BrowserState::format_focused_window_with_caret(uzun, 12, 80, 14);
+        assert!(off_mid > 0 && off_mid < off_end);
+        assert!(cur_mid <= win_mid.chars().count());
+    }
+
+    #[test]
+    fn test_v048_oturum_kurtarma_arama_kisayolu_ve_indirme_duraklat_surdur() {
+        let dir = std::env::temp_dir().join("anka-v048-chrome-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let session_path = dir.join("session.tsv");
+        let dl_tsv = dir.join("downloads.tsv");
+        let dl_dir = dir.join("downloads");
+
+        // 1. Oturum kurtarma (`session.tsv`): acik sekmeler, pinned, zoom ve aktif sekme geri yuklenmeli:
+        {
+            let mut st = BrowserState::with_session_path(
+                "http://anka.local/hosgeldiniz",
+                900,
+                Some(session_path.clone()),
+                false,
+            );
+            st.new_tab("http://anka.local/ayarlar");
+            st.new_tab("http://anka.local/not");
+            assert!(st.toggle_pin_tab(1)); // ayarlar en sola pinned (indeks 0) olur
+            assert_eq!(st.tabs.len(), 3);
+            assert!(st.switch_tab(2)); // not sekmesini sec
+            assert_eq!(st.zoom_in(), 110);
+            st.new_tab("http://anka.local/kalkan");
+            assert!(st.close_tab_at(3)); // kalkan kapali sekmeye dussun
+        }
+
+        let mut restored = BrowserState::with_session_path(
+            "http://anka.local/hosgeldiniz",
+            900,
+            Some(session_path.clone()),
+            true,
+        );
+        assert_eq!(restored.tabs.len(), 3);
+        assert!(restored.is_tab_pinned(0));
+        assert_eq!(restored.tabs[0].current_url, "http://anka.local/ayarlar");
+        assert_eq!(restored.active_tab, 2);
+        assert_eq!(restored.current_url(), "http://anka.local/not");
+        assert_eq!(restored.zoom_percent(), 110);
+        // Kapali sekme kaydi (`CLOSED`) oturumla kurtarilip Ctrl+Shift+T ile geri acilabilmeli:
+        assert!(restored.reopen_closed_tab());
+        assert_eq!(restored.current_url(), "http://anka.local/kalkan");
+
+        // 2. Adres cubugu arama motoru secici kisayollari (@wiki, @ddg, @google, ?):
+        assert_eq!(
+            restored.resolve_omnibox_address("@wiki anka"),
+            "https://tr.wikipedia.org/w/index.php?search=anka"
+        );
+        assert_eq!(
+            restored.resolve_omnibox_address("@google rust 2024"),
+            "https://www.google.com/search?q=rust+2024"
+        );
+        assert_eq!(
+            restored.resolve_omnibox_address("?anka.local"),
+            "https://duckduckgo.com/?q=anka.local"
+        );
+        let at_sugg = restored.omnibox_suggestions("@w", 5);
+        assert!(
+            at_sugg
+                .iter()
+                .any(|(u, _, kind)| u == "http://anka.local/arama-motoru?sec=wikipedia_tr"
+                    && *kind == "Motor")
+        );
+        restored.navigate_omnibox("@wiki", false);
+        assert_eq!(restored.settings().search_engine, "wikipedia_tr");
+
+        // 3. Coklu indirme baslatma, duraklatma ve surdurme (`downloads.tsv`):
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let slow_dl = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dl_port = slow_dl.local_addr().unwrap().port();
+        let (dl_tx, dl_rx) = mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            for body_txt in ["DosyaIcerik-A", "DosyaIcerik-B"] {
+                if let Ok((mut s, _)) = slow_dl.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let _ = dl_rx.recv_timeout(Duration::from_secs(3));
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_txt.len(),
+                        body_txt
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                    let _ = s.shutdown(Shutdown::Write);
+                }
+            }
+        });
+
+        let mut dl_st = BrowserState::with_full_storage_paths(
+            "http://anka.local/hosgeldiniz",
+            900,
+            None,
+            None,
+            None,
+            Some(dl_tsv),
+            Some(dl_dir),
+        );
+        let idx = dl_st.start_download_async(&format!("http://127.0.0.1:{dl_port}/rapor.txt"), None);
+        assert_eq!(idx, 0);
+        assert_eq!(dl_st.downloads[0].status, "Indiriliyor");
+
+        // Duraklatilinca `"Duraklatildi"` olmali ve duraklat/surdur UI baglantisi cikmali:
+        assert!(dl_st.pause_download(0));
+        assert_eq!(dl_st.downloads[0].status, "Duraklatildi");
+        let _ = dl_tx.send(()); // bekleyen ilk baglanti boşa gitsin
+
+        dl_st.navigate("http://anka.local/indirilenler?durum=durak", false);
+        assert!(
+            dl_st
+                .display_list()
+                .iter()
+                .any(|c| c.text == "Surdur" && c.href.as_deref() == Some("http://anka.local/indirilenler-surdur?i=0"))
+        );
+
+        // Surdur -> ikinci baglanti serbest birakilip dosya arka plandan tamamlanmali:
+        dl_st.navigate("http://anka.local/indirilenler-surdur?i=0", false);
+        assert_eq!(dl_st.downloads[0].status, "Indiriliyor");
+        let _ = dl_tx.send(());
+        for _ in 0..40 {
+            if dl_st.tick_async(50) && dl_st.downloads[0].status == "Tamamlandi" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = srv.join();
+        assert_eq!(dl_st.downloads[0].status, "Tamamlandi");
+        assert!(dl_st.downloads[0].size_bytes > 0);
+        assert!(std::path::Path::new(&dl_st.downloads[0].saved_path).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

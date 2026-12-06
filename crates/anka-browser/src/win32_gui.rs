@@ -360,6 +360,9 @@ unsafe extern "system" {
     fn SetBkColor(hdc: HDC, color: u32) -> u32;
     fn SetTextColor(hdc: HDC, color: u32) -> u32;
     fn TextOutW(hdc: HDC, x: i32, y: i32, lpString: *const u16, c: i32) -> i32;
+    fn SaveDC(hdc: HDC) -> i32;
+    fn RestoreDC(hdc: HDC, nSavedDC: i32) -> i32;
+    fn IntersectClipRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
     fn CreateFontW(
         cHeight: i32,
         cWidth: i32,
@@ -509,7 +512,7 @@ fn win32_save_page_with_dialog(hwnd: HWND) {
     if let Ok(mut guard) = DURUM.lock()
         && let Some(st) = guard.as_mut()
     {
-        let _ = st.state.save_current_page_to(Some(path));
+        let _ = st.state.save_current_page_async(Some(path));
         pencereyi_yenile(hwnd, st);
     }
 }
@@ -1000,7 +1003,7 @@ fn win32_execute_menu_cmd(
                 ) && let Ok(mut guard) = DURUM.lock()
                     && let Some(st) = guard.as_mut()
                 {
-                    let _ = st.state.download_url_to_path(&url, Some(path));
+                    let _ = st.state.start_download_async(&url, Some(path));
                     pencereyi_yenile(hwnd, st);
                 }
             }
@@ -3029,9 +3032,23 @@ unsafe extern "system" fn wnd_proc(
 
                         SetTextColor(hdc, rgb(eff_fg.r, eff_fg.g, eff_fg.b));
 
-                        let draw_x = scale_px(komut.x as i32 + 8, zoom);
-                        let draw_y =
-                            canvas_top + scale_px(anka_paint::effective_draw_y(komut, scroll_y), zoom);
+                        let view_w_logical = ((client.right - client.left).max(120) * 100
+                            / zoom as i32)
+                            .max(120);
+                        let view_h_logical = (((client.bottom - STATUS_HEIGHT - canvas_top)
+                            .max(120))
+                            * 100
+                            / zoom as i32)
+                            .max(120);
+                        let (ex, ey) = anka_paint::effective_draw_rect(
+                            komut,
+                            0,
+                            scroll_y,
+                            view_w_logical,
+                            view_h_logical,
+                        );
+                        let draw_x = scale_px(ex + 8, zoom);
+                        let draw_y = canvas_top + scale_px(ey, zoom);
                         let scaled_w = scale_px(komut.width as i32, zoom).max(1);
                         let scaled_h = scale_px(komut.height as i32, zoom).max(1);
 
@@ -3403,13 +3420,18 @@ unsafe extern "system" fn wnd_proc(
                                     } else {
                                         typed.to_string()
                                     };
+                                    let inner_w =
+                                        (komut.width as i32 - (komut.padding as i32 * 2) - 10)
+                                            .max(24);
                                     if is_focused_input
                                         && let Some((sel_s, sel_e)) =
                                             st.state.input_selection_range()
                                     {
                                         let char_len = visible.chars().count();
                                         let sel_brush = CreateSolidBrush(rgb(219, 234, 254));
-                                        if (sel_s == 0 && sel_e >= char_len) || komut.is_multiline {
+                                        let ret_str = if (sel_s == 0 && sel_e >= char_len)
+                                            || komut.is_multiline
+                                        {
                                             let sel_rect = RECT {
                                                 left: box_rect.left + 2,
                                                 top: box_rect.top + 2,
@@ -3417,26 +3439,39 @@ unsafe extern "system" fn wnd_proc(
                                                 bottom: (box_rect.bottom - 2).max(box_rect.top + 3),
                                             };
                                             FillRect(hdc, &sel_rect, sel_brush);
+                                            visible
                                         } else {
+                                            let (win_str, h_off, rel_cur) =
+                                                BrowserState::format_focused_window_with_caret(
+                                                    &visible,
+                                                    st.state.input_cursor(),
+                                                    inner_w,
+                                                    komut.font_size as i32,
+                                                );
+                                            let win_len = win_str.chars().count();
+                                            let vis_sel_s = sel_s.saturating_sub(h_off).min(win_len);
+                                            let vis_sel_e = sel_e.saturating_sub(h_off).min(win_len);
                                             let pad_px = scale_px(komut.padding as i32, zoom);
                                             let char_w = ((font_px * 56) / 100).max(4);
                                             let base_x = draw_x + pad_x + pad_px;
                                             let min_x = box_rect.left + 2;
                                             let max_x = (box_rect.right - 2).max(min_x + 2);
-                                            let x0 = (base_x + (sel_s as i32) * char_w)
-                                                .clamp(min_x, max_x);
-                                            let x1 = (base_x + (sel_e as i32) * char_w)
-                                                .clamp(min_x, max_x)
-                                                .max(x0 + 3);
-                                            let sel_rect = RECT {
-                                                left: x0,
-                                                top: box_rect.top + 3,
-                                                right: x1,
-                                                bottom: (box_rect.bottom - 3).max(box_rect.top + 5),
-                                            };
-                                            FillRect(hdc, &sel_rect, sel_brush);
-                                            let cx = (base_x
-                                                + (st.state.input_cursor() as i32) * char_w)
+                                            if vis_sel_e > vis_sel_s {
+                                                let x0 = (base_x + (vis_sel_s as i32) * char_w)
+                                                    .clamp(min_x, max_x);
+                                                let x1 = (base_x + (vis_sel_e as i32) * char_w)
+                                                    .clamp(min_x, max_x)
+                                                    .max(x0 + 3);
+                                                let sel_rect = RECT {
+                                                    left: x0,
+                                                    top: box_rect.top + 3,
+                                                    right: x1,
+                                                    bottom: (box_rect.bottom - 3)
+                                                        .max(box_rect.top + 5),
+                                                };
+                                                FillRect(hdc, &sel_rect, sel_brush);
+                                            }
+                                            let cx = (base_x + (rel_cur as i32) * char_w)
                                                 .clamp(min_x, max_x.saturating_sub(2).max(min_x));
                                             let caret_rect = RECT {
                                                 left: cx,
@@ -3447,9 +3482,19 @@ unsafe extern "system" fn wnd_proc(
                                             let caret_brush = CreateSolidBrush(rgb(37, 99, 235));
                                             FillRect(hdc, &caret_rect, caret_brush);
                                             DeleteObject(caret_brush as HGDIOBJ);
-                                        }
+                                            win_str
+                                        };
                                         DeleteObject(sel_brush as HGDIOBJ);
-                                        visible
+                                        ret_str
+                                    } else if is_focused_input && !komut.is_multiline {
+                                        let (win_str, _h_off, rel_cur) =
+                                            BrowserState::format_focused_window_with_caret(
+                                                &visible,
+                                                st.state.input_cursor(),
+                                                inner_w,
+                                                komut.font_size as i32,
+                                            );
+                                        BrowserState::format_focused_with_caret(&win_str, rel_cur)
                                     } else if is_focused_input {
                                         BrowserState::format_focused_with_caret(
                                             &visible,
@@ -3468,6 +3513,22 @@ unsafe extern "system" fn wnd_proc(
                             };
 
                             if !gorsel_cizildi && !render_text.is_empty() {
+                                let clip_saved = if komut.input_name.is_some()
+                                    || komut.tag == "button"
+                                    || komut.is_submit
+                                {
+                                    let dc_id = SaveDC(hdc);
+                                    IntersectClipRect(
+                                        hdc,
+                                        box_rect.left + 1,
+                                        box_rect.top + 1,
+                                        (box_rect.right - 1).max(box_rect.left + 2),
+                                        (box_rect.bottom - 1).max(box_rect.top + 2),
+                                    );
+                                    Some(dc_id)
+                                } else {
+                                    None
+                                };
                                 SetTextColor(hdc, rgb(text_color.r, text_color.g, text_color.b));
                                 let pad = scale_px(komut.padding as i32, zoom);
                                 let box_w = (box_rect.right - box_rect.left).max(1);
@@ -3520,6 +3581,9 @@ unsafe extern "system" fn wnd_proc(
                                         wide_render.as_ptr(),
                                         (wide_render.len() - 1) as i32,
                                     );
+                                }
+                                if let Some(dc_id) = clip_saved {
+                                    RestoreDC(hdc, dc_id);
                                 }
                             }
 

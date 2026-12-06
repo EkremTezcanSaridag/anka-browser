@@ -212,45 +212,232 @@ impl DomNode {
         None
     }
 
-    /// Tek bir DOM öğesinin basit seçici (`#id`, `.class`, `tag`, `tag.class`) ile eşleşip eşleşmediğini kontrol eder.
+    /// Tek bir DOM öğesinin bileşik seçici (`tag#id.c1.c2[attr="val"]`) ile eşleşip eşleşmediğini kontrol eder.
     fn matches_simple_selector(&self, sel: &str) -> bool {
         let NodeType::Element(tag_name) = &self.node_type else {
             return false;
         };
-        if let Some(target_id) = sel.strip_prefix('#') {
-            self.get_attribute("id").is_some_and(|v| v.trim() == target_id)
-        } else if let Some(target_cls) = sel.strip_prefix('.') {
-            self.get_attribute("class")
-                .is_some_and(|c| c.split_whitespace().any(|w| w == target_cls))
-        } else if let Some((t, cls)) = sel.split_once('.') {
-            tag_name.eq_ignore_ascii_case(t)
-                && self
-                    .get_attribute("class")
-                    .is_some_and(|c| c.split_whitespace().any(|w| w == cls))
-        } else {
-            tag_name.eq_ignore_ascii_case(sel)
+        let mut s = sel.trim();
+        if s.is_empty() {
+            return false;
         }
+        if s == "*" {
+            return true;
+        }
+
+        let mut i = 0usize;
+        let bytes = s.as_bytes();
+        // Başta etiket adı varsa (`tag#...`, `tag.cls`, `tag[...]`, veya sadece `tag`) oku:
+        if !matches!(bytes[0], b'#' | b'.' | b'[') {
+            while i < bytes.len() && !matches!(bytes[i], b'#' | b'.' | b'[') {
+                i += 1;
+            }
+            let expected_tag = &s[..i];
+            if expected_tag != "*" && !tag_name.eq_ignore_ascii_case(expected_tag) {
+                return false;
+            }
+            s = &s[i..];
+        }
+
+        let chars: Vec<char> = s.chars().collect();
+        let mut pos = 0usize;
+        while pos < chars.len() {
+            match chars[pos] {
+                '#' => {
+                    pos += 1;
+                    let start = pos;
+                    while pos < chars.len() && !matches!(chars[pos], '#' | '.' | '[') {
+                        pos += 1;
+                    }
+                    let tid: String = chars[start..pos].iter().collect();
+                    if tid.is_empty()
+                        || !self.get_attribute("id").is_some_and(|v| v.trim() == tid)
+                    {
+                        return false;
+                    }
+                }
+                '.' => {
+                    pos += 1;
+                    let start = pos;
+                    while pos < chars.len() && !matches!(chars[pos], '#' | '.' | '[') {
+                        pos += 1;
+                    }
+                    let tcls: String = chars[start..pos].iter().collect();
+                    if tcls.is_empty()
+                        || !self
+                            .get_attribute("class")
+                            .is_some_and(|c| c.split_whitespace().any(|w| w == tcls))
+                    {
+                        return false;
+                    }
+                }
+                '[' => {
+                    pos += 1;
+                    let start = pos;
+                    let mut in_quote = None;
+                    while pos < chars.len() {
+                        let ch = chars[pos];
+                        if let Some(q) = in_quote {
+                            if ch == q {
+                                in_quote = None;
+                            }
+                            pos += 1;
+                        } else if ch == '"' || ch == '\'' {
+                            in_quote = Some(ch);
+                            pos += 1;
+                        } else if ch == ']' {
+                            break;
+                        } else {
+                            pos += 1;
+                        }
+                    }
+                    let inner: String = chars[start..pos].iter().collect();
+                    if pos < chars.len() && chars[pos] == ']' {
+                        pos += 1;
+                    }
+                    let inner = inner.trim();
+                    if let Some((attr_k, raw_v)) = inner.split_once('=') {
+                        let key = attr_k.trim();
+                        let val = raw_v
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'');
+                        if !self.get_attribute(key).is_some_and(|v| v == val) {
+                            return false;
+                        }
+                    } else if self.get_attribute(inner).is_none() {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
-    /// Basit CSS seçiciyle (`#id`, `.class`, `tag`, `tag.class`) eşleşen ilk düğümü bulur (`document.querySelector`).
+    /// Tekil veya birleşik CSS seçicisinin (`a, b`, `.kapsayici > .ogre`, `.kutu span`)
+    /// `ancestors` bağlamı ile bu düğüme uyup uymadığını kontrol eder.
+    pub fn matches_selector_with_ancestors(&self, selector: &str, ancestors: &[&DomNode]) -> bool {
+        if !matches!(self.node_type, NodeType::Element(ref tag) if !matches!(tag.as_str(), "document" | "#document"))
+        {
+            return false;
+        }
+        split_selector_commas(selector)
+            .into_iter()
+            .any(|part| matches_selector_chain(self, ancestors, &part))
+    }
+
+    /// Öğenin verilen CSS seçicisi (`div.kart`, `[data-id="1"]`, `a, button`) ile eşleşip eşleşmediğini kontrol eder (`el.matches(...)`).
+    pub fn matches_selector(&self, selector: &str) -> bool {
+        self.matches_selector_with_ancestors(selector, &[])
+    }
+
+    /// Ağaç içinde `target_id` öğesini ata zinciriyle bulup `selector` ile eşleşip eşleşmediğini döndürür (`el.matches(...)`).
+    pub fn node_matches_selector(&self, target_id: &str, selector: &str) -> bool {
+        fn walk<'a>(
+            node: &'a DomNode,
+            target_id: &str,
+            selector: &str,
+            ancestors: &mut Vec<&'a DomNode>,
+        ) -> Option<bool> {
+            if node.matches_target(target_id) {
+                return Some(node.matches_selector_with_ancestors(selector, ancestors));
+            }
+            ancestors.push(node);
+            for ch in &node.children {
+                if let Some(res) = walk(ch, target_id, selector, ancestors) {
+                    return Some(res);
+                }
+            }
+            ancestors.pop();
+            None
+        }
+        let mut ancestors = Vec::new();
+        walk(self, target_id, selector, &mut ancestors).unwrap_or(false)
+    }
+
+    /// `target_id` öğesinin kendisinden başlayarak yukarı ata zincirinde `selector` ile eşleşen en yakın öğenin
+    /// kararlı DOM referansını döndürür (`el.closest(...)`).
+    pub fn find_closest_selector_ref(
+        &mut self,
+        target_id: &str,
+        selector: &str,
+        counter: &mut usize,
+    ) -> Option<String> {
+        fn find_path(node: &DomNode, target_id: &str, path: &mut Vec<usize>) -> bool {
+            if node.matches_target(target_id) {
+                return true;
+            }
+            for (idx, child) in node.children.iter().enumerate() {
+                path.push(idx);
+                if find_path(child, target_id, path) {
+                    return true;
+                }
+                path.pop();
+            }
+            false
+        }
+
+        let mut path: Vec<usize> = Vec::new();
+        let found_at_root = self.matches_target(target_id);
+        if !found_at_root && !find_path(self, target_id, &mut path) {
+            return None;
+        }
+
+        let matched_depth = {
+            let mut nodes_along_path: Vec<&DomNode> = Vec::with_capacity(path.len() + 1);
+            let mut cursor: &DomNode = self;
+            nodes_along_path.push(cursor);
+            for &idx in &path {
+                cursor = cursor.children.get(idx)?;
+                nodes_along_path.push(cursor);
+            }
+            (0..nodes_along_path.len()).rev().find(|&depth| {
+                let cand = nodes_along_path[depth];
+                cand.matches_selector_with_ancestors(selector, &nodes_along_path[..depth])
+            })?
+        };
+
+        let target = descend_node_mut(self, &path[..matched_depth])?;
+        Some(target.ensure_element_ref(counter))
+    }
+
+    /// CSS seçiciyle (`#id`, `.class`, `tag`, `tag.class`, `[attr]`, `.a > .b`, `.a .b`) eşleşen ilk düğümü bulur (`document.querySelector`).
     pub fn find_by_selector_mut(&mut self, selector: &str) -> Option<&mut DomNode> {
         let sel = selector.trim();
         if sel.is_empty() {
             return None;
         }
-        if self.matches_simple_selector(sel) {
-            return Some(self);
-        }
-
-        for child in &mut self.children {
-            if let Some(found) = child.find_by_selector_mut(sel) {
-                return Some(found);
+        fn find_match_path<'a>(
+            node: &'a DomNode,
+            sel: &str,
+            ancestors: &mut Vec<&'a DomNode>,
+            path: &mut Vec<usize>,
+        ) -> bool {
+            if node.matches_selector_with_ancestors(sel, ancestors) {
+                return true;
             }
+            ancestors.push(node);
+            for (idx, child) in node.children.iter().enumerate() {
+                path.push(idx);
+                if find_match_path(child, sel, ancestors, path) {
+                    return true;
+                }
+                path.pop();
+            }
+            ancestors.pop();
+            false
         }
-        None
+        let mut ancestors = Vec::new();
+        let mut path = Vec::new();
+        if !find_match_path(self, sel, &mut ancestors, &mut path) {
+            return None;
+        }
+        let target = descend_node_mut(self, &path)?;
+        Some(target)
     }
 
-    /// Basit CSS seçiciyle (`#id`, `.class`, `tag`, `tag.class`) eşleşen tüm öğeler için kararlı DOM referansları üretir (`document.querySelectorAll`).
+    /// CSS seçiciyle eşleşen tüm öğeler için kararlı DOM referansları üretir (`document.querySelectorAll`).
     pub fn collect_selector_refs(
         &mut self,
         selector: &str,
@@ -261,11 +448,35 @@ impl DomNode {
         if sel.is_empty() {
             return;
         }
-        if self.matches_simple_selector(sel) {
-            out.push(self.ensure_element_ref(counter));
+        fn collect_paths<'a>(
+            node: &'a DomNode,
+            sel: &str,
+            ancestors: &mut Vec<&'a DomNode>,
+            cur_path: &mut Vec<usize>,
+            paths: &mut Vec<Vec<usize>>,
+        ) {
+            if node.matches_selector_with_ancestors(sel, ancestors) {
+                paths.push(cur_path.clone());
+            }
+            ancestors.push(node);
+            for (idx, child) in node.children.iter().enumerate() {
+                cur_path.push(idx);
+                collect_paths(child, sel, ancestors, cur_path, paths);
+                cur_path.pop();
+            }
+            ancestors.pop();
         }
-        for child in &mut self.children {
-            child.collect_selector_refs(sel, counter, out);
+        let paths = {
+            let mut ancestors = Vec::new();
+            let mut cur_path = Vec::new();
+            let mut paths = Vec::new();
+            collect_paths(self, sel, &mut ancestors, &mut cur_path, &mut paths);
+            paths
+        };
+        for path in paths {
+            if let Some(target) = descend_node_mut(self, &path) {
+                out.push(target.ensure_element_ref(counter));
+            }
         }
     }
 
@@ -845,6 +1056,137 @@ fn collect_styles(node: &DomNode, out: &mut String) {
     }
 }
 
+fn descend_node_mut<'a>(mut cur: &'a mut DomNode, path: &[usize]) -> Option<&'a mut DomNode> {
+    for &idx in path {
+        cur = cur.children.get_mut(idx)?;
+    }
+    Some(cur)
+}
+
+/// Virgülle ayrılmış üst düzey seçici parçalarını (`a, b`) tırnak/parantez içini koruyarak böler.
+fn split_selector_commas(selector: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut bracket = 0usize;
+    let mut in_quote: Option<char> = None;
+    for ch in selector.chars() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            cur.push(ch);
+        } else if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+            cur.push(ch);
+        } else if ch == '[' {
+            bracket += 1;
+            cur.push(ch);
+        } else if ch == ']' {
+            bracket = bracket.saturating_sub(1);
+            cur.push(ch);
+        } else if ch == ',' && bracket == 0 {
+            let t = cur.trim().to_string();
+            if !t.is_empty() {
+                parts.push(t);
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let t = cur.trim().to_string();
+    if !t.is_empty() {
+        parts.push(t);
+    }
+    parts
+}
+
+/// Birleştirici (` ` torun veya `>` doğrudan çocuk) zincirini tek seçici parçasına (`part`) göre eşleştirir.
+fn matches_selector_chain(node: &DomNode, ancestors: &[&DomNode], part: &str) -> bool {
+    let mut seq: Vec<(bool, String)> = Vec::new(); // (direct_child_of_prev, selector)
+    let chars: Vec<char> = part.trim().chars().collect();
+    let mut i = 0usize;
+    let mut next_direct = false;
+
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        if chars[i] == '>' {
+            next_direct = true;
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut bracket = 0usize;
+        let mut in_quote: Option<char> = None;
+        while i < chars.len() {
+            let ch = chars[i];
+            if let Some(q) = in_quote {
+                if ch == q {
+                    in_quote = None;
+                }
+                i += 1;
+            } else if ch == '"' || ch == '\'' {
+                in_quote = Some(ch);
+                i += 1;
+            } else if ch == '[' {
+                bracket += 1;
+                i += 1;
+            } else if ch == ']' {
+                bracket = bracket.saturating_sub(1);
+                i += 1;
+            } else if bracket == 0 && (ch.is_whitespace() || ch == '>') {
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        let tok: String = chars[start..i].iter().collect();
+        if !tok.is_empty() {
+            seq.push((next_direct, tok));
+            next_direct = false;
+        }
+    }
+
+    let Some((_, last_sel)) = seq.last() else {
+        return false;
+    };
+    if !node.matches_simple_selector(last_sel) {
+        return false;
+    }
+    let mut anc_idx = ancestors.len();
+    for s_idx in (0..seq.len().saturating_sub(1)).rev() {
+        let direct = seq[s_idx + 1].0;
+        let wanted = &seq[s_idx].1;
+        if direct {
+            if anc_idx == 0 {
+                return false;
+            }
+            anc_idx -= 1;
+            if !ancestors[anc_idx].matches_simple_selector(wanted) {
+                return false;
+            }
+        } else {
+            let mut found = false;
+            while anc_idx > 0 {
+                anc_idx -= 1;
+                if ancestors[anc_idx].matches_simple_selector(wanted) {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -993,5 +1335,32 @@ mod tests {
         assert!(!cikti.contains("alert"));
         assert!(!cikti.contains("<script"));
         assert_eq!(kutu.children.len(), 2);
+    }
+
+    #[test]
+    fn test_v048_matches_ve_closest_seciciler() {
+        let mut kok = parse_html(
+            "<body><section class=\"kart\" data-id=\"42\"><div class=\"ic\"><span id=\"hedef\" class=\"vurgu aktif\">Metin</span></div></section></body>",
+        );
+        assert!(kok.node_matches_selector("hedef", "span.vurgu.aktif"));
+        assert!(kok.node_matches_selector("hedef", ".kart > .ic > span#hedef"));
+        assert!(!kok.node_matches_selector("hedef", "button"));
+
+        let mut ctr = 0usize;
+        let closest_div = kok
+            .find_closest_selector_ref("hedef", ".ic", &mut ctr)
+            .expect(".ic bulunmali");
+        assert!(closest_div.starts_with("qsa:"));
+
+        let closest_sec = kok
+            .find_closest_selector_ref("hedef", "section[data-id=\"42\"]", &mut ctr)
+            .expect("section bulunmali");
+        assert!(closest_sec.starts_with("qsa:"));
+        assert_ne!(closest_div, closest_sec);
+
+        assert!(
+            kok.find_closest_selector_ref("hedef", "form.yok", &mut ctr)
+                .is_none()
+        );
     }
 }

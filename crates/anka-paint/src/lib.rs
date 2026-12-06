@@ -1171,6 +1171,10 @@ pub struct PaintCommand {
     pub bg_gradient: Option<(RgbColor, RgbColor, bool)>,
     pub is_fixed: bool,
     pub sticky_top: Option<i32>,
+    pub sticky_bottom: Option<i32>,
+    pub sticky_left: Option<i32>,
+    pub sticky_right: Option<i32>,
+    pub sticky_bounds: Option<(i32, i32, i32, i32)>,
     pub has_oninput: bool,
     pub text_decoration: u8,
     pub border_sides: u8,
@@ -1181,12 +1185,66 @@ pub struct PaintCommand {
     pub scroll_offset_y: u32,
 }
 
-/// `is_fixed` ve `sticky_top` konumlandırmasını dikkate alarak çizim Y koordinatını hesaplar.
+/// CSS `position: fixed | sticky` (`top`, `bottom`, `left`, `right` ve kapsayıcı sınırları) kurallarına göre çizim `(x, y)` koordinatını hesaplar.
+pub fn effective_draw_rect(
+    cmd: &PaintCommand,
+    scroll_x: i32,
+    scroll_y: i32,
+    viewport_w: i32,
+    viewport_h: i32,
+) -> (i32, i32) {
+    if cmd.is_fixed {
+        return (cmd.x as i32, cmd.y as i32);
+    }
+    let base_x = cmd.x as i32 - scroll_x;
+    let base_y = cmd.y as i32 - scroll_y;
+    let mut dx = base_x;
+    let mut dy = base_y;
+
+    if let Some(st) = cmd.sticky_top {
+        dy = dy.max(st);
+    }
+    if let Some(sb) = cmd.sticky_bottom {
+        let target = viewport_h - sb - cmd.height as i32;
+        dy = dy.min(target);
+    }
+    if let Some(sl) = cmd.sticky_left {
+        dx = dx.max(sl);
+    }
+    if let Some(sr) = cmd.sticky_right {
+        let target = viewport_w - sr - cmd.width as i32;
+        dx = dx.min(target);
+    }
+
+    if let Some((bmin_x, bmin_y, bmax_x, bmax_y)) = cmd.sticky_bounds {
+        let floor_y = bmin_y - scroll_y;
+        let ceil_y = (bmax_y - scroll_y - cmd.height as i32).max(floor_y);
+        if cmd.sticky_top.is_some() {
+            dy = dy.min(ceil_y).max(base_y.min(ceil_y));
+        } else if cmd.sticky_bottom.is_some() {
+            dy = dy.max(floor_y).min(base_y.max(floor_y));
+        } else {
+            dy = dy.clamp(floor_y.min(ceil_y), ceil_y.max(floor_y));
+        }
+
+        let floor_x = bmin_x - scroll_x;
+        let ceil_x = (bmax_x - scroll_x - cmd.width as i32).max(floor_x);
+        if cmd.sticky_left.is_some() {
+            dx = dx.min(ceil_x).max(base_x.min(ceil_x));
+        } else if cmd.sticky_right.is_some() {
+            dx = dx.max(floor_x).min(base_x.max(floor_x));
+        }
+    }
+
+    (dx, dy)
+}
+
+/// `is_fixed` ve `sticky_top` (ebeveyn alt sınırı dahil) konumlandırmasını dikkate alarak çizim Y koordinatını hesaplar.
 pub fn effective_draw_y(cmd: &PaintCommand, scroll_y: i32) -> i32 {
     if cmd.is_fixed {
         cmd.y as i32
-    } else if let Some(st) = cmd.sticky_top {
-        (cmd.y as i32 - scroll_y).max(st)
+    } else if cmd.sticky_top.is_some() || cmd.sticky_bounds.is_some() {
+        effective_draw_rect(cmd, 0, scroll_y, 1280, 720).1
     } else {
         cmd.y as i32 - scroll_y
     }
@@ -1378,6 +1436,10 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             bg_gradient,
             is_fixed: b.is_fixed,
             sticky_top: b.sticky_top,
+            sticky_bottom: b.sticky_bottom,
+            sticky_left: b.sticky_left,
+            sticky_right: b.sticky_right,
+            sticky_bounds: b.sticky_bounds,
             has_oninput: b.has_oninput,
             text_decoration: b.text_decoration,
             border_sides: if border_color.is_some() { b.border_sides } else { 0 },
@@ -1793,5 +1855,59 @@ mod tests {
         let cmds = build_display_list(&[b_20_1, b_15_0, b_15_neg, b_10_999]);
         let sira: Vec<&str> = cmds.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(sira, vec!["S10_999", "S15_neg1", "S15_0", "S20_1"]);
+    }
+
+    #[test]
+    fn test_v048_sticky_yatay_ve_alt_sinirlar() {
+        let top_bounded = LayoutBox {
+            tag: "div".to_string(),
+            text: "UstYapiskan".to_string(),
+            x: 20,
+            y: 200,
+            width: 100,
+            height: 40,
+            sticky_top: Some(12),
+            sticky_bounds: Some((16, 150, 400, 320)),
+            ..LayoutBox::default()
+        };
+        let bottom_bounded = LayoutBox {
+            tag: "div".to_string(),
+            text: "AltYapiskan".to_string(),
+            x: 20,
+            y: 480,
+            width: 100,
+            height: 30,
+            sticky_bottom: Some(16),
+            sticky_bounds: Some((16, 120, 400, 520)),
+            ..LayoutBox::default()
+        };
+        let left_bounded = LayoutBox {
+            tag: "div".to_string(),
+            text: "SolYapiskan".to_string(),
+            x: 160,
+            y: 20,
+            width: 80,
+            height: 24,
+            sticky_left: Some(10),
+            sticky_bounds: Some((80, 20, 340, 120)),
+            ..LayoutBox::default()
+        };
+        let cmds = build_display_list(&[top_bounded, bottom_bounded, left_bounded]);
+
+        // scroll_y = 50 -> henuz ustten yapismaz: 200 - 50 = 150
+        assert_eq!(effective_draw_rect(&cmds[0], 0, 50, 800, 400), (20, 150));
+        // scroll_y = 220 -> tepeye 12px'te yapisir (ceil = 320 - 220 - 40 = 60 >= 12)
+        assert_eq!(effective_draw_rect(&cmds[0], 0, 220, 800, 400), (20, 12));
+        // scroll_y = 278 -> kapsayici alt sinirina (320 - 278 - 40 = 2) kelepcelenir
+        assert_eq!(effective_draw_rect(&cmds[0], 0, 278, 800, 400), (20, 2));
+
+        // Alt yapisma: viewport_h = 300, sticky_bottom = 16 -> target = 300 - 16 - 30 = 254
+        assert_eq!(effective_draw_rect(&cmds[1], 0, 0, 800, 300), (20, 254));
+        // Asagi kaydikca (scroll_y = 220 -> y-sy = 260) artık normal yerine oturur veya 254'te durur
+        assert_eq!(effective_draw_rect(&cmds[1], 0, 260, 800, 300), (20, 220));
+
+        // Yatay yapisma: scroll_x = 180 -> left 10px'te yapisir; scroll_x = 260 -> sağ sinir 340-260-80 = 0
+        assert_eq!(effective_draw_rect(&cmds[2], 180, 0, 800, 300), (10, 20));
+        assert_eq!(effective_draw_rect(&cmds[2], 260, 0, 800, 300), (0, 20));
     }
 }

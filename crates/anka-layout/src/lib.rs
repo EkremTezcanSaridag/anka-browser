@@ -83,6 +83,10 @@ pub struct LayoutBox {
     pub focus_bg_color: Option<String>,
     pub is_fixed: bool,
     pub sticky_top: Option<i32>,
+    pub sticky_bottom: Option<i32>,
+    pub sticky_left: Option<i32>,
+    pub sticky_right: Option<i32>,
+    pub sticky_bounds: Option<(i32, i32, i32, i32)>,
     pub has_oninput: bool,
     pub text_decoration: u8,
     pub border_sides: u8,
@@ -95,6 +99,8 @@ pub struct LayoutBox {
     pub hidden_by_visibility: bool,
     #[doc(hidden)]
     pub z_ctx: Option<(i32, i32)>,
+    #[doc(hidden)]
+    pub sticky_rel_insets: (i32, i32, i32, i32),
 }
 
 /// CSS `line-height` ölçüsü (`px` veya yazı boyutuna göre çarpan x100):
@@ -133,16 +139,276 @@ impl LineHeightSpec {
     }
 }
 
-/// CSS genişlik / maksimum genişlik ölçüsü (`px` veya `%`):
-#[derive(Clone, Copy)]
+/// CSS genişlik / yükseklik / esnek taban ölçüsü (`px`, `%` veya `calc(...)` doğrusal bileşimi):
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SizeSpec {
     Px(u32),
     Percent(u32),
+    Calc { pct_milli: i32, px_milli: i32 },
+}
+
+#[derive(Clone, Copy)]
+struct CalcVal {
+    pct: f64,
+    px: f64,
+    unitless: bool,
+}
+
+struct CalcParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    font_size: f64,
+    viewport_w: f64,
+    viewport_h: f64,
+}
+
+impl<'a> CalcParser<'a> {
+    fn new(src: &'a str, font_size: u32, viewport_w: u32, viewport_h: u32) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            pos: 0,
+            font_size: font_size.max(8) as f64,
+            viewport_w: viewport_w.max(120) as f64,
+            viewport_h: viewport_h.max(120) as f64,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn starts_with_ci(&mut self, kw: &str) -> bool {
+        self.skip_ws();
+        let rem = &self.bytes[self.pos..];
+        rem.get(..kw.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(kw.as_bytes()))
+    }
+
+    fn parse_expr(&mut self) -> Option<CalcVal> {
+        let mut left = self.parse_term()?;
+        while let Some(op) = self.peek() {
+            match op {
+                b'+' => {
+                    self.pos += 1;
+                    let right = self.parse_term()?;
+                    left = CalcVal {
+                        pct: left.pct + right.pct,
+                        px: left.px + right.px,
+                        unitless: left.unitless && right.unitless,
+                    };
+                }
+                b'-' => {
+                    self.pos += 1;
+                    let right = self.parse_term()?;
+                    left = CalcVal {
+                        pct: left.pct - right.pct,
+                        px: left.px - right.px,
+                        unitless: left.unitless && right.unitless,
+                    };
+                }
+                _ => break,
+            }
+        }
+        Some(left)
+    }
+
+    fn parse_term(&mut self) -> Option<CalcVal> {
+        let mut left = self.parse_factor()?;
+        while let Some(op) = self.peek() {
+            match op {
+                b'*' => {
+                    self.pos += 1;
+                    let right = self.parse_factor()?;
+                    left = if right.unitless {
+                        CalcVal {
+                            pct: left.pct * right.px,
+                            px: left.px * right.px,
+                            unitless: left.unitless,
+                        }
+                    } else if left.unitless {
+                        CalcVal {
+                            pct: right.pct * left.px,
+                            px: right.px * left.px,
+                            unitless: false,
+                        }
+                    } else {
+                        return None;
+                    };
+                }
+                b'/' => {
+                    self.pos += 1;
+                    let right = self.parse_factor()?;
+                    if !right.unitless || right.px.abs() < 1e-9 {
+                        return None;
+                    }
+                    left = CalcVal {
+                        pct: left.pct / right.px,
+                        px: left.px / right.px,
+                        unitless: left.unitless,
+                    };
+                }
+                _ => break,
+            }
+        }
+        Some(left)
+    }
+
+    fn parse_factor(&mut self) -> Option<CalcVal> {
+        let ch = self.peek()?;
+        if ch == b'+' {
+            self.pos += 1;
+            return self.parse_factor();
+        }
+        if ch == b'-' {
+            self.pos += 1;
+            let v = self.parse_factor()?;
+            return Some(CalcVal {
+                pct: -v.pct,
+                px: -v.px,
+                unitless: v.unitless,
+            });
+        }
+        if self.starts_with_ci("calc(") {
+            self.pos += 5;
+            let inner = self.parse_expr()?;
+            if self.peek() == Some(b')') {
+                self.pos += 1;
+                return Some(inner);
+            }
+            return None;
+        }
+        if ch == b'(' {
+            self.pos += 1;
+            let inner = self.parse_expr()?;
+            if self.peek() == Some(b')') {
+                self.pos += 1;
+                return Some(inner);
+            }
+            return None;
+        }
+        let start = self.pos;
+        let mut saw_digit = false;
+        let mut saw_dot = false;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b.is_ascii_digit() {
+                saw_digit = true;
+                self.pos += 1;
+            } else if b == b'.' && !saw_dot {
+                saw_dot = true;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if !saw_digit {
+            return None;
+        }
+        let num_str = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        let num: f64 = num_str.parse().ok()?;
+        let u_start = self.pos;
+        while self.pos < self.bytes.len()
+            && (self.bytes[self.pos].is_ascii_alphabetic() || self.bytes[self.pos] == b'%')
+        {
+            self.pos += 1;
+        }
+        let unit = std::str::from_utf8(&self.bytes[u_start..self.pos])
+            .ok()?
+            .to_ascii_lowercase();
+        match unit.as_str() {
+            "" => Some(CalcVal {
+                pct: 0.0,
+                px: num,
+                unitless: num.abs() >= 1e-9,
+            }),
+            "px" => Some(CalcVal {
+                pct: 0.0,
+                px: num,
+                unitless: false,
+            }),
+            "%" => Some(CalcVal {
+                pct: num,
+                px: 0.0,
+                unitless: false,
+            }),
+            "em" => Some(CalcVal {
+                pct: 0.0,
+                px: num * self.font_size,
+                unitless: false,
+            }),
+            "rem" => Some(CalcVal {
+                pct: 0.0,
+                px: num * 16.0,
+                unitless: false,
+            }),
+            "vw" => Some(CalcVal {
+                pct: 0.0,
+                px: num * self.viewport_w / 100.0,
+                unitless: false,
+            }),
+            "vh" => Some(CalcVal {
+                pct: 0.0,
+                px: num * self.viewport_h / 100.0,
+                unitless: false,
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn eval_css_calc_expr(
+    val: &str,
+    font_size: u32,
+    viewport_w: u32,
+    viewport_h: u32,
+) -> Option<(f64, f64)> {
+    let clean = val
+        .trim()
+        .strip_suffix("!important")
+        .unwrap_or(val.trim())
+        .trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let mut parser = CalcParser::new(clean, font_size, viewport_w, viewport_h);
+    let res = parser.parse_expr()?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return None;
+    }
+    Some((res.pct, res.px))
 }
 
 impl SizeSpec {
-    fn parse(val: &str) -> Option<Self> {
-        let temiz = val.split_whitespace().next()?.trim().to_lowercase();
+    fn parse_with_ctx(val: &str, font_size: u32, viewport_w: u32) -> Option<Self> {
+        let trimmed = val
+            .trim()
+            .strip_suffix("!important")
+            .unwrap_or(val.trim())
+            .trim()
+            .to_lowercase();
+        if trimmed.starts_with("calc(")
+            || trimmed.contains("em")
+            || trimmed.contains("vw")
+            || trimmed.contains("vh")
+        {
+            let (pct, px) = eval_css_calc_expr(&trimmed, font_size, viewport_w, 600)?;
+            if pct.abs() < 1e-6 && px >= 0.0 {
+                return Some(SizeSpec::Px(px.round() as u32));
+            }
+            return Some(SizeSpec::Calc {
+                pct_milli: (pct * 1000.0).round() as i32,
+                px_milli: (px * 1000.0).round() as i32,
+            });
+        }
+        let temiz = trimmed.split_whitespace().next()?.trim();
         if let Some(p) = temiz.strip_suffix('%') {
             return p.trim().parse::<u32>().ok().map(SizeSpec::Percent);
         }
@@ -156,6 +422,14 @@ impl SizeSpec {
         match self {
             SizeSpec::Px(px) => px,
             SizeSpec::Percent(pct) => (parent_width * pct.min(100)) / 100,
+            SizeSpec::Calc {
+                pct_milli,
+                px_milli,
+            } => {
+                let total = (parent_width as i64 * pct_milli as i64) / 100_000
+                    + (px_milli as i64 / 1000);
+                total.max(0) as u32
+            }
         }
     }
 }
@@ -204,10 +478,12 @@ struct ResolvedStyle {
     margin_auto_x: bool,
     gap: u32,
     width: Option<SizeSpec>,
+    min_width: Option<SizeSpec>,
     max_width: Option<SizeSpec>,
     height: Option<SizeSpec>,
     min_height: Option<SizeSpec>,
     max_height: Option<SizeSpec>,
+    viewport_w: u32,
     display: String,
     flex_direction: Option<String>,
     flex_wrap: Option<String>,
@@ -268,10 +544,12 @@ impl Default for ResolvedStyle {
             margin_auto_x: false,
             gap: 12,
             width: None,
+            min_width: None,
             max_width: None,
             height: None,
             min_height: None,
             max_height: None,
+            viewport_w: 1024,
             display: "block".to_string(),
             flex_direction: None,
             flex_wrap: None,
@@ -983,21 +1261,48 @@ fn extract_root_css_vars(rules: &[CssRule], viewport_width: u32) -> HashMap<Stri
     vars
 }
 
-/// CSS piksel değerini (`"12px"`, `"16"`, `"10px 20px"` -> ilk sayı `10`) güvenli şekilde `u32` olarak çözer.
-fn parse_px(val: &str) -> Option<u32> {
-    let first = val.split_whitespace().next()?.trim();
+/// CSS piksel / uzunluk değerini (`"12px"`, `"16"`, `"calc(10px + 6px)"`, `"2em"`) bağlamla `u32` çözer.
+fn parse_px_ctx(val: &str, font_size: u32, viewport_w: u32) -> Option<u32> {
+    let clean = val
+        .trim()
+        .strip_suffix("!important")
+        .unwrap_or(val.trim())
+        .trim();
+    let lower = clean.to_lowercase();
+    if lower.starts_with("calc(")
+        || lower.contains("em")
+        || lower.contains("vw")
+        || lower.contains("vh")
+    {
+        let (pct, px) = eval_css_calc_expr(&lower, font_size, viewport_w, 600)?;
+        if pct.abs() < 1e-6 && px >= 0.0 {
+            return Some(px.round() as u32);
+        }
+        let resolved = (viewport_w as f64 * pct / 100.0) + px;
+        return (resolved >= 0.0).then_some(resolved.round() as u32);
+    }
+    let first = clean.split_whitespace().next()?.trim();
     first.trim_end_matches("px").trim().parse::<u32>().ok()
 }
 
-/// İşaretli CSS piksel değerini (`"-8px"`, `"12px"`) çözer (`top`, `left`, `right`, `bottom`).
-fn parse_signed_px(val: &str) -> Option<i32> {
-    let first = val
-        .split_whitespace()
-        .next()?
+/// İşaretli CSS piksel / uzunluk değerini (`"-8px"`, `"12px"`, `"calc(16px - 4px)"`) çözer (`top`, `left`, `right`, `bottom`).
+fn parse_signed_px_ctx(val: &str, font_size: u32, viewport_w: u32) -> Option<i32> {
+    let clean = val
         .trim()
         .strip_suffix("!important")
-        .unwrap_or(val.split_whitespace().next()?.trim())
+        .unwrap_or(val.trim())
         .trim();
+    let lower = clean.to_lowercase();
+    if lower.starts_with("calc(")
+        || lower.contains("em")
+        || lower.contains("vw")
+        || lower.contains("vh")
+    {
+        let (pct, px) = eval_css_calc_expr(&lower, font_size, viewport_w, 600)?;
+        let resolved = (viewport_w as f64 * pct / 100.0) + px;
+        return Some(resolved.round() as i32);
+    }
+    let first = clean.split_whitespace().next()?.trim();
     first.trim_end_matches("px").trim().parse::<i32>().ok()
 }
 
@@ -1407,12 +1712,12 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             }
         }
         "border-radius" => {
-            if let Some(px) = parse_px(raw_val) {
+            if let Some(px) = parse_px_ctx(raw_val, style.font_size, style.viewport_w) {
                 style.border_radius = px.min(32);
             }
         }
         "font-size" => {
-            if let Some(px) = parse_px(raw_val) {
+            if let Some(px) = parse_px_ctx(raw_val, style.font_size, style.viewport_w) {
                 style.font_size = px.clamp(10, 64);
             }
         }
@@ -1428,10 +1733,10 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
                 style.position = clean.to_string();
             }
         }
-        "top" => style.top = parse_signed_px(raw_val),
-        "left" => style.left = parse_signed_px(raw_val),
-        "right" => style.right = parse_signed_px(raw_val),
-        "bottom" => style.bottom = parse_signed_px(raw_val),
+        "top" => style.top = parse_signed_px_ctx(raw_val, style.font_size, style.viewport_w),
+        "left" => style.left = parse_signed_px_ctx(raw_val, style.font_size, style.viewport_w),
+        "right" => style.right = parse_signed_px_ctx(raw_val, style.font_size, style.viewport_w),
+        "bottom" => style.bottom = parse_signed_px_ctx(raw_val, style.font_size, style.viewport_w),
         "z-index" => {
             let clean = raw_val
                 .trim()
@@ -1443,7 +1748,9 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             }
         }
         "padding" => {
-            if let Some((t, r, b, l)) = parse_box_shorthand_px(raw_val) {
+            if let Some((t, r, b, l)) =
+                parse_box_shorthand_px_ctx(raw_val, style.font_size, style.viewport_w)
+            {
                 style.padding_top = t;
                 style.padding_right = r;
                 style.padding_bottom = b;
@@ -1453,60 +1760,76 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             }
         }
         "padding-top" => {
-            if let Some(px) = parse_px(raw_val) {
+            if let Some(px) = parse_px_ctx(raw_val, style.font_size, style.viewport_w) {
                 style.padding_top = px.min(48);
                 style.padding = style.padding_left.max(style.padding_top);
                 style.has_explicit_padding = true;
             }
         }
         "padding-right" => {
-            if let Some(px) = parse_px(raw_val) {
+            if let Some(px) = parse_px_ctx(raw_val, style.font_size, style.viewport_w) {
                 style.padding_right = px.min(48);
                 style.has_explicit_padding = true;
             }
         }
         "padding-bottom" => {
-            if let Some(px) = parse_px(raw_val) {
+            if let Some(px) = parse_px_ctx(raw_val, style.font_size, style.viewport_w) {
                 style.padding_bottom = px.min(48);
                 style.has_explicit_padding = true;
             }
         }
         "padding-left" => {
-            if let Some(px) = parse_px(raw_val) {
+            if let Some(px) = parse_px_ctx(raw_val, style.font_size, style.viewport_w) {
                 style.padding_left = px.min(48);
                 style.padding = style.padding_left.max(style.padding_top);
                 style.has_explicit_padding = true;
             }
         }
         "margin" => {
-            let (t, _r, b, _l, auto_x) = parse_margin_shorthand(raw_val);
+            let (t, _r, b, _l, auto_x) =
+                parse_margin_shorthand_ctx(raw_val, style.font_size, style.viewport_w);
             style.margin_top = t;
             style.margin_bottom = b;
             style.margin = t.max(b);
             style.margin_auto_x = auto_x;
         }
         "margin-top" => {
-            if let Some(px) = parse_px(raw_val) {
+            if let Some(px) = parse_px_ctx(raw_val, style.font_size, style.viewport_w) {
                 style.margin_top = px.min(64);
                 style.margin = style.margin_top.max(style.margin_bottom);
             }
         }
         "margin-bottom" => {
-            if let Some(px) = parse_px(raw_val) {
+            if let Some(px) = parse_px_ctx(raw_val, style.font_size, style.viewport_w) {
                 style.margin_bottom = px.min(64);
                 style.margin = style.margin_top.max(style.margin_bottom);
             }
         }
         "gap" => {
-            if let Some(px) = parse_px(raw_val) {
+            if let Some(px) = parse_px_ctx(raw_val, style.font_size, style.viewport_w) {
                 style.gap = px.min(48);
             }
         }
-        "width" => style.width = SizeSpec::parse(raw_val),
-        "max-width" => style.max_width = SizeSpec::parse(raw_val),
-        "height" => style.height = SizeSpec::parse(raw_val),
-        "min-height" => style.min_height = SizeSpec::parse(raw_val),
-        "max-height" => style.max_height = SizeSpec::parse(raw_val),
+        "width" => {
+            style.width = SizeSpec::parse_with_ctx(raw_val, style.font_size, style.viewport_w);
+        }
+        "min-width" => {
+            style.min_width = SizeSpec::parse_with_ctx(raw_val, style.font_size, style.viewport_w);
+        }
+        "max-width" => {
+            style.max_width = SizeSpec::parse_with_ctx(raw_val, style.font_size, style.viewport_w);
+        }
+        "height" => {
+            style.height = SizeSpec::parse_with_ctx(raw_val, style.font_size, style.viewport_w);
+        }
+        "min-height" => {
+            style.min_height =
+                SizeSpec::parse_with_ctx(raw_val, style.font_size, style.viewport_w);
+        }
+        "max-height" => {
+            style.max_height =
+                SizeSpec::parse_with_ctx(raw_val, style.font_size, style.viewport_w);
+        }
         "display" => style.display = raw_val.trim().to_lowercase(),
         "grid-template-columns" => style.grid_template_columns = Some(raw_val.trim().to_string()),
         "grid-column" => style.grid_column = Some(raw_val.trim().to_string()),
@@ -1652,7 +1975,9 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             let clean = v.strip_suffix("!important").unwrap_or(&v).trim();
             if clean == "auto" {
                 style.flex_basis = None;
-            } else if let Some(spec) = SizeSpec::parse(clean) {
+            } else if let Some(spec) =
+                SizeSpec::parse_with_ctx(clean, style.font_size, style.viewport_w)
+            {
                 style.flex_basis = Some(spec);
             }
         }
@@ -1668,15 +1993,15 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
                 style.flex_shrink = 1.0;
                 style.flex_basis = None;
             } else {
-                let parts: Vec<&str> = clean.split_whitespace().collect();
+                let parts = split_css_ws_top_level(clean);
                 let parse_basis_tok = |tok: &str| -> Option<SizeSpec> {
                     if tok == "auto" {
                         None
                     } else {
-                        SizeSpec::parse(tok)
+                        SizeSpec::parse_with_ctx(tok, style.font_size, style.viewport_w)
                     }
                 };
-                match parts.as_slice() {
+                match parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
                     [one] => {
                         if !one.ends_with("px")
                             && !one.ends_with('%')
@@ -1795,15 +2120,44 @@ fn normalize_font_family(val: &str) -> Option<String> {
     }
 }
 
-fn parse_box_shorthand_px(val: &str) -> Option<(u32, u32, u32, u32)> {
+fn split_css_ws_top_level(clean: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    for ch in clean.chars() {
+        if ch == '(' {
+            depth += 1;
+            cur.push(ch);
+        } else if ch == ')' {
+            depth = depth.saturating_sub(1);
+            cur.push(ch);
+        } else if ch.is_whitespace() && depth == 0 {
+            if !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+fn parse_box_shorthand_px_ctx(
+    val: &str,
+    font_size: u32,
+    viewport_w: u32,
+) -> Option<(u32, u32, u32, u32)> {
     let clean = val
         .trim()
         .strip_suffix("!important")
         .unwrap_or(val.trim())
         .trim();
-    let nums: Vec<u32> = clean
-        .split_whitespace()
-        .filter_map(|t| t.trim_end_matches("px").trim().parse::<u32>().ok())
+    let nums: Vec<u32> = split_css_ws_top_level(clean)
+        .into_iter()
+        .filter_map(|t| parse_px_ctx(&t, font_size, viewport_w))
         .map(|v| v.min(48))
         .collect();
     match nums.as_slice() {
@@ -1815,19 +2169,23 @@ fn parse_box_shorthand_px(val: &str) -> Option<(u32, u32, u32, u32)> {
     }
 }
 
-fn parse_margin_shorthand(val: &str) -> (u32, u32, u32, u32, bool) {
+fn parse_margin_shorthand_ctx(
+    val: &str,
+    font_size: u32,
+    viewport_w: u32,
+) -> (u32, u32, u32, u32, bool) {
     let clean = val
         .trim()
         .strip_suffix("!important")
         .unwrap_or(val.trim())
         .trim();
-    let tokens: Vec<Option<u32>> = clean
-        .split_whitespace()
+    let tokens: Vec<Option<u32>> = split_css_ws_top_level(clean)
+        .into_iter()
         .map(|t| {
             if t.eq_ignore_ascii_case("auto") {
                 None
             } else {
-                Some(t.trim_end_matches("px").trim().parse::<u32>().unwrap_or(0).min(64))
+                Some(parse_px_ctx(&t, font_size, viewport_w).unwrap_or(0).min(64))
             }
         })
         .collect();
@@ -1869,6 +2227,9 @@ fn effective_box_width(avail_width: u32, style: &ResolvedStyle) -> u32 {
             base.saturating_add(style.padding_left + style.padding_right)
         };
         w = with_pad.clamp(40, avail_width.max(40));
+    }
+    if let Some(min_spec) = style.min_width {
+        w = w.max(min_spec.resolve(avail_width).clamp(24, avail_width.max(24)));
     }
     if let Some(max_spec) = style.max_width {
         w = w.min(max_spec.resolve(avail_width).max(40));
@@ -1930,6 +2291,7 @@ fn resolve_element_style_pos(
         font_family: matches!(tag, "code" | "pre" | "kbd").then(|| "monospace".to_string()),
         white_space: (tag == "pre").then(|| "pre".to_string()),
         css_vars: parent_vars.clone(),
+        viewport_w: viewport_width,
         display: if is_inline_html_tag(tag) {
             "inline".to_string()
         } else {
@@ -3033,7 +3395,16 @@ fn layout_node(
 
             let is_fixed = own_style.position == "fixed";
             let is_sticky = own_style.position == "sticky";
-            let sticky_base_top = is_sticky.then(|| own_style.top.unwrap_or(0));
+            let sticky_base_top = own_style.top.or_else(|| {
+                (is_sticky
+                    && own_style.bottom.is_none()
+                    && own_style.left.is_none()
+                    && own_style.right.is_none())
+                .then_some(0)
+            });
+            let sticky_base_bottom = is_sticky.then_some(own_style.bottom).flatten();
+            let sticky_base_left = is_sticky.then_some(own_style.left).flatten();
+            let sticky_base_right = is_sticky.then_some(own_style.right).flatten();
             let is_abs = own_style.position == "absolute" || is_fixed;
             let is_rel = own_style.position == "relative";
             let is_inline_tag = (is_inline_html_tag(tag_name) && own_style.display != "block")
@@ -4512,15 +4883,96 @@ fn layout_node(
                 for b in &mut boxes[elem_box_start..] {
                     b.is_fixed = true;
                     b.sticky_top = None;
+                    b.sticky_bottom = None;
+                    b.sticky_left = None;
+                    b.sticky_right = None;
+                    b.sticky_bounds = None;
                 }
-            } else if let Some(base_sticky) = sticky_base_top
+            } else if is_sticky && elem_box_start < boxes.len() {
+                let gx0 = boxes[elem_box_start..].iter().map(|b| b.x).min().unwrap_or(0);
+                let gy0 = boxes[elem_box_start..].iter().map(|b| b.y).min().unwrap_or(0);
+                let gx1 = boxes[elem_box_start..]
+                    .iter()
+                    .map(|b| b.x + b.width)
+                    .max()
+                    .unwrap_or(gx0);
+                let gy1 = boxes[elem_box_start..]
+                    .iter()
+                    .map(|b| b.y + b.height)
+                    .max()
+                    .unwrap_or(gy0);
+                for b in &mut boxes[elem_box_start..] {
+                    if !b.is_fixed
+                        && b.sticky_top.is_none()
+                        && b.sticky_bottom.is_none()
+                        && b.sticky_left.is_none()
+                        && b.sticky_right.is_none()
+                    {
+                        let off_l = b.x.saturating_sub(gx0) as i32;
+                        let off_t = b.y.saturating_sub(gy0) as i32;
+                        let tail_r = gx1.saturating_sub(b.x + b.width) as i32;
+                        let tail_b = gy1.saturating_sub(b.y + b.height) as i32;
+                        b.sticky_top = sticky_base_top.map(|v| v + off_t);
+                        b.sticky_bottom = sticky_base_bottom.map(|v| v + tail_b);
+                        b.sticky_left = sticky_base_left.map(|v| v + off_l);
+                        b.sticky_right = sticky_base_right.map(|v| v + tail_r);
+                        b.sticky_rel_insets = (off_l, off_t, tail_r, tail_b);
+                    }
+                }
+            } else if !is_sticky
+                && !is_fixed
+                && !is_inline_tag
+                && !matches!(tag_name.as_str(), "body" | "html" | "document")
                 && elem_box_start < boxes.len()
             {
-                let origin_y = boxes[elem_box_start..].iter().map(|b| b.y).min().unwrap_or(0);
-                for b in &mut boxes[elem_box_start..] {
-                    if !b.is_fixed && b.sticky_top.is_none() {
-                        let offset = b.y.saturating_sub(origin_y) as i32;
-                        b.sticky_top = Some(base_sticky + offset);
+                let has_unbounded_sticky = boxes[elem_box_start..].iter().any(|b| {
+                    !b.is_fixed
+                        && b.sticky_bounds.is_none()
+                        && (b.sticky_top.is_some()
+                            || b.sticky_bottom.is_some()
+                            || b.sticky_left.is_some()
+                            || b.sticky_right.is_some())
+                });
+                if has_unbounded_sticky {
+                    let (cp_t, cp_r, cp_b, cp_l) = if is_box_container {
+                        (
+                            own_style.padding_top,
+                            own_style.padding_right,
+                            own_style.padding_bottom,
+                            own_style.padding_left,
+                        )
+                    } else {
+                        (0, 0, 0, 0)
+                    };
+                    let min_x = flow_base_x.saturating_add(cp_l) as i32;
+                    let max_x = flow_base_x
+                        .saturating_add(box_avail_w)
+                        .saturating_sub(cp_r)
+                        .max(flow_base_x + 24) as i32;
+                    let raw_min_y = boxes[elem_box_start..]
+                        .iter()
+                        .map(|b| b.y)
+                        .min()
+                        .unwrap_or(*flow_y);
+                    let raw_max_y = boxes[elem_box_start..]
+                        .iter()
+                        .map(|b| b.y + b.height)
+                        .max()
+                        .unwrap_or(*flow_y)
+                        .max(*flow_y);
+                    let min_y = raw_min_y.saturating_add(cp_t) as i32;
+                    let max_y = raw_max_y.saturating_sub(cp_b).max(min_y as u32) as i32;
+                    for b in &mut boxes[elem_box_start..] {
+                        if !b.is_fixed
+                            && b.sticky_bounds.is_none()
+                            && (b.sticky_top.is_some()
+                                || b.sticky_bottom.is_some()
+                                || b.sticky_left.is_some()
+                                || b.sticky_right.is_some())
+                        {
+                            let (il, it, ir, ib) = b.sticky_rel_insets;
+                            b.sticky_bounds = Some((min_x + il, min_y + it, max_x - ir, max_y - ib));
+                        }
                     }
                 }
             }
@@ -6567,5 +7019,86 @@ mod tests {
         assert_eq!(a_kid.z_ctx, Some((10, 999)));
         assert_eq!(b_kid.z_ctx, Some((20, 1)));
         assert!(a_kid.z_ctx < b_kid.z_ctx);
+    }
+
+    #[test]
+    fn test_v048_css_calc_min_width_ve_sticky_sinir_kalitimi() {
+        let css = concat!(
+            "body { margin: 0; padding: 0; }",
+            ".kapsayici { width: 500px; background-color: #f8fafc; padding: 10px; }",
+            ".calc-kutu { width: calc(100% - 80px); height: calc(20px * 2 + 12px); background-color: #dbeafe; }",
+            ".yarim-calc { width: calc((100% - 20px) / 2); min-width: 180px; background-color: #dcfce7; }",
+            ".em-kutu { font-size: 20px; width: calc(5em + 40px); padding: calc(0.5em + 2px); background-color: #fef3c7; }",
+            ".bolum { width: 400px; background-color: #f1f5f9; padding: 8px; }",
+            ".yapiskan-ust { position: sticky; top: 14px; left: 8px; background-color: #e2e8f0; }",
+            ".yapiskan-alt { position: sticky; bottom: 10px; background-color: #fee2e2; }",
+        );
+        let html = concat!(
+            "<body>",
+            "<div class=\"kapsayici\">",
+            "  <div class=\"calc-kutu\">CalcAna</div>",
+            "  <div class=\"yarim-calc\">YarimCalc</div>",
+            "  <div class=\"em-kutu\">EmCalc</div>",
+            "</div>",
+            "<div class=\"bolum\">",
+            "  <div class=\"yapiskan-ust\">YapiskanUstMetin</div>",
+            "  <p>Birim satir 1</p><p>Birim satir 2</p><p>Birim satir 3</p>",
+            "  <div class=\"yapiskan-alt\">YapiskanAltMetin</div>",
+            "</div>",
+            "</body>"
+        );
+        let dom = parse_html(html);
+        let rules = parse_css(css);
+        let boxes = compute_layout(&dom, &rules, 800);
+
+        // .kapsayici content-box width: 500px, padding: 10px -> ic genislik 500px.
+        // calc(100% - 80px) = 420, height = calc(20px * 2 + 12px) = 52
+        let calc_bg = boxes
+            .iter()
+            .find(|b| b.bg_color.as_deref() == Some("#dbeafe"))
+            .expect("calc-kutu bulunmali");
+        assert_eq!(calc_bg.width, 420);
+        assert_eq!(calc_bg.height, 52);
+
+        // (500 - 20) / 2 = 240 >= min-width 180
+        let yarim_bg = boxes
+            .iter()
+            .find(|b| b.bg_color.as_deref() == Some("#dcfce7"))
+            .expect("yarim-calc bulunmali");
+        assert_eq!(yarim_bg.width, 240);
+
+        // font-size: 20px -> 5em + 40px = 140px; padding = 0.5em + 2px = 12px -> box-sizing content-box + 24 = 164px
+        let em_bg = boxes
+            .iter()
+            .find(|b| b.bg_color.as_deref() == Some("#fef3c7"))
+            .expect("em-kutu bulunmali");
+        assert_eq!(em_bg.width, 164);
+
+        // Sticky kutular ebeveyn .bolum sinirlarini (sticky_bounds) kalitsal olarak almali:
+        let sticky_u_box = boxes
+            .iter()
+            .find(|b| b.bg_color.as_deref() == Some("#e2e8f0"))
+            .expect("yapiskan-ust kutusu bulunmali");
+        let sticky_u_txt = boxes
+            .iter()
+            .find(|b| b.text == "YapiskanUstMetin")
+            .expect("YapiskanUstMetin bulunmali");
+        assert_eq!(sticky_u_box.sticky_top, Some(14));
+        assert_eq!(sticky_u_box.sticky_left, Some(8));
+        assert_eq!(
+            sticky_u_txt.sticky_top,
+            Some(14 + (sticky_u_txt.y - sticky_u_box.y) as i32)
+        );
+        assert!(sticky_u_box.sticky_bounds.is_some());
+        let (bx0, _by0, bx1, by1) = sticky_u_box.sticky_bounds.unwrap();
+        assert!(bx1 > bx0 && by1 > sticky_u_box.y as i32 + sticky_u_box.height as i32);
+
+        let sticky_a_box = boxes
+            .iter()
+            .find(|b| b.bg_color.as_deref() == Some("#fee2e2"))
+            .expect("yapiskan-alt kutusu bulunmali");
+        assert_eq!(sticky_a_box.sticky_top, None);
+        assert_eq!(sticky_a_box.sticky_bottom, Some(10));
+        assert!(sticky_a_box.sticky_bounds.is_some());
     }
 }

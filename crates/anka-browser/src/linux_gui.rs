@@ -1999,7 +1999,7 @@ fn gui_download_url_with_dialog(api: &GtkCairoApi, url: &str) {
     if let Ok(mut guard) = LINUX_APP.lock()
         && let Some(app) = guard.as_mut()
     {
-        let _ = app.state.download_url_to_path(url, dest);
+        let _ = app.state.start_download_async(url, dest);
         arayuzu_guncelle(api, app);
     }
 }
@@ -2027,7 +2027,7 @@ fn gui_save_page_with_dialog(api: &GtkCairoApi) {
     if let Ok(mut guard) = LINUX_APP.lock()
         && let Some(app) = guard.as_mut()
     {
-        let _ = app.state.save_current_page_to(dest);
+        let _ = app.state.save_current_page_async(dest);
         arayuzu_guncelle(api, app);
     }
 }
@@ -3142,6 +3142,7 @@ unsafe extern "C" fn on_canvas_draw(
         {
             if width > 240.0 {
                 let _ = app.state.set_viewport_width(width as u32);
+                app.state.viewport_height = (height as u32).max(200);
             }
             // 1. Sayfanın kendi <body> arka planını (yoksa beyazı) boya
             let page_bg = app.state.page_bg().unwrap_or(anka_paint::RgbColor {
@@ -3165,8 +3166,15 @@ unsafe extern "C" fn on_canvas_draw(
             (api.cairo_save)(cr);
             (api.cairo_scale)(cr, zoom_scale, zoom_scale);
             for (cmd_idx, komut) in app.state.display_list().iter().enumerate() {
-                let draw_x = (komut.x as c_double) + 8.0;
-                let draw_y = anka_paint::effective_draw_y(komut, scroll_y) as c_double;
+                let (ex, ey) = anka_paint::effective_draw_rect(
+                    komut,
+                    0,
+                    scroll_y,
+                    visible_w as i32,
+                    visible_h as i32,
+                );
+                let draw_x = (ex as c_double) + 8.0;
+                let draw_y = ey as c_double;
                 let box_w = (komut.width as c_double).min((visible_w - 24.0).max(100.0));
                 let box_h = komut.height as c_double;
 
@@ -3463,6 +3471,7 @@ unsafe extern "C" fn on_canvas_draw(
                         } else {
                             typed.to_string()
                         };
+                        let inner_w = (komut.width as i32 - (komut.padding as i32 * 2) - 10).max(24);
                         if is_focused_input
                             && let Some((sel_s, sel_e)) = app.state.input_selection_range()
                         {
@@ -3485,7 +3494,18 @@ unsafe extern "C" fn on_canvas_draw(
                                     (box_h - 4.0).max(6.0),
                                 );
                                 (api.cairo_fill)(cr);
+                                visible
                             } else {
+                                let (win_str, h_off, rel_cur) =
+                                    BrowserState::format_focused_window_with_caret(
+                                        &visible,
+                                        app.state.input_cursor(),
+                                        inner_w,
+                                        komut.font_size as i32,
+                                    );
+                                let win_len = win_str.chars().count();
+                                let vis_sel_s = sel_s.saturating_sub(h_off).min(win_len);
+                                let vis_sel_e = sel_e.saturating_sub(h_off).min(win_len);
                                 let pango_desc = pango_font_desc_string(
                                     &komut.tag,
                                     komut.font_family.as_deref(),
@@ -3493,8 +3513,8 @@ unsafe extern "C" fn on_canvas_draw(
                                     komut.is_bold,
                                     komut.is_italic,
                                 );
-                                let prefix_s: String = visible.chars().take(sel_s).collect();
-                                let prefix_e: String = visible.chars().take(sel_e).collect();
+                                let prefix_s: String = win_str.chars().take(vis_sel_s).collect();
+                                let prefix_e: String = win_str.chars().take(vis_sel_e).collect();
                                 let x0 = measure_pango_prefix_px(
                                     api,
                                     cr,
@@ -3513,16 +3533,18 @@ unsafe extern "C" fn on_canvas_draw(
                                 let hl_x = (base_x + x0).max(draw_x - 1.0);
                                 let hl_right = (base_x + x1).min(draw_x - 1.0 + max_hl_w);
                                 let hl_w = (hl_right - hl_x).max(4.0);
-                                (api.cairo_rectangle)(
-                                    cr,
-                                    hl_x,
-                                    draw_y + 2.0,
-                                    hl_w,
-                                    (box_h - 6.0).max(6.0),
-                                );
-                                (api.cairo_fill)(cr);
+                                if vis_sel_e > vis_sel_s {
+                                    (api.cairo_rectangle)(
+                                        cr,
+                                        hl_x,
+                                        draw_y + 2.0,
+                                        hl_w,
+                                        (box_h - 6.0).max(6.0),
+                                    );
+                                    (api.cairo_fill)(cr);
+                                }
                                 let cursor_prefix: String =
-                                    visible.chars().take(app.state.input_cursor()).collect();
+                                    win_str.chars().take(rel_cur).collect();
                                 let cx = measure_pango_prefix_px(
                                     api,
                                     cr,
@@ -3545,8 +3567,17 @@ unsafe extern "C" fn on_canvas_draw(
                                     (box_h - 8.0).max(6.0),
                                 );
                                 (api.cairo_fill)(cr);
+                                win_str
                             }
-                            visible
+                        } else if is_focused_input && !komut.is_multiline {
+                            let (win_str, _h_off, rel_cur) =
+                                BrowserState::format_focused_window_with_caret(
+                                    &visible,
+                                    app.state.input_cursor(),
+                                    inner_w,
+                                    komut.font_size as i32,
+                                );
+                            BrowserState::format_focused_with_caret(&win_str, rel_cur)
                         } else if is_focused_input {
                             BrowserState::format_focused_with_caret(
                                 &visible,
@@ -3565,6 +3596,19 @@ unsafe extern "C" fn on_canvas_draw(
                 };
 
                 if !gorsel_cizildi && !render_text.is_empty() {
+                    let clip_text =
+                        komut.input_name.is_some() || komut.tag == "button" || komut.is_submit;
+                    if clip_text {
+                        (api.cairo_save)(cr);
+                        (api.cairo_rectangle)(
+                            cr,
+                            draw_x - 2.0,
+                            draw_y - 1.0,
+                            (box_w - 2.0).max(8.0),
+                            (box_h + 2.0).max(8.0),
+                        );
+                        (api.cairo_clip)(cr);
+                    }
                     let is_bold = komut.is_bold
                         || komut.font_weight >= 600
                         || matches!(
@@ -3757,6 +3801,9 @@ unsafe extern "C" fn on_canvas_draw(
                                 (api.cairo_fill)(cr);
                             }
                         }
+                    }
+                    if clip_text {
+                        (api.cairo_restore)(cr);
                     }
                 }
 

@@ -172,7 +172,7 @@ impl LoadedPage {
         };
 
         self.status_message = format!(
-            "{} {} | {} bayt | {} kutu | Telek Engine v0.4.7{}{}{}",
+            "{} {} | {} bayt | {} kutu | Telek Engine v0.4.8{}{}{}",
             protokol_etiketi,
             self.status_code,
             self.body_len,
@@ -308,17 +308,15 @@ impl LoadedPage {
                         false,
                     ),
                 };
-                if !task.callback.is_empty()
-                    && let Some(dom) = self.dom.as_mut()
-                {
-                    self.js_runtime.invoke_callback(
-                        &task.callback,
-                        vec![anka_js::JsValue::FetchResponse {
+                if let Some(dom) = self.dom.as_mut() {
+                    self.js_runtime.complete_fetch_task(
+                        &task,
+                        anka_js::JsValue::FetchResponse {
                             body: yanit_metin,
                             status,
                             status_text,
                             ok,
-                        }],
+                        },
                         dom,
                     );
                     step_changed = true;
@@ -1391,12 +1389,12 @@ fn dahili_anka_local_http_with_headers(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.4.7 (Epoch: {secs})"
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.4.8 (Epoch: {secs})"
         )
     } else if url.path == "/durum-json" {
         concat!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n",
-            "{\"motor\":\"Telek v0.4.7\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"HTTP ETag 304\",\"CSS Tablo+SVG Path\",\"Flex Grow+Grid Span+Z-Stack\",\"try/catch+Sabit Sekme+Secim\"]}"
+            "{\"motor\":\"Telek v0.4.8\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"HTTP ETag 304\",\"CSS Tablo+SVG Path\",\"calc()+Sticky Sinir\",\"switch+map/filter+Promise.all+closest\"]}"
         )
         .to_string()
     } else if url.path == "/api-yankila" {
@@ -1519,19 +1517,19 @@ fn dahili_anka_local_http_with_headers(
             "</style></head><body>",
             "<div class=\"shell\">",
             "<div class=\"hero\">",
-            "<h1>Anka Browser v0.4.7</h1>",
+            "<h1>Anka Browser v0.4.8</h1>",
             "<p id=\"json_ozet\">Telek Engine durumu yukleniyor...</p>",
             "</div>",
             "<div class=\"card\">",
             "<h2>Web'de Ara</h2>",
             "<form action=\"https://tr.wikipedia.org/w/index.php\">",
-            "<input type=\"text\" name=\"search\" placeholder=\"Vikipedi TR'de arayin veya adres cubuguna sorgu/URL yazin...\">",
+            "<input type=\"text\" name=\"search\" placeholder=\"Vikipedi TR'de arayin veya adres cubuguna @wiki / @ddg / @google yazin...\">",
             "<input type=\"submit\" value=\"Vikipedi Ara\">",
             "</form>",
             "</div>",
             "<div class=\"card\">",
             "<h2>Hizli Erisim &amp; Tarayici Araclari</h2>",
-            "<div class=\"inline-chip\"><span>Motor: Telek v0.4.7</span><span>CSS: flex-grow + grid-column span + z-index</span><span class=\"eski\">v0.4.6</span></div>",
+            "<div class=\"inline-chip\"><span>Motor: Telek v0.4.8</span><span>CSS: calc() + sticky sinir + input yatay kaydirma</span><span class=\"eski\">v0.4.7</span></div>",
             "<nav class=\"pills-flex\">",
             "<svg width=\"36\" height=\"36\" viewBox=\"0 0 36 36\" aria-label=\"Anka SVG Rozet\">",
             "<rect x=\"2\" y=\"2\" width=\"32\" height=\"32\" rx=\"8\" fill=\"#0f172a\" stroke=\"#38bdf8\" stroke-width=\"2\"/>",
@@ -1558,12 +1556,12 @@ fn dahili_anka_local_http_with_headers(
             "<div class=\"gkart soluk\"><p id=\"depo_bilgi\">1. Sutun (localStorage)</p><p class=\"mono\">font-family: monospace + margin: 0 auto</p></div>",
             "<div class=\"gkart kirp\"><p>2. Sutun (Overflow Hidden / 92px)</p><p>Yukseklik siniri asan icerik kesilir; tasmalar komsu kutulari bozmaz.</p><p>Bu ucuncu satir maks yukseklik disinda kaldigi icin gizlenir.</p></div>",
             "<div class=\"gkart\"><p id=\"canli_saat\">Asenkron Saat: Yukleniyor...</p><button class=\"jsbtn\" onclick=\"saati_guncelle()\">Saati Yenile (fetch)</button></div>",
-            "<div class=\"gkart gkart-genis\"><b>CSS Grid Span (grid-column: span 2) + try/catch</b><p id=\"try_durum\">try/catch/finally hazir</p></div>",
-            "<div class=\"gkart\"><b>Sabit Sekme &amp; Filtre</b><p>Sekmeye sag tiklayip sabitle; yer imlerinde ?q= ara.</p></div>",
+            "<div class=\"gkart gkart-genis\"><b>CSS calc() + Sticky Sinir &amp; JS Promise.all</b><p id=\"try_durum\">try/catch/finally hazir</p></div>",
+            "<div class=\"gkart\"><b>Oturum Kurtarma &amp; @motor</b><p>session.tsv + @wiki/@ddg/@google &amp; indirme duraklat/surdur aktif.</p></div>",
             "</div>",
             "<div class=\"satir\">",
             "<div class=\"kart\">",
-            "<div data-rol=\"rozet\"><p>v0.4.7</p></div>",
+            "<div data-rol=\"rozet\"><p>v0.4.8</p></div>",
             "<p id=\"js_sayac\">Yukleniyor...</p>",
             "<button class=\"jsbtn\" onclick=\"artir()\">+1 Artir (JS)</button>",
             "<button class=\"jsbtn\" onclick=\"not_ekle()\">+ DOM Ekle</button>",
@@ -1577,27 +1575,27 @@ fn dahili_anka_local_http_with_headers(
             "<div id=\"yanki_sonuc\" class=\"mono\">POST Yanki API Hazir</div>",
             "<ul id=\"dom_liste\"></ul>",
             "</div>",
-            "<div id=\"duyuru\" class=\"sutun-flex\"><p>Telek v0.4.7 (flex: 1): flex-grow/shrink/basis, grid-column/row span, z-index yiginlama, try/catch/finally + setInterval, removeChild/cloneNode, suruklenebilir scrollbar ve sabit sekmeler aktif.</p>",
+            "<div id=\"duyuru\" class=\"sutun-flex\"><p>Telek v0.4.8 (flex: 1): CSS calc() boyutlandirma, sticky yatay/alt sinirlar, yatay input kaydirma, JS switch/map/filter, Promise.all, closest/matches ve oturum kurtarma (session.tsv) aktif.</p>",
             "<div class=\"kaydirma-kutu\">",
-            "<p>1. CSS flex: grow/shrink/basis &amp; grid-column/row span</p>",
-            "<p>2. Ic ice z-index yiginlama baglami (stacking context)</p>",
-            "<p>3. &lt;input&gt; Shift+Ok / fare ile kismi secim &amp; pano</p>",
-            "<p>4. Suruklenebilir overflow-y: auto kaydirma cubugu</p>",
-            "<p>5. JS try/catch/finally, setInterval &amp; cloneNode(true)</p>",
-            "<p>6. Sabit sekmeler &amp; Yer Imleri / Indirilenler hizli arama</p>",
+            "<p>1. CSS calc(...) + min-width &amp; position: sticky yatay/alt sinirlar</p>",
+            "<p>2. Uzun input/button metinlerinde yatay kaydirma &amp; kirpma</p>",
+            "<p>3. JS switch/case, Array.map/filter ve ok fonksiyonlari</p>",
+            "<p>4. Promise.all + ardisik .then().then() + matches/closest</p>",
+            "<p>5. session.tsv sekme kurtarma &amp; @ddg/@wiki/@google arama kisayolu</p>",
+            "<p>6. Indirme Yoneticisi duraklat / surdur / yeniden dene</p>",
             "</div>",
             "<span class=\"gizli-yer\">Alan Koruyan Gizli Metin</span><span class=\"yok-say\">Akistan Cikarilan</span></div>",
             "</div>",
             "<div class=\"card\">",
-            "<h2>v0.4.7 Motor Yetenek Tablosu &amp; SVG Vektor Vitrini</h2>",
+            "<h2>v0.4.8 Motor Yetenek Tablosu &amp; SVG Vektor Vitrini</h2>",
             "<svg width=\"48\" height=\"40\" viewBox=\"0 0 48 40\" aria-label=\"Anka Vector Vitrin\">",
             "<ellipse cx=\"24\" cy=\"34\" rx=\"14\" ry=\"4\" fill=\"#cbd5e1\"/>",
             "<polygon points=\"24,4 38,28 10,28\" fill=\"#2563eb\" stroke=\"#0f172a\" stroke-width=\"1.5\"/>",
             "</svg>",
             "<table>",
             "<thead><tr><th>Alt Sistem</th><th>Yetenek</th><th>Durum</th></tr></thead>",
-            "<tbody><tr><td>CSS &amp; Duzen</td><td>Flex grow/shrink/basis + Grid column/row span + ic ice z-index</td><td>Aktif</td></tr>",
-            "<tr><td>JS, Pano &amp; Chrome</td><td>try/catch/setInterval + cloneNode/removeChild + sabit sekme + kismi secim</td><td>Aktif</td></tr></tbody>",
+            "<tbody><tr><td>CSS &amp; Duzen</td><td>calc() + em/vw + min-width + sticky yatay/alt sinir + yatay input scroll</td><td>Aktif</td></tr>",
+            "<tr><td>JS &amp; Chrome</td><td>switch + map/filter + Promise.all + closest/matches + session.tsv + @motor</td><td>Aktif</td></tr></tbody>",
             "</table>",
             "</div>",
             "<div class=\"card\"><img src=\"http://anka.local/anka-logo.bmp\" alt=\"Anka Telek Engine Piksel Amblemi\" width=\"380\" height=\"110\"></div>",
@@ -1608,7 +1606,7 @@ fn dahili_anka_local_http_with_headers(
             "document.getElementById(\"canli_onizleme\").innerHTML = \"<b>Olay + Attribute API:</b> Hazir\";",
             "document.getElementById(\"canli_onizleme\").classList.add(\"hazir\");",
             "document.getElementById(\"canli_onizleme\").setAttribute(\"data-durum\", \"hazir\");",
-            "console.log(\"Anka JS v0.4.7 baslatildi!\");",
+            "console.log(\"Anka JS v0.4.8 baslatildi!\");",
             "try { throw new Error(\"JS try/catch aktif\"); } catch (err) { document.getElementById(\"try_durum\").innerText = \"try/catch ok: \" + err.message; }",
             "let onceki = localStorage.getItem(\"anka_ziyaret\");",
             "let ziyaret = 1;",
@@ -1654,7 +1652,7 @@ fn dahili_anka_local_http_with_headers(
             "  fetch(\"http://anka.local/api-yankila\", {",
             "    method: \"POST\",",
             "    headers: { \"Content-Type\": \"application/json\" },",
-            "    body: \"{\\\"surum\\\":\\\"0.4.7\\\"}\"",
+            "    body: \"{\\\"surum\\\":\\\"0.4.8\\\"}\"",
             "  }).then(function(r) {",
             "    let v = r.json();",
             "    document.getElementById(\"yanki_sonuc\").innerText = \"Yanki HTTP \" + r.status + \" -> \" + v.method + \" \" + v.body;",
@@ -1997,7 +1995,7 @@ fn main() {
     // Ekransız (Headless / `--headless` / CI) ortamda terminal önizlemesi çalışır
     let sayfa = motoru_calistir(&baslangic_adresi, 860);
     println!(
-        "Anka Browser v0.4.7 ({}) [{}] | page_bg={:?} -> {}",
+        "Anka Browser v0.4.8 ({}) [{}] | page_bg={:?} -> {}",
         baslangic_adresi,
         sayfa.page_title.as_deref().unwrap_or("Adsız"),
         sayfa.page_bg,
