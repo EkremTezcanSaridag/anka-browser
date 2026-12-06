@@ -249,6 +249,16 @@ fn parse_css_with_media(raw: &str, active_media: Option<&str>) -> Vec<CssRule> {
     rules
 }
 
+/// Satır içi `style="..."` özelliği içindeki CSS bildirimlerini tek başına ayrıştırır.
+pub fn parse_inline_declarations(raw: &str) -> Vec<Declaration> {
+    if raw.contains("/*") {
+        let cleaned = strip_css_comments(raw);
+        parse_declarations(&cleaned)
+    } else {
+        parse_declarations(raw)
+    }
+}
+
 /// Verilen CSS metnini doğrayarak `CssRule` kutularının listesine çevirir.
 /// `/* yorum */` bloklarını temizler, `@media (min-width / max-width) { ... }` iç kurallarını
 /// medya koşuluyla çıkarır ve `@keyframes`/`@import` kurallarını güvenle atlar.
@@ -341,5 +351,17 @@ mod tests {
         assert!(!kurallar[0].matches_viewport(901));
 
         assert!(!kurallar[1].matches_viewport(860));
+    }
+
+    #[test]
+    fn test_parse_inline_declarations() {
+        let decls = parse_inline_declarations(
+            "/* ic yorum */ color: #1d4ed8; font-size: 15px; display: flex;",
+        );
+        assert_eq!(decls.len(), 3);
+        assert_eq!(decls[0].property, "color");
+        assert_eq!(decls[0].value, "#1d4ed8");
+        assert_eq!(decls[2].property, "display");
+        assert_eq!(decls[2].value, "flex");
     }
 }

@@ -721,6 +721,19 @@ fn parse_tag_and_attrs(tag_content: &str) -> (String, Vec<(String, String)>) {
     (tag_name, attrs)
 }
 
+fn find_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if h.len() < nlen {
+        return None;
+    }
+    h.windows(nlen)
+        .position(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
 /// Düz HTML metnini okur ve iç içe kutulardan oluşan DOM Ağacına (`DomNode`) dönüştürür.
 /// Örnek girdi: "<body><h1>Merhaba</h1><p>Anka</p></body>"
 pub fn parse_html(raw: &str) -> DomNode {
@@ -789,10 +802,23 @@ pub fn parse_html(raw: &str) -> DomNode {
                     continue;
                 }
 
-                // Kendi kendine kapanan (içine çocuk almayan) etiketler: <br>, <img>, <meta> vb.
+                // Kendi kendine kapanan (içine çocuk almayan) etiketler: <br>, <img>, <meta>, <source> vb.
                 let tekil_etiket = matches!(
                     etiket_adi.as_str(),
-                    "br" | "hr" | "img" | "meta" | "link" | "input"
+                    "area"
+                        | "base"
+                        | "br"
+                        | "col"
+                        | "embed"
+                        | "hr"
+                        | "img"
+                        | "input"
+                        | "link"
+                        | "meta"
+                        | "param"
+                        | "source"
+                        | "track"
+                        | "wbr"
                 );
 
                 if kendi_kapanan_mi || tekil_etiket {
@@ -808,8 +834,9 @@ pub fn parse_html(raw: &str) -> DomNode {
                     if etiket_adi == "script" || etiket_adi == "style" || etiket_adi == "textarea" {
                         let close_tag = format!("</{etiket_adi}>");
                         let mut raw_node = DomNode::element_with_attrs(&etiket_adi, ozellikler);
-                        let lower_kalan = kalan.to_lowercase();
-                        if let Some(end_idx) = lower_kalan.find(&close_tag) {
+                        if let Some(end_idx) =
+                            find_ascii_case_insensitive(kalan, close_tag.as_bytes())
+                        {
                             let raw_kod = kalan[..end_idx].trim();
                             if !raw_kod.is_empty() {
                                 raw_node.children.push(DomNode {
@@ -1362,5 +1389,16 @@ mod tests {
             kok.find_closest_selector_ref("hedef", "form.yok", &mut ctr)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn test_html5_void_elements_and_raw_case_insensitive_end() {
+        let html = "<html><head><STYLE>p { color: red; }</STYLE><SCRIPT>let a = 1 < 2;</SCRIPT></head><body><picture><source srcset=\"a.webp\"><img src=\"a.jpg\"></picture><p id=\"sonraki\">Gorunur</p></body></html>";
+        let kok = parse_html(html);
+        assert!(extract_styles(&kok).contains("color: red"));
+        assert_eq!(extract_scripts(&kok), vec!["let a = 1 < 2;".to_string()]);
+        let body = &kok.children[1];
+        assert_eq!(body.children.len(), 2);
+        assert_eq!(body.children[1].get_attribute("id"), Some("sonraki"));
     }
 }
