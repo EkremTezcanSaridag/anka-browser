@@ -127,13 +127,41 @@ pub fn fetch_request_with_headers(
     url: &Url,
     method: &str,
     post_body: Option<&str>,
-    mut cookies: Option<&mut CookieJar>,
+    cookies: Option<&mut CookieJar>,
     cookie_override: Option<&str>,
     shield_enabled: bool,
     extra_headers: &[(&str, &str)],
 ) -> Result<HttpResponse, NetError> {
+    fetch_request_with_progress(
+        url,
+        method,
+        post_body,
+        cookies,
+        cookie_override,
+        shield_enabled,
+        extra_headers,
+        None,
+    )
+}
+
+/// Akış sırasında indirme ilerlemesini (`(indirilen_bayt, Option<Content_Length>)`) raporlayarak HTTP/HTTPS isteği atar.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_request_with_progress(
+    url: &Url,
+    method: &str,
+    post_body: Option<&str>,
+    mut cookies: Option<&mut CookieJar>,
+    cookie_override: Option<&str>,
+    shield_enabled: bool,
+    extra_headers: &[(&str, &str)],
+    on_progress: Option<&dyn Fn(usize, Option<usize>)>,
+) -> Result<HttpResponse, NetError> {
     if url.scheme == "file" {
-        return fetch_local_file(url);
+        let resp = fetch_local_file(url)?;
+        if let Some(cb) = on_progress {
+            cb(resp.raw_body.len(), Some(resp.raw_body.len()));
+        }
+        return Ok(resp);
     }
 
     const MAX_REDIRECTS: usize = 5;
@@ -176,6 +204,9 @@ pub fn fetch_request_with_headers(
                     current_body.as_deref(),
                     extra_headers,
                 )?;
+                if let Some(cb) = on_progress {
+                    cb(resp.raw_body.len(), Some(resp.raw_body.len()));
+                }
                 if let Some(jar) = cookies.as_deref_mut() {
                     jar.store_from_headers(&current_url, &resp.headers);
                 }
@@ -183,21 +214,23 @@ pub fn fetch_request_with_headers(
             }
             #[cfg(not(windows))]
             {
-                linux_tls::request_https_once_with_headers(
+                linux_tls::request_https_once_with_progress(
                     &current_url,
                     &current_method,
                     cookie_header.as_deref(),
                     current_body.as_deref(),
                     extra_headers,
+                    on_progress,
                 )?
             }
         } else {
-            fetch_once_with_headers(
+            fetch_once_with_progress(
                 &current_url,
                 &current_method,
                 cookie_header.as_deref(),
                 current_body.as_deref(),
                 extra_headers,
+                on_progress,
             )?
         };
 
@@ -254,7 +287,7 @@ pub(crate) fn build_http_request_with_headers(
         None => url.path.clone(),
     };
     let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.4.9 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.5.0 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
         method, request_path, url.host
     );
     if accept_gzip {
@@ -335,14 +368,35 @@ pub(crate) fn connect_tcp_with_timeout(host: &str, port: u16) -> std::io::Result
     }))
 }
 
+pub(crate) fn extract_body_progress(raw: &[u8]) -> (usize, Option<usize>) {
+    let Some(split_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return (0, None);
+    };
+    let header_end = split_pos + 4;
+    let got = raw.len().saturating_sub(header_end);
+    let header_section = String::from_utf8_lossy(&raw[..split_pos]);
+    let mut content_len = None;
+    for line in header_section.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+            && let Ok(n) = v.trim().parse::<usize>()
+        {
+            content_len = Some(n);
+            break;
+        }
+    }
+    (got, content_len)
+}
+
 /// Verilen `Url` adresine TCP üzerinden tek bir HTTP/1.1 (`GET`/`POST`) isteği atar
 /// ve sunucudan dönen yanıtı `HttpResponse` paketi olarak döndürür.
-fn fetch_once_with_headers(
+fn fetch_once_with_progress(
     url: &Url,
     method: &str,
     cookie_header: Option<&str>,
     post_body: Option<&str>,
     extra_headers: &[(&str, &str)],
+    on_progress: Option<&dyn Fn(usize, Option<usize>)>,
 ) -> Result<HttpResponse, NetError> {
     if url.scheme != "http" {
         return Err(NetError::UnsupportedScheme(url.scheme.clone()));
@@ -365,6 +419,12 @@ fn fetch_once_with_headers(
             Ok(0) => break,
             Ok(n) => {
                 raw_response.extend_from_slice(&buf[..n]);
+                if let Some(cb) = on_progress {
+                    let (got, tot) = extract_body_progress(&raw_response);
+                    if got > 0 || tot.is_some() {
+                        cb(got, tot);
+                    }
+                }
                 if is_http_response_complete(&raw_response) {
                     break;
                 }
@@ -432,15 +492,54 @@ pub(crate) fn is_http_response_complete(raw: &[u8]) -> bool {
     false
 }
 
-/// Önbelleğe alınmış bir HTTP yanıtı (`ETag` ve/veya `Last-Modified` doğrulayıcılarıyla birlikte).
+/// `Cache-Control` başlıklarından `(no_store, fresh_max_age_secs)` bilgisini ayrıştırır.
+fn parse_cache_control(resp: &HttpResponse) -> (bool, Option<u64>) {
+    let mut no_store = false;
+    let mut must_revalidate = false;
+    let mut max_age: Option<u64> = None;
+
+    for (k, v) in &resp.headers {
+        if !k.eq_ignore_ascii_case("cache-control") {
+            continue;
+        }
+        for part in v.split(',') {
+            let d = part.trim().to_ascii_lowercase();
+            if d == "no-store" {
+                no_store = true;
+            } else if d == "no-cache" {
+                must_revalidate = true;
+            } else if let Some(val) = d.strip_prefix("max-age=") {
+                let cleaned = val.trim().trim_matches('"').trim_matches('\'');
+                if let Ok(secs) = cleaned.parse::<u64>() {
+                    if secs == 0 {
+                        must_revalidate = true;
+                    } else {
+                        max_age = Some(secs.min(31_536_000));
+                    }
+                }
+            }
+        }
+    }
+
+    if no_store {
+        return (true, None);
+    }
+    if must_revalidate {
+        return (false, None);
+    }
+    (false, max_age)
+}
+
+/// Önbelleğe alınmış bir HTTP yanıtı (`ETag`, `Last-Modified` ve/veya `Cache-Control: max-age` tazelik süresiyle).
 #[derive(Debug, Clone)]
 pub struct CachedEntry {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    pub expires_at: Option<std::time::Instant>,
     pub response: HttpResponse,
 }
 
-/// Tarayıcı sekmesi/işçisi için bellek içi HTTP `ETag` / `Last-Modified` önbelleği (`304 Not Modified`).
+/// Tarayıcı sekmesi/işçisi için bellek içi HTTP önbelleği (`max-age` 0-RTT tazelik + `304 Not Modified`).
 #[derive(Debug, Default, Clone)]
 pub struct HttpCache {
     entries: std::collections::HashMap<String, CachedEntry>,
@@ -451,6 +550,26 @@ pub struct HttpCache {
 impl HttpCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// URL önbellekteyse ve `Cache-Control: max-age` süresi henüz dolmadıysa ağ isteği atmadan doğrudan kopya döndürür.
+    pub fn fresh_entry(&mut self, url: &str) -> Option<HttpResponse> {
+        let expired_or_missing = match self.entries.get(url) {
+            Some(entry) => match entry.expires_at {
+                Some(exp) if std::time::Instant::now() < exp => {
+                    self.hits += 1;
+                    return Some(entry.response.clone());
+                }
+                _ => false,
+            },
+            None => true,
+        };
+        if !expired_or_missing
+            && let Some(entry) = self.entries.get_mut(url)
+        {
+            entry.expires_at = None;
+        }
+        None
     }
 
     /// URL önbellekteyse sunucuya gönderilecek doğrulama başlıklarını (`If-None-Match`, `If-Modified-Since`) döndürür.
@@ -468,7 +587,7 @@ impl HttpCache {
     }
 
     /// Gelen HTTP yanıtı `304 Not Modified` ise önbellekteki gövdeyi `(response, true)` olarak iade eder;
-    /// değilse (`2xx` + `ETag`/`Last-Modified`) önbelleğe alır ve `(response, false)` döndürür.
+    /// değilse (`2xx` + `ETag`/`Last-Modified` veya `max-age > 0`) önbelleğe alır ve `(response, false)` döndürür.
     pub fn resolve_or_store(
         &mut self,
         url: &str,
@@ -479,29 +598,48 @@ impl HttpCache {
             return (response, false);
         }
 
+        let (no_store, max_age) = parse_cache_control(&response);
+
         if response.status_code == 304
             && let Some(cached) = self.entries.get_mut(url)
         {
+            if no_store {
+                self.entries.remove(url);
+                self.misses += 1;
+                return (response, false);
+            }
             if let Some(new_etag) = response.get_header("etag") {
                 cached.etag = Some(new_etag.to_string());
             }
             if let Some(new_lm) = response.get_header("last-modified") {
                 cached.last_modified = Some(new_lm.to_string());
             }
+            if let Some(secs) = max_age {
+                cached.expires_at =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(secs));
+            }
             self.hits += 1;
             return (cached.response.clone(), true);
         }
 
         self.misses += 1;
+        if no_store {
+            self.entries.remove(url);
+            return (response, false);
+        }
+
         if (200..=299).contains(&response.status_code) {
             let etag = response.get_header("etag").map(str::to_string);
             let last_modified = response.get_header("last-modified").map(str::to_string);
-            if etag.is_some() || last_modified.is_some() {
+            let expires_at =
+                max_age.map(|secs| std::time::Instant::now() + std::time::Duration::from_secs(secs));
+            if etag.is_some() || last_modified.is_some() || expires_at.is_some() {
                 self.entries.insert(
                     url.to_string(),
                     CachedEntry {
                         etag,
                         last_modified,
+                        expires_at,
                         response: response.clone(),
                     },
                 );
@@ -539,7 +677,7 @@ fn cache_key(url: &Url) -> String {
     )
 }
 
-/// `HttpCache` doğrulamasıyla HTTP/HTTPS isteği atar (`If-None-Match` -> `304 Not Modified`).
+/// `HttpCache` tazelik (`max-age`) + doğrulama (`If-None-Match` -> `304 Not Modified`) desteğiyle HTTP/HTTPS isteği atar.
 /// Dönüş değeri: `(HttpResponse, from_cache_bool)`.
 pub fn fetch_with_cache(
     cache: &mut HttpCache,
@@ -551,6 +689,11 @@ pub fn fetch_with_cache(
     shield_enabled: bool,
 ) -> Result<(HttpResponse, bool), NetError> {
     let url_str = cache_key(url);
+    if method.eq_ignore_ascii_case("GET")
+        && let Some(fresh) = cache.fresh_entry(&url_str)
+    {
+        return Ok((fresh, true));
+    }
     let cond_owned = if method.eq_ignore_ascii_case("GET") {
         cache.conditional_headers(&url_str)
     } else {
@@ -569,7 +712,8 @@ pub fn fetch_with_cache(
     Ok(cache.resolve_or_store(&url_str, method, resp))
 }
 
-/// Birden fazla URL'yi `std::thread::scope` ile paralel indirir ve her yanıtı sıra bozulmadan `HttpCache` üzerinden çözer.
+/// Birden fazla URL'yi `std::thread::scope` ile paralel indirir (taze `max-age` kayıtlarını sıfır ağ isteğiyle atlar)
+/// ve her yanıtı sıra bozulmadan `HttpCache` üzerinden çözer.
 pub fn fetch_many_cached(
     cache: &mut HttpCache,
     urls: &[Url],
@@ -578,38 +722,64 @@ pub fn fetch_many_cached(
     if urls.is_empty() {
         return Vec::new();
     }
-    let prepared: Vec<(String, Vec<(&'static str, String)>)> = urls
-        .iter()
-        .map(|u| {
-            let key = cache_key(u);
+
+    let mut fresh_hits: Vec<Option<HttpResponse>> = Vec::with_capacity(urls.len());
+    type NetFetchJob = (usize, String, Vec<(&'static str, String)>);
+    let mut net_jobs: Vec<NetFetchJob> = Vec::new();
+
+    for (idx, u) in urls.iter().enumerate() {
+        let key = cache_key(u);
+        if let Some(fresh) = cache.fresh_entry(&key) {
+            fresh_hits.push(Some(fresh));
+        } else {
             let hdrs = cache.conditional_headers(&key);
-            (key, hdrs)
+            fresh_hits.push(None);
+            net_jobs.push((idx, key, hdrs));
+        }
+    }
+
+    let net_results: Vec<Result<HttpResponse, NetError>> = if net_jobs.is_empty() {
+        Vec::new()
+    } else {
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(net_jobs.len());
+            for (idx, _, cond) in &net_jobs {
+                let url = &urls[*idx];
+                handles.push(scope.spawn(move || {
+                    let cond_refs: Vec<(&str, &str)> =
+                        cond.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                    fetch_request_with_headers(
+                        url,
+                        "GET",
+                        None,
+                        None,
+                        None,
+                        shield_enabled,
+                        &cond_refs,
+                    )
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| match h.join() {
+                    Ok(res) => res,
+                    Err(_) => Err(NetError::InvalidResponse),
+                })
+                .collect()
         })
+    };
+
+    let mut out: Vec<Option<Result<(HttpResponse, bool), NetError>>> = fresh_hits
+        .into_iter()
+        .map(|opt| opt.map(|resp| Ok((resp, true))))
         .collect();
 
-    let raw_results: Vec<Result<HttpResponse, NetError>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(urls.len());
-        for (idx, url) in urls.iter().enumerate() {
-            let cond = &prepared[idx].1;
-            handles.push(scope.spawn(move || {
-                let cond_refs: Vec<(&str, &str)> =
-                    cond.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                fetch_request_with_headers(url, "GET", None, None, None, shield_enabled, &cond_refs)
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| match h.join() {
-                Ok(res) => res,
-                Err(_) => Err(NetError::InvalidResponse),
-            })
-            .collect()
-    });
+    for ((idx, key, _), res) in net_jobs.into_iter().zip(net_results) {
+        out[idx] = Some(res.map(|resp| cache.resolve_or_store(&key, "GET", resp)));
+    }
 
-    raw_results
-        .into_iter()
-        .enumerate()
-        .map(|(idx, res)| res.map(|resp| cache.resolve_or_store(&prepared[idx].0, "GET", resp)))
+    out.into_iter()
+        .map(|item| item.unwrap_or(Err(NetError::InvalidResponse)))
         .collect()
 }
 
@@ -981,6 +1151,67 @@ mod tests {
         assert!(second[0].as_ref().unwrap().1);
         assert!(second[1].as_ref().unwrap().1);
         assert_eq!(cache.hits, 2);
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn test_v050_cache_control_max_age_sifir_ag_istegi() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/gizli") {
+                    let resp = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nETag: \"x\"\r\n\r\n<h1>NoStore</h1>";
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nCache-Control: public, max-age=120\r\n\r\nbody { color: #1e293b; }";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let fresh_url = Url::parse(&format!("http://127.0.0.1:{port}/stil.css")).unwrap();
+        let nostore_url = Url::parse(&format!("http://127.0.0.1:{port}/gizli")).unwrap();
+        let mut cache = HttpCache::new();
+
+        // 1. İlk GET ağa gider ve `max-age=120` nedeniyle önbelleğe yazılır
+        let (r1, h1) = fetch_with_cache(&mut cache, &fresh_url, "GET", None, None, None, false).unwrap();
+        assert!(!h1);
+        assert!(r1.body.contains("#1e293b"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 2. İkinci GET (ve `fetch_many_cached`) sunucuya HİÇ bağlanmadan 0-RTT önbellekten döner
+        let (r2, h2) = fetch_with_cache(&mut cache, &fresh_url, "GET", None, None, None, false).unwrap();
+        assert!(h2);
+        assert!(r2.body.contains("#1e293b"));
+        let many = fetch_many_cached(&mut cache, std::slice::from_ref(&fresh_url), false);
+        assert!(many[0].as_ref().unwrap().1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "Taze max-age istegi sunucuya tekrar gitmemeli");
+        assert_eq!(cache.hits, 2);
+
+        // 3. `Cache-Control: no-store` hiçbir zaman önbelleğe alınmaz (iki kez sunucuya gider)
+        let (_, nh1) = fetch_with_cache(&mut cache, &nostore_url, "GET", None, None, None, false).unwrap();
+        let (_, nh2) = fetch_with_cache(&mut cache, &nostore_url, "GET", None, None, None, false).unwrap();
+        assert!(!nh1);
+        assert!(!nh2);
+        assert!(cache.get(&cache_key(&nostore_url)).is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
 
         server.join().unwrap();
     }

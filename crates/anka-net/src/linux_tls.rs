@@ -118,12 +118,31 @@ impl Drop for TlsGuard {
 
 /// Verilen `https://` adresine Linux'un yerleşik OpenSSL (`libssl.so`) motoru üzerinden
 /// güvenli HTTP/1.1 `GET` veya `POST` isteği atar ve yanıtı `HttpResponse` olarak döndürür.
+#[allow(dead_code)]
 pub fn request_https_once_with_headers(
     url: &Url,
     method: &str,
     cookie_header: Option<&str>,
     post_body: Option<&str>,
     extra_headers: &[(&str, &str)],
+) -> Result<HttpResponse, NetError> {
+    request_https_once_with_progress(
+        url,
+        method,
+        cookie_header,
+        post_body,
+        extra_headers,
+        None,
+    )
+}
+
+pub fn request_https_once_with_progress(
+    url: &Url,
+    method: &str,
+    cookie_header: Option<&str>,
+    post_body: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    on_progress: Option<&dyn Fn(usize, Option<usize>)>,
 ) -> Result<HttpResponse, NetError> {
     let api = openssl_api().ok_or(NetError::InvalidResponse)?;
 
@@ -213,6 +232,12 @@ pub fn request_https_once_with_headers(
                 break;
             }
             raw_bytes.extend_from_slice(&buf[..n as usize]);
+            if let Some(cb) = on_progress {
+                let (got, tot) = crate::extract_body_progress(&raw_bytes);
+                if got > 0 || tot.is_some() {
+                    cb(got, tot);
+                }
+            }
             if crate::is_http_response_complete(&raw_bytes) {
                 break;
             }
