@@ -158,6 +158,7 @@ const ID_CTX_SETTINGS: usize = 313;
 const ID_TAB_CTX_MOVE_LEFT: usize = 314;
 const ID_TAB_CTX_MOVE_RIGHT: usize = 315;
 const ID_TAB_CTX_PIN: usize = 316;
+const ID_CTX_NEW_INCOGNITO_TAB: usize = 317;
 const ID_SELECT_OPT_BASE: usize = 400;
 
 const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
@@ -1034,6 +1035,15 @@ fn win32_execute_menu_cmd(
         }
         ID_CTX_SETTINGS => {
             sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/ayarlar", true);
+        }
+        ID_CTX_NEW_INCOGNITO_TAB => {
+            if let Ok(mut guard) = DURUM.lock()
+                && let Some(st) = guard.as_mut()
+                && st.state.tabs.len() < MAX_TAB_SLOTS
+            {
+                st.state.new_incognito_tab_home();
+                pencereyi_yenile(hwnd, st);
+            }
         }
         _ => {}
     }
@@ -2035,6 +2045,7 @@ unsafe extern "system" fn wnd_proc(
                         let mut pt = POINT { x: (rc.right - 12).max(40), y: TOOLBAR_HEIGHT - 4 };
                         ClientToScreen(hwnd, &mut pt);
                         let menu = CreatePopupMenu();
+                        AppendMenuW(menu, MF_STRING, ID_CTX_NEW_INCOGNITO_TAB, to_wide("Yeni Gizli Sekme (Ctrl+Shift+N)").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_BTN_BOOKMARKS_PAGE, to_wide("Yer Imlerim").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_HISTORY, to_wide("Gecmis (Ctrl+H)").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_DOWNLOADS, to_wide("Indirilenler (Ctrl+J)").as_ptr());
@@ -3187,6 +3198,53 @@ unsafe extern "system" fn wnd_proc(
                                 DeleteObject(bg_brush as HGDIOBJ);
                             }
 
+                            // `<progress>` ilerleme cubugu dolgu katmani
+                            if let Some(pct) = komut.progress_pct {
+                                let total_w = (box_rect.right - box_rect.left).max(0);
+                                let raw_fill_w = (total_w * (pct.min(100) as i32)) / 100;
+                                let fill_w = if pct > 0 { raw_fill_w.max(2) } else { 0 };
+                                if fill_w > 0 {
+                                    let dc_prog = SaveDC(hdc);
+                                    IntersectClipRect(
+                                        hdc,
+                                        box_rect.left,
+                                        box_rect.top,
+                                        (box_rect.left + fill_w).min(box_rect.right),
+                                        box_rect.bottom,
+                                    );
+                                    let fill_brush = CreateSolidBrush(rgb(
+                                        komut.color.r,
+                                        komut.color.g,
+                                        komut.color.b,
+                                    ));
+                                    if rad_dia > 0 {
+                                        let old_b = SelectObject(hdc, fill_brush as HGDIOBJ);
+                                        let old_p = SelectObject(hdc, GetStockObject(NULL_PEN));
+                                        RoundRect(
+                                            hdc,
+                                            box_rect.left,
+                                            box_rect.top,
+                                            box_rect.right,
+                                            box_rect.bottom,
+                                            rad_dia,
+                                            rad_dia,
+                                        );
+                                        SelectObject(hdc, old_p);
+                                        SelectObject(hdc, old_b);
+                                    } else {
+                                        let prog_rect = RECT {
+                                            left: box_rect.left,
+                                            top: box_rect.top,
+                                            right: (box_rect.left + fill_w).min(box_rect.right),
+                                            bottom: box_rect.bottom,
+                                        };
+                                        FillRect(hdc, &prog_rect, fill_brush);
+                                    }
+                                    DeleteObject(fill_brush as HGDIOBJ);
+                                    RestoreDC(hdc, dc_prog);
+                                }
+                            }
+
                             // Eğer kutu çözülmüş bir `<img>` veya `<svg>` görseli içeriyorsa Win32 `StretchDIBits` ile çiz!
                             let mut gorsel_cizildi = false;
                             if let Some(img) = &komut.image
@@ -3224,12 +3282,50 @@ unsafe extern "system" fn wnd_proc(
                                     },
                                     bmiColors: [0],
                                 };
-                                StretchDIBits(
+                                let bw = (box_rect.right - box_rect.left).max(1) as u32;
+                                let bh = (box_rect.bottom - box_rect.top).max(1) as u32;
+                                let (dst_x, dst_y, dst_w, dst_h) = if komut.object_fit == 0 {
+                                    (box_rect.left, box_rect.top, bw as i32, bh as i32)
+                                } else {
+                                    let fit = anka_paint::compute_object_fit(
+                                        bw,
+                                        bh,
+                                        img.width,
+                                        img.height,
+                                        komut.object_fit,
+                                    );
+                                    if komut.object_fit == 2 {
+                                        let sx = bw as f64 / fit.src_w.max(1.0);
+                                        let sy = bh as f64 / fit.src_h.max(1.0);
+                                        (
+                                            box_rect.left - (fit.src_x * sx).round() as i32,
+                                            box_rect.top - (fit.src_y * sy).round() as i32,
+                                            (img.width as f64 * sx).round().max(1.0) as i32,
+                                            (img.height as f64 * sy).round().max(1.0) as i32,
+                                        )
+                                    } else {
+                                        (
+                                            box_rect.left + fit.dst_x.round() as i32,
+                                            box_rect.top + fit.dst_y.round() as i32,
+                                            fit.dst_w.round().max(1.0) as i32,
+                                            fit.dst_h.round().max(1.0) as i32,
+                                        )
+                                    }
+                                };
+                                let dc_img = SaveDC(hdc);
+                                IntersectClipRect(
                                     hdc,
                                     box_rect.left,
                                     box_rect.top,
-                                    (box_rect.right - box_rect.left).max(1),
-                                    (box_rect.bottom - box_rect.top).max(1),
+                                    box_rect.right,
+                                    box_rect.bottom,
+                                );
+                                StretchDIBits(
+                                    hdc,
+                                    dst_x,
+                                    dst_y,
+                                    dst_w,
+                                    dst_h,
                                     0,
                                     0,
                                     img.width as i32,
@@ -3239,6 +3335,7 @@ unsafe extern "system" fn wnd_proc(
                                     DIB_RGB_COLORS,
                                     SRCCOPY,
                                 );
+                                RestoreDC(hdc, dc_img);
                                 gorsel_cizildi = true;
                             }
 
@@ -3512,7 +3609,10 @@ unsafe extern "system" fn wnd_proc(
                                 komut.text.clone()
                             };
 
-                            if !gorsel_cizildi && !render_text.is_empty() {
+                            if !gorsel_cizildi
+                                && komut.progress_pct.is_none()
+                                && !render_text.is_empty()
+                            {
                                 let clip_saved = if komut.input_name.is_some()
                                     || komut.tag == "button"
                                     || komut.is_submit
@@ -4081,6 +4181,9 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                     continue;
                 } else if msg.wParam == VK_F5 || (ctrl && msg.wParam == b'R' as usize) {
                     SendMessageW(hwnd, WM_COMMAND, ID_BTN_RELOAD, 0);
+                    continue;
+                } else if ctrl && shift && msg.wParam == b'N' as usize {
+                    SendMessageW(hwnd, WM_COMMAND, ID_CTX_NEW_INCOGNITO_TAB, 0);
                     continue;
                 } else if ctrl && shift && msg.wParam == b'T' as usize {
                     if let Ok(mut guard) = DURUM.lock()

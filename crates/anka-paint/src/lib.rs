@@ -1183,6 +1183,78 @@ pub struct PaintCommand {
     pub scroll_key: Option<String>,
     pub scroll_max_y: u32,
     pub scroll_offset_y: u32,
+    pub object_fit: u8,
+    pub progress_pct: Option<u8>,
+}
+
+/// CSS `object-fit: fill | contain | cover` için kaynak ve hedef piksel dikdörtgenleri.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjectFitDraw {
+    pub dst_x: f64,
+    pub dst_y: f64,
+    pub dst_w: f64,
+    pub dst_h: f64,
+    pub src_x: f64,
+    pub src_y: f64,
+    pub src_w: f64,
+    pub src_h: f64,
+}
+
+/// Verilen kutu boyutu (`box_w x box_h`), görsel boyutu (`img_w x img_h`) ve `object_fit` moduna
+/// (`0 = fill`, `1 = contain`, `2 = cover`) göre kırpma/ölçekleme geometrisini hesaplar.
+pub fn compute_object_fit(
+    box_w: u32,
+    box_h: u32,
+    img_w: u32,
+    img_h: u32,
+    object_fit: u8,
+) -> ObjectFitDraw {
+    let bw = box_w.max(1) as f64;
+    let bh = box_h.max(1) as f64;
+    let iw = img_w.max(1) as f64;
+    let ih = img_h.max(1) as f64;
+    match object_fit {
+        1 => {
+            let scale = (bw / iw).min(bh / ih);
+            let dw = (iw * scale).max(1.0);
+            let dh = (ih * scale).max(1.0);
+            ObjectFitDraw {
+                dst_x: (bw - dw) / 2.0,
+                dst_y: (bh - dh) / 2.0,
+                dst_w: dw,
+                dst_h: dh,
+                src_x: 0.0,
+                src_y: 0.0,
+                src_w: iw,
+                src_h: ih,
+            }
+        }
+        2 => {
+            let scale = (bw / iw).max(bh / ih);
+            let sw = (bw / scale).min(iw).max(1.0);
+            let sh = (bh / scale).min(ih).max(1.0);
+            ObjectFitDraw {
+                dst_x: 0.0,
+                dst_y: 0.0,
+                dst_w: bw,
+                dst_h: bh,
+                src_x: (iw - sw) / 2.0,
+                src_y: (ih - sh) / 2.0,
+                src_w: sw,
+                src_h: sh,
+            }
+        }
+        _ => ObjectFitDraw {
+            dst_x: 0.0,
+            dst_y: 0.0,
+            dst_w: bw,
+            dst_h: bh,
+            src_x: 0.0,
+            src_y: 0.0,
+            src_w: iw,
+            src_h: ih,
+        },
+    }
 }
 
 /// CSS `position: fixed | sticky` (`top`, `bottom`, `left`, `right` ve kapsayıcı sınırları) kurallarına göre çizim `(x, y)` koordinatını hesaplar.
@@ -1448,6 +1520,8 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             scroll_key: b.scroll_key.clone(),
             scroll_max_y: b.scroll_max_y,
             scroll_offset_y: b.scroll_offset_y,
+            object_fit: b.object_fit,
+            progress_pct: b.progress_pct,
         });
     }
 
@@ -1909,5 +1983,32 @@ mod tests {
         // Yatay yapisma: scroll_x = 180 -> left 10px'te yapisir; scroll_x = 260 -> sağ sinir 340-260-80 = 0
         assert_eq!(effective_draw_rect(&cmds[2], 180, 0, 800, 300), (10, 20));
         assert_eq!(effective_draw_rect(&cmds[2], 260, 0, 800, 300), (0, 20));
+    }
+
+    #[test]
+    fn test_v049_object_fit_ve_progress_komutu() {
+        let contain = compute_object_fit(100, 100, 200, 100, 1);
+        assert!((contain.dst_w - 100.0).abs() < 0.01);
+        assert!((contain.dst_h - 50.0).abs() < 0.01);
+        assert!((contain.dst_y - 25.0).abs() < 0.01);
+
+        let cover = compute_object_fit(100, 100, 200, 100, 2);
+        assert!((cover.src_w - 100.0).abs() < 0.01);
+        assert!((cover.src_h - 100.0).abs() < 0.01);
+        assert!((cover.src_x - 50.0).abs() < 0.01);
+
+        let b = LayoutBox {
+            tag: "progress".to_string(),
+            text: "75%".to_string(),
+            width: 180,
+            height: 16,
+            object_fit: 2,
+            progress_pct: Some(75),
+            ..LayoutBox::default()
+        };
+        let cmds = build_display_list(&[b]);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].object_fit, 2);
+        assert_eq!(cmds[0].progress_pct, Some(75));
     }
 }
