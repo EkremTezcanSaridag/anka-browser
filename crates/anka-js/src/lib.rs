@@ -35,7 +35,11 @@ impl JsValue {
     pub fn to_js_string(&self) -> String {
         match self {
             JsValue::Number(n) => {
-                if n.fract() == 0.0 {
+                if n.is_nan() {
+                    "NaN".to_string()
+                } else if n.is_infinite() {
+                    if *n < 0.0 { "-Infinity" } else { "Infinity" }.to_string()
+                } else if n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
                     format!("{}", *n as i64)
                 } else {
                     format!("{n}")
@@ -49,7 +53,13 @@ impl JsValue {
                 .map(JsValue::to_js_string)
                 .collect::<Vec<_>>()
                 .join(","),
-            JsValue::Object(_) => "[object Object]".to_string(),
+            JsValue::Object(map) => {
+                if let Some(JsValue::Number(ms)) = map.get("__date_ms") {
+                    format_js_date_utc(*ms)
+                } else {
+                    "[object Object]".to_string()
+                }
+            }
             JsValue::ElementRef(id) => format!("[Element #{id}]"),
             JsValue::FetchResponse { body, .. } => body.clone(),
             JsValue::Promise(_) => "[object Promise]".to_string(),
@@ -453,8 +463,16 @@ pub struct JsFetchTask {
 }
 
 #[derive(Debug, Clone)]
+enum PromiseOutcome {
+    Fulfilled(JsValue),
+    Rejected(JsValue),
+}
+
+#[derive(Debug, Clone)]
 struct JsThenLink {
-    callback: String,
+    on_fulfilled: Option<String>,
+    on_rejected: Option<String>,
+    is_finally: bool,
     next_promise_id: u64,
 }
 
@@ -483,7 +501,7 @@ pub struct JsRuntime {
     /// `fetch(...)` ile bekleyen ağ istekleri
     pub pending_fetches: Vec<JsFetchTask>,
     next_promise_id: u64,
-    resolved_promises: HashMap<u64, JsValue>,
+    resolved_promises: HashMap<u64, PromiseOutcome>,
     promise_then_links: HashMap<u64, Vec<JsThenLink>>,
     promise_bridge_targets: HashMap<u64, Vec<u64>>,
     promise_all_waiters: Vec<JsPromiseAllWaiter>,
@@ -518,46 +536,105 @@ impl JsRuntime {
         self.next_promise_id
     }
 
-    fn attach_promise_then(
+    fn invoke_callback_checked(
+        &mut self,
+        callback: &str,
+        args: Vec<JsValue>,
+        dom: &mut DomNode,
+    ) -> Result<JsValue, JsValue> {
+        let prev_throw = self.pending_throw.take();
+        let val = self.invoke_callback(callback, args, dom);
+        if let Some(err) = self.pending_throw.take() {
+            self.pending_throw = prev_throw;
+            return Err(err);
+        }
+        self.pending_throw = prev_throw;
+        Ok(val)
+    }
+
+    fn dispatch_promise_link(
+        &mut self,
+        link: &JsThenLink,
+        outcome: &PromiseOutcome,
+        dom: &mut DomNode,
+    ) -> PromiseOutcome {
+        if link.is_finally {
+            if let Some(cb) = &link.on_fulfilled
+                && let Err(err) = self.invoke_callback_checked(cb, Vec::new(), dom)
+            {
+                return PromiseOutcome::Rejected(err);
+            }
+            return outcome.clone();
+        }
+        match outcome {
+            PromiseOutcome::Fulfilled(val) => {
+                if let Some(cb) = &link.on_fulfilled {
+                    match self.invoke_callback_checked(cb, vec![val.clone()], dom) {
+                        Ok(ret) => PromiseOutcome::Fulfilled(ret),
+                        Err(err) => PromiseOutcome::Rejected(err),
+                    }
+                } else {
+                    PromiseOutcome::Fulfilled(val.clone())
+                }
+            }
+            PromiseOutcome::Rejected(reason) => {
+                if let Some(cb) = &link.on_rejected {
+                    match self.invoke_callback_checked(cb, vec![reason.clone()], dom) {
+                        Ok(ret) => PromiseOutcome::Fulfilled(ret),
+                        Err(err) => PromiseOutcome::Rejected(err),
+                    }
+                } else {
+                    PromiseOutcome::Rejected(reason.clone())
+                }
+            }
+        }
+    }
+
+    fn attach_promise_link(
         &mut self,
         pid: u64,
-        cb_code: String,
+        on_fulfilled: Option<String>,
+        on_rejected: Option<String>,
+        is_finally: bool,
         dom: &mut DomNode,
     ) -> u64 {
         let next_pid = self.alloc_promise();
-        let clean_cb = cb_code.trim().to_string();
-        if let Some(resolved_val) = self.resolved_promises.get(&pid).cloned() {
-            let ret = if clean_cb.is_empty() {
-                resolved_val
-            } else {
-                self.invoke_callback(&clean_cb, vec![resolved_val], dom)
-            };
-            self.resolve_promise(next_pid, ret, dom);
+        let link = JsThenLink {
+            on_fulfilled: on_fulfilled.and_then(|s| {
+                let t = s.trim().to_string();
+                (!t.is_empty()).then_some(t)
+            }),
+            on_rejected: on_rejected.and_then(|s| {
+                let t = s.trim().to_string();
+                (!t.is_empty()).then_some(t)
+            }),
+            is_finally,
+            next_promise_id: next_pid,
+        };
+        if let Some(settled) = self.resolved_promises.get(&pid).cloned() {
+            let next_outcome = self.dispatch_promise_link(&link, &settled, dom);
+            self.settle_promise(next_pid, next_outcome, dom);
             return next_pid;
         }
-        if let Some(task) = self
-            .pending_fetches
-            .iter_mut()
-            .find(|t| t.promise_id == pid && t.callback.is_empty())
+        if !link.is_finally
+            && let Some(ref ok_cb) = link.on_fulfilled
+            && let Some(task) = self
+                .pending_fetches
+                .iter_mut()
+                .find(|t| t.promise_id == pid && t.callback.is_empty())
         {
-            task.callback = clean_cb.clone();
+            task.callback = ok_cb.clone();
         }
-        self.promise_then_links
-            .entry(pid)
-            .or_default()
-            .push(JsThenLink {
-                callback: clean_cb,
-                next_promise_id: next_pid,
-            });
+        self.promise_then_links.entry(pid).or_default().push(link);
         next_pid
     }
 
-    /// Bekleyen bir Promise'i değerle çözer; bağlı `.then(...)` zincirlerini ve `Promise.all` gruplarını tetikler.
-    pub fn resolve_promise(&mut self, pid: u64, value: JsValue, dom: &mut DomNode) {
-        if let JsValue::Promise(inner_pid) = value {
+    fn settle_promise(&mut self, pid: u64, outcome: PromiseOutcome, dom: &mut DomNode) {
+        if let PromiseOutcome::Fulfilled(JsValue::Promise(inner_pid)) = &outcome {
+            let inner_pid = *inner_pid;
             if inner_pid != pid {
-                if let Some(inner_val) = self.resolved_promises.get(&inner_pid).cloned() {
-                    self.resolve_promise(pid, inner_val, dom);
+                if let Some(inner_outcome) = self.resolved_promises.get(&inner_pid).cloned() {
+                    self.settle_promise(pid, inner_outcome, dom);
                 } else {
                     self.promise_bridge_targets
                         .entry(inner_pid)
@@ -568,48 +645,79 @@ impl JsRuntime {
             }
             return;
         }
+        if self.resolved_promises.contains_key(&pid) {
+            return;
+        }
 
-        self.resolved_promises.insert(pid, value.clone());
+        self.resolved_promises.insert(pid, outcome.clone());
 
         if let Some(bridges) = self.promise_bridge_targets.remove(&pid) {
             for target_pid in bridges {
-                self.resolve_promise(target_pid, value.clone(), dom);
+                self.settle_promise(target_pid, outcome.clone(), dom);
             }
         }
 
         if let Some(links) = self.promise_then_links.remove(&pid) {
             for link in links {
-                let next_val = if link.callback.is_empty() {
-                    value.clone()
-                } else {
-                    self.invoke_callback(&link.callback, vec![value.clone()], dom)
-                };
-                self.resolve_promise(link.next_promise_id, next_val, dom);
+                let next_outcome = self.dispatch_promise_link(&link, &outcome, dom);
+                self.settle_promise(link.next_promise_id, next_outcome, dom);
             }
         }
 
-        let mut completed_groups: Vec<(u64, Vec<JsValue>)> = Vec::new();
-        let mut idx = 0usize;
-        while idx < self.promise_all_waiters.len() {
-            let mut matched = false;
-            let waiter = &mut self.promise_all_waiters[idx];
-            for (slot_i, mid_opt) in waiter.member_ids.iter().enumerate() {
-                if *mid_opt == Some(pid) && waiter.slots[slot_i].is_none() {
-                    waiter.slots[slot_i] = Some(value.clone());
-                    matched = true;
+        match outcome {
+            PromiseOutcome::Fulfilled(value) => {
+                let mut completed_groups: Vec<(u64, Vec<JsValue>)> = Vec::new();
+                let mut idx = 0usize;
+                while idx < self.promise_all_waiters.len() {
+                    let mut matched = false;
+                    let waiter = &mut self.promise_all_waiters[idx];
+                    for (slot_i, mid_opt) in waiter.member_ids.iter().enumerate() {
+                        if *mid_opt == Some(pid) && waiter.slots[slot_i].is_none() {
+                            waiter.slots[slot_i] = Some(value.clone());
+                            matched = true;
+                        }
+                    }
+                    if matched && waiter.slots.iter().all(Option::is_some) {
+                        let done = self.promise_all_waiters.remove(idx);
+                        let arr = done.slots.into_iter().flatten().collect();
+                        completed_groups.push((done.target_promise_id, arr));
+                    } else {
+                        idx += 1;
+                    }
+                }
+                for (group_pid, arr) in completed_groups {
+                    self.resolve_promise(group_pid, JsValue::Array(arr), dom);
                 }
             }
-            if matched && waiter.slots.iter().all(Option::is_some) {
-                let done = self.promise_all_waiters.remove(idx);
-                let arr = done.slots.into_iter().flatten().collect();
-                completed_groups.push((done.target_promise_id, arr));
-            } else {
-                idx += 1;
+            PromiseOutcome::Rejected(reason) => {
+                let mut failed_groups: Vec<u64> = Vec::new();
+                let mut idx = 0usize;
+                while idx < self.promise_all_waiters.len() {
+                    if self.promise_all_waiters[idx]
+                        .member_ids
+                        .contains(&Some(pid))
+                    {
+                        let waiter = self.promise_all_waiters.remove(idx);
+                        failed_groups.push(waiter.target_promise_id);
+                    } else {
+                        idx += 1;
+                    }
+                }
+                for group_pid in failed_groups {
+                    self.reject_promise(group_pid, reason.clone(), dom);
+                }
             }
         }
-        for (group_pid, arr) in completed_groups {
-            self.resolve_promise(group_pid, JsValue::Array(arr), dom);
-        }
+    }
+
+    /// Bekleyen bir Promise'i değerle çözer; bağlı `.then(...)`/`.finally(...)` zincirlerini ve `Promise.all` gruplarını tetikler.
+    pub fn resolve_promise(&mut self, pid: u64, value: JsValue, dom: &mut DomNode) {
+        self.settle_promise(pid, PromiseOutcome::Fulfilled(value), dom);
+    }
+
+    /// Bekleyen bir Promise'i hatayla reddeder; bağlı `.catch(...)`/`.then(_, err)`/`.finally(...)` zincirlerini tetikler.
+    pub fn reject_promise(&mut self, pid: u64, reason: JsValue, dom: &mut DomNode) {
+        self.settle_promise(pid, PromiseOutcome::Rejected(reason), dom);
     }
 
     /// `fetch(...)` ağ yanıtı geldiğinde tekli veya zincirli `.then(...)` / `Promise.all(...)` akışını tamamlar.
@@ -617,9 +725,16 @@ impl JsRuntime {
         if self.promise_then_links.contains_key(&task.promise_id) || task.callback.trim().is_empty() {
             self.resolve_promise(task.promise_id, resp, dom);
         } else {
-            let ret = self.invoke_callback(&task.callback, vec![resp], dom);
-            self.resolve_promise(task.promise_id, ret, dom);
+            match self.invoke_callback_checked(&task.callback, vec![resp], dom) {
+                Ok(ret) => self.resolve_promise(task.promise_id, ret, dom),
+                Err(err) => self.reject_promise(task.promise_id, err, dom),
+            }
         }
+    }
+
+    /// `fetch(...)` ağ/adres hatasıyla başarısız olduğunda Promise'i reddederek `.catch(...)`/`.finally(...)` akışını çalıştırır.
+    pub fn reject_fetch_task(&mut self, task: &JsFetchTask, reason: JsValue, dom: &mut DomNode) {
+        self.reject_promise(task.promise_id, reason, dom);
     }
 
     /// Tanımlı fonksiyonu (`name`) verilen argümanlarla çalıştırır (parametreleri geçici bağlayarak).
@@ -930,6 +1045,7 @@ impl JsRuntime {
                 let msg = format_thrown_message(&err);
                 self.logs.push(format!("[Hata] {msg}"));
                 self.last_error = Some(msg);
+                self.pending_throw = Some(err);
                 JsValue::Undefined
             }
             LoopFlow::Break | LoopFlow::Continue => JsValue::Undefined,
@@ -1807,7 +1923,7 @@ impl JsRuntime {
             }
 
             if matches!(tokens.get(*pos), Some(Token::Dot))
-                && let Some(Token::Ident(prop)) = tokens.get(*pos + 1).cloned()
+                && let Some(prop) = token_prop_name(tokens.get(*pos + 1))
             {
                 match &val {
                     JsValue::Array(items) if prop == "length" && !matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
@@ -1968,14 +2084,47 @@ impl JsRuntime {
                         let promise_id = *pid;
                         *pos += 3;
                         let args = self.parse_call_args(tokens, pos, dom, steps);
-                        let cb_code = args.first().map_or_else(String::new, JsValue::to_js_string);
-                        let next_pid = self.attach_promise_then(promise_id, cb_code, dom);
+                        let ok_cb = args.first().map(JsValue::to_js_string);
+                        let err_cb = args.get(1).map(JsValue::to_js_string);
+                        let next_pid =
+                            self.attach_promise_link(promise_id, ok_cb, err_cb, false, dom);
+                        val = JsValue::Promise(next_pid);
+                        continue;
+                    }
+                    JsValue::Promise(pid) if prop == "catch" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        let promise_id = *pid;
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let err_cb = args.first().map(JsValue::to_js_string);
+                        let next_pid =
+                            self.attach_promise_link(promise_id, None, err_cb, false, dom);
+                        val = JsValue::Promise(next_pid);
+                        continue;
+                    }
+                    JsValue::Promise(pid) if prop == "finally" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        let promise_id = *pid;
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let fin_cb = args.first().map(JsValue::to_js_string);
+                        let next_pid =
+                            self.attach_promise_link(promise_id, fin_cb, None, true, dom);
                         val = JsValue::Promise(next_pid);
                         continue;
                     }
                     JsValue::Str(s) if prop == "length" && !matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
                         *pos += 2;
                         val = JsValue::Number(s.chars().count() as f64);
+                        continue;
+                    }
+                    JsValue::Str(s) if matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        let s_owned = s.clone();
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        if let Some(res) = eval_string_method(&s_owned, &prop, &args) {
+                            val = res;
+                            continue;
+                        }
+                        val = JsValue::Undefined;
                         continue;
                     }
                     JsValue::FetchResponse {
@@ -2038,6 +2187,16 @@ impl JsRuntime {
                             val = res;
                             continue;
                         }
+                    }
+                    JsValue::Object(map)
+                        if map.contains_key("__date_ms")
+                            && matches!(tokens.get(*pos + 2), Some(Token::LParen)) =>
+                    {
+                        let ms = map.get("__date_ms").map_or(f64::NAN, JsValue::to_number);
+                        *pos += 3;
+                        let _args = self.parse_call_args(tokens, pos, dom, steps);
+                        val = eval_date_method(ms, &prop);
+                        continue;
                     }
                     JsValue::Object(map) => {
                         *pos += 2;
@@ -2187,8 +2346,16 @@ impl JsRuntime {
                     return self.register_arrow_fn(vec![name], tokens, pos);
                 }
 
-                // 0. `new Error("...")` ve `Error("...")` oluşturucuları
+                // 0. `new Error("...")`, `new Date(...)` ve `Error("...")` / `Date(...)` / `Math.*`
                 if name == "new" {
+                    if let Some(Token::Ident(ctor)) = tokens.get(*pos).cloned()
+                        && ctor == "Date"
+                        && matches!(tokens.get(*pos + 1), Some(Token::LParen))
+                    {
+                        *pos += 2;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        return build_date_object(parse_date_args(&args));
+                    }
                     return self.eval_primary(tokens, pos, dom, steps);
                 }
                 if name == "Error" && matches!(tokens.get(*pos), Some(Token::LParen)) {
@@ -2196,6 +2363,43 @@ impl JsRuntime {
                     let args = self.parse_call_args(tokens, pos, dom, steps);
                     let msg = args.first().map_or_else(String::new, JsValue::to_js_string);
                     return wrap_error_object(JsValue::Str(msg));
+                }
+                if name == "Date" {
+                    if matches!(tokens.get(*pos), Some(Token::Dot))
+                        && let Some(Token::Ident(m)) = tokens.get(*pos + 1).cloned()
+                        && matches!(tokens.get(*pos + 2), Some(Token::LParen))
+                    {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        return match m.as_str() {
+                            "now" => JsValue::Number(now_unix_ms() as f64),
+                            "parse" => {
+                                let raw =
+                                    args.first().map_or_else(String::new, JsValue::to_js_string);
+                                JsValue::Number(parse_date_str_ms(&raw).unwrap_or(f64::NAN))
+                            }
+                            "UTC" => JsValue::Number(parse_date_utc_tuple(&args)),
+                            _ => JsValue::Undefined,
+                        };
+                    }
+                    if matches!(tokens.get(*pos), Some(Token::LParen)) {
+                        *pos += 1;
+                        let _args = self.parse_call_args(tokens, pos, dom, steps);
+                        return JsValue::Str(format_js_date_utc(now_unix_ms() as f64));
+                    }
+                    return JsValue::Undefined;
+                }
+                if name == "Math"
+                    && matches!(tokens.get(*pos), Some(Token::Dot))
+                    && let Some(Token::Ident(m)) = tokens.get(*pos + 1).cloned()
+                {
+                    if matches!(tokens.get(*pos + 2), Some(Token::LParen)) {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        return eval_math_method(&m, &args);
+                    }
+                    *pos += 2;
+                    return eval_math_prop(&m);
                 }
 
                 // 1. `console.log(...)`, `console.warn(...)` ve `console.error(...)`
@@ -2350,7 +2554,7 @@ impl JsRuntime {
                     return JsValue::Undefined;
                 }
 
-                // 2.6. `Promise.resolve(v)`, `Promise.all([...])` ve `fetch(url, { method, headers, body })`
+                // 2.6. `Promise.resolve(v)`, `Promise.reject(e)`, `Promise.all([...])` ve `fetch(url, { method, headers, body })`
                 if name == "Promise"
                     && matches!(tokens.get(*pos), Some(Token::Dot))
                     && let Some(Token::Ident(m)) = tokens.get(*pos + 1).cloned()
@@ -2364,7 +2568,15 @@ impl JsRuntime {
                             return JsValue::Promise(inner);
                         }
                         let pid = self.alloc_promise();
-                        self.resolved_promises.insert(pid, v);
+                        self.resolved_promises
+                            .insert(pid, PromiseOutcome::Fulfilled(v));
+                        return JsValue::Promise(pid);
+                    }
+                    if m == "reject" {
+                        let reason = args.first().cloned().unwrap_or(JsValue::Undefined);
+                        let pid = self.alloc_promise();
+                        self.resolved_promises
+                            .insert(pid, PromiseOutcome::Rejected(reason));
                         return JsValue::Promise(pid);
                     }
                     if m == "all" {
@@ -2375,26 +2587,34 @@ impl JsRuntime {
                         };
                         if items.is_empty() {
                             self.resolved_promises
-                                .insert(all_pid, JsValue::Array(Vec::new()));
+                                .insert(all_pid, PromiseOutcome::Fulfilled(JsValue::Array(Vec::new())));
                             return JsValue::Promise(all_pid);
                         }
                         let mut slots = vec![None; items.len()];
                         let mut member_ids = vec![None; items.len()];
+                        let mut first_rejected: Option<JsValue> = None;
                         for (i, item) in items.into_iter().enumerate() {
                             if let JsValue::Promise(cpid) = item {
-                                if let Some(val) = self.resolved_promises.get(&cpid).cloned() {
-                                    slots[i] = Some(val);
-                                } else {
-                                    member_ids[i] = Some(cpid);
+                                match self.resolved_promises.get(&cpid).cloned() {
+                                    Some(PromiseOutcome::Fulfilled(val)) => slots[i] = Some(val),
+                                    Some(PromiseOutcome::Rejected(err)) => {
+                                        if first_rejected.is_none() {
+                                            first_rejected = Some(err);
+                                        }
+                                    }
+                                    None => member_ids[i] = Some(cpid),
                                 }
                             } else {
                                 slots[i] = Some(item);
                             }
                         }
-                        if slots.iter().all(Option::is_some) {
+                        if let Some(err) = first_rejected {
+                            self.resolved_promises
+                                .insert(all_pid, PromiseOutcome::Rejected(err));
+                        } else if slots.iter().all(Option::is_some) {
                             let collected = slots.into_iter().flatten().collect();
                             self.resolved_promises
-                                .insert(all_pid, JsValue::Array(collected));
+                                .insert(all_pid, PromiseOutcome::Fulfilled(JsValue::Array(collected)));
                         } else {
                             self.promise_all_waiters.push(JsPromiseAllWaiter {
                                 target_promise_id: all_pid,
@@ -2449,7 +2669,7 @@ impl JsRuntime {
                         });
                     } else {
                         self.resolved_promises
-                            .insert(promise_id, JsValue::Undefined);
+                            .insert(promise_id, PromiseOutcome::Fulfilled(JsValue::Undefined));
                     }
                     return JsValue::Promise(promise_id);
                 }
@@ -3482,6 +3702,9 @@ pub fn stringify_js_value(val: &JsValue) -> String {
             format!("[{}]", parts.join(","))
         }
         JsValue::Object(map) => {
+            if let Some(JsValue::Number(ms)) = map.get("__date_ms") {
+                return format!("\"{}\"", escape_json_str(&format_iso_date_utc(*ms)));
+            }
             let parts: Vec<String> = map
                 .iter()
                 .filter(|(_, v)| !matches!(v, JsValue::Undefined))
@@ -3489,6 +3712,543 @@ pub fn stringify_js_value(val: &JsValue) -> String {
                 .collect();
             format!("{{{}}}", parts.join(","))
         }
+    }
+}
+
+fn token_prop_name(tok: Option<&Token>) -> Option<String> {
+    match tok {
+        Some(Token::Ident(s)) => Some(s.clone()),
+        Some(Token::Catch) => Some("catch".to_string()),
+        Some(Token::Finally) => Some("finally".to_string()),
+        Some(Token::Default) => Some("default".to_string()),
+        Some(Token::Null) => Some("null".to_string()),
+        Some(Token::True) => Some("true".to_string()),
+        Some(Token::False) => Some("false".to_string()),
+        _ => None,
+    }
+}
+
+fn eval_string_method(s: &str, prop: &str, args: &[JsValue]) -> Option<JsValue> {
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len();
+    match prop {
+        "trim" => Some(JsValue::Str(s.trim().to_string())),
+        "trimStart" | "trimLeft" => Some(JsValue::Str(s.trim_start().to_string())),
+        "trimEnd" | "trimRight" => Some(JsValue::Str(s.trim_end().to_string())),
+        "toLowerCase" | "toLocaleLowerCase" => Some(JsValue::Str(s.to_lowercase())),
+        "toUpperCase" | "toLocaleUpperCase" => Some(JsValue::Str(s.to_uppercase())),
+        "includes" => {
+            let needle = args.first().map_or_else(String::new, JsValue::to_js_string);
+            let start = args
+                .get(1)
+                .map_or(0usize, |v| (v.to_number().max(0.0) as usize).min(len));
+            let hay: String = chars[start..].iter().collect();
+            Some(JsValue::Bool(hay.contains(&needle)))
+        }
+        "startsWith" => {
+            let needle = args.first().map_or_else(String::new, JsValue::to_js_string);
+            let start = args
+                .get(1)
+                .map_or(0usize, |v| (v.to_number().max(0.0) as usize).min(len));
+            let hay: String = chars[start..].iter().collect();
+            Some(JsValue::Bool(hay.starts_with(&needle)))
+        }
+        "endsWith" => {
+            let needle = args.first().map_or_else(String::new, JsValue::to_js_string);
+            let end_len = args
+                .get(1)
+                .map_or(len, |v| (v.to_number().max(0.0) as usize).min(len));
+            let hay: String = chars[..end_len].iter().collect();
+            Some(JsValue::Bool(hay.ends_with(&needle)))
+        }
+        "indexOf" => {
+            let needle: Vec<char> = args
+                .first()
+                .map_or_else(String::new, JsValue::to_js_string)
+                .chars()
+                .collect();
+            let start = args
+                .get(1)
+                .map_or(0usize, |v| (v.to_number().max(0.0) as usize).min(len));
+            if needle.is_empty() {
+                return Some(JsValue::Number(start as f64));
+            }
+            if needle.len() > len {
+                return Some(JsValue::Number(-1.0));
+            }
+            for i in start..=(len - needle.len()) {
+                if chars[i..i + needle.len()] == needle[..] {
+                    return Some(JsValue::Number(i as f64));
+                }
+            }
+            Some(JsValue::Number(-1.0))
+        }
+        "lastIndexOf" => {
+            let needle: Vec<char> = args
+                .first()
+                .map_or_else(String::new, JsValue::to_js_string)
+                .chars()
+                .collect();
+            let max_pos = args
+                .get(1)
+                .map_or(len, |v| (v.to_number().max(0.0) as usize).min(len));
+            if needle.is_empty() {
+                return Some(JsValue::Number(max_pos as f64));
+            }
+            if needle.len() > len {
+                return Some(JsValue::Number(-1.0));
+            }
+            let hi = max_pos.min(len - needle.len());
+            for i in (0..=hi).rev() {
+                if chars[i..i + needle.len()] == needle[..] {
+                    return Some(JsValue::Number(i as f64));
+                }
+            }
+            Some(JsValue::Number(-1.0))
+        }
+        "slice" => {
+            let resolve_idx = |raw: f64| -> usize {
+                let i = raw as isize;
+                if i < 0 {
+                    (len as isize + i).max(0) as usize
+                } else {
+                    (i as usize).min(len)
+                }
+            };
+            let start = args.first().map_or(0, |v| resolve_idx(v.to_number()));
+            let end = args
+                .get(1)
+                .filter(|v| !matches!(v, JsValue::Undefined))
+                .map_or(len, |v| resolve_idx(v.to_number()));
+            let out: String = if end > start {
+                chars[start..end].iter().collect()
+            } else {
+                String::new()
+            };
+            Some(JsValue::Str(out))
+        }
+        "substring" => {
+            let clamp_idx = |v: &JsValue| -> usize { (v.to_number().max(0.0) as usize).min(len) };
+            let a = args.first().map_or(0, clamp_idx);
+            let b = args
+                .get(1)
+                .filter(|v| !matches!(v, JsValue::Undefined))
+                .map_or(len, clamp_idx);
+            let (start, end) = if a <= b { (a, b) } else { (b, a) };
+            Some(JsValue::Str(chars[start..end].iter().collect()))
+        }
+        "substr" => {
+            let raw_start = args.first().map_or(0isize, |v| v.to_number() as isize);
+            let start = if raw_start < 0 {
+                (len as isize + raw_start).max(0) as usize
+            } else {
+                (raw_start as usize).min(len)
+            };
+            let count = args
+                .get(1)
+                .filter(|v| !matches!(v, JsValue::Undefined))
+                .map_or(len - start, |v| v.to_number().max(0.0) as usize);
+            let end = (start + count).min(len);
+            Some(JsValue::Str(chars[start..end].iter().collect()))
+        }
+        "charAt" => {
+            let raw = args.first().map_or(0.0, JsValue::to_number);
+            let ch = if raw >= 0.0 && (raw as usize) < len {
+                chars[raw as usize].to_string()
+            } else {
+                String::new()
+            };
+            Some(JsValue::Str(ch))
+        }
+        "charCodeAt" => {
+            let raw = args.first().map_or(0.0, JsValue::to_number);
+            if raw >= 0.0 && (raw as usize) < len {
+                Some(JsValue::Number(chars[raw as usize] as u32 as f64))
+            } else {
+                Some(JsValue::Number(f64::NAN))
+            }
+        }
+        "at" => {
+            let raw = args.first().map_or(0isize, |v| v.to_number() as isize);
+            let idx = if raw < 0 {
+                len as isize + raw
+            } else {
+                raw
+            };
+            if idx >= 0 && (idx as usize) < len {
+                Some(JsValue::Str(chars[idx as usize].to_string()))
+            } else {
+                Some(JsValue::Undefined)
+            }
+        }
+        "split" => {
+            let Some(sep_val) = args.first().filter(|v| !matches!(v, JsValue::Undefined)) else {
+                return Some(JsValue::Array(vec![JsValue::Str(s.to_string())]));
+            };
+            let sep = sep_val.to_js_string();
+            let limit = args
+                .get(1)
+                .filter(|v| !matches!(v, JsValue::Undefined))
+                .map(|v| v.to_number().max(0.0) as usize);
+            let mut parts: Vec<JsValue> = if sep.is_empty() {
+                chars.iter().map(|c| JsValue::Str(c.to_string())).collect()
+            } else {
+                s.split(&sep)
+                    .map(|p| JsValue::Str(p.to_string()))
+                    .collect()
+            };
+            if let Some(lim) = limit {
+                parts.truncate(lim);
+            }
+            Some(JsValue::Array(parts))
+        }
+        "replace" => {
+            let search = args.first().map_or_else(String::new, JsValue::to_js_string);
+            let repl = args.get(1).map_or_else(String::new, JsValue::to_js_string);
+            if search.is_empty() {
+                Some(JsValue::Str(format!("{repl}{s}")))
+            } else {
+                Some(JsValue::Str(s.replacen(&search, &repl, 1)))
+            }
+        }
+        "replaceAll" => {
+            let search = args.first().map_or_else(String::new, JsValue::to_js_string);
+            let repl = args.get(1).map_or_else(String::new, JsValue::to_js_string);
+            if search.is_empty() {
+                let mut out = String::from(&repl);
+                for ch in chars {
+                    out.push(ch);
+                    out.push_str(&repl);
+                }
+                Some(JsValue::Str(out))
+            } else {
+                Some(JsValue::Str(s.replace(&search, &repl)))
+            }
+        }
+        "repeat" => {
+            let count = args
+                .first()
+                .map_or(0usize, |v| v.to_number().clamp(0.0, 10_000.0) as usize);
+            Some(JsValue::Str(s.repeat(count)))
+        }
+        "padStart" | "padEnd" => {
+            let target = args.first().map_or(0usize, |v| v.to_number().max(0.0) as usize);
+            if target <= len {
+                return Some(JsValue::Str(s.to_string()));
+            }
+            let pad_src: Vec<char> = args
+                .get(1)
+                .filter(|v| !matches!(v, JsValue::Undefined))
+                .map_or_else(|| " ".to_string(), JsValue::to_js_string)
+                .chars()
+                .collect();
+            if pad_src.is_empty() {
+                return Some(JsValue::Str(s.to_string()));
+            }
+            let need = target - len;
+            let mut pad = String::with_capacity(need);
+            for i in 0..need {
+                pad.push(pad_src[i % pad_src.len()]);
+            }
+            if prop == "padStart" {
+                Some(JsValue::Str(format!("{pad}{s}")))
+            } else {
+                Some(JsValue::Str(format!("{s}{pad}")))
+            }
+        }
+        "concat" => {
+            let mut out = s.to_string();
+            for a in args {
+                out.push_str(&a.to_js_string());
+            }
+            Some(JsValue::Str(out))
+        }
+        _ => None,
+    }
+}
+
+fn eval_math_prop(prop: &str) -> JsValue {
+    let val = match prop {
+        "PI" => std::f64::consts::PI,
+        "E" => std::f64::consts::E,
+        "LN2" => std::f64::consts::LN_2,
+        "LN10" => std::f64::consts::LN_10,
+        "LOG2E" => std::f64::consts::LOG2_E,
+        "LOG10E" => std::f64::consts::LOG10_E,
+        "SQRT2" => std::f64::consts::SQRT_2,
+        "SQRT1_2" => std::f64::consts::FRAC_1_SQRT_2,
+        _ => return JsValue::Undefined,
+    };
+    JsValue::Number(val)
+}
+
+fn eval_math_method(method: &str, args: &[JsValue]) -> JsValue {
+    static RAND_STATE: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+
+    let a0 = args.first().map_or(f64::NAN, JsValue::to_number);
+    let a1 = args.get(1).map_or(f64::NAN, JsValue::to_number);
+    let num = match method {
+        "round" => {
+            if a0.is_finite() {
+                (a0 + 0.5).floor()
+            } else {
+                a0
+            }
+        }
+        "floor" => a0.floor(),
+        "ceil" => a0.ceil(),
+        "trunc" => a0.trunc(),
+        "abs" => a0.abs(),
+        "sqrt" => a0.sqrt(),
+        "cbrt" => a0.cbrt(),
+        "sin" => a0.sin(),
+        "cos" => a0.cos(),
+        "tan" => a0.tan(),
+        "asin" => a0.asin(),
+        "acos" => a0.acos(),
+        "atan" => a0.atan(),
+        "atan2" => a0.atan2(a1),
+        "log" => a0.ln(),
+        "log10" => a0.log10(),
+        "log2" => a0.log2(),
+        "exp" => a0.exp(),
+        "pow" => a0.powf(a1),
+        "sign" => {
+            if a0 == 0.0 || a0.is_nan() {
+                a0
+            } else if a0 > 0.0 {
+                1.0
+            } else {
+                -1.0
+            }
+        }
+        "min" => args.iter().map(JsValue::to_number).fold(f64::INFINITY, f64::min),
+        "max" => args
+            .iter()
+            .map(JsValue::to_number)
+            .fold(f64::NEG_INFINITY, f64::max),
+        "random" => {
+            let ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u64, |d| d.as_nanos() as u64);
+            let prev = RAND_STATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut x = prev.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) ^ ns;
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x ^= x >> 27;
+            x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^= x >> 31;
+            ((x >> 11) as f64) / ((1u64 << 53) as f64)
+        }
+        _ => return JsValue::Undefined,
+    };
+    JsValue::Number(num)
+}
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn unix_ms_to_utc_parts(ms: i64) -> (i64, u32, u32, u32, u32, u32, u32, u32) {
+    let days = ms.div_euclid(86_400_000);
+    let rem_ms = ms.rem_euclid(86_400_000) as u32;
+    let hour = rem_ms / 3_600_000;
+    let min = (rem_ms % 3_600_000) / 60_000;
+    let sec = (rem_ms % 60_000) / 1000;
+    let millis = rem_ms % 1000;
+    let weekday = (days + 4).rem_euclid(7) as u32;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m - 1, d, weekday, hour, min, sec, millis)
+}
+
+fn utc_parts_to_unix_ms(
+    year: i64,
+    month_0: i64,
+    day: i64,
+    hour: i64,
+    min: i64,
+    sec: i64,
+    ms: i64,
+) -> i64 {
+    let total_months = year * 12 + month_0;
+    let norm_year = total_months.div_euclid(12);
+    let norm_month = total_months.rem_euclid(12) + 1;
+    let y = norm_year - i64::from(norm_month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m_adj = norm_month + if norm_month > 2 { -3 } else { 9 };
+    let doy = (153 * m_adj + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days * 86_400_000 + hour * 3_600_000 + min * 60_000 + sec * 1000 + ms
+}
+
+fn parse_date_utc_tuple(args: &[JsValue]) -> f64 {
+    let Some(y_val) = args.first() else {
+        return f64::NAN;
+    };
+    let raw_y = y_val.to_number();
+    if !raw_y.is_finite() {
+        return f64::NAN;
+    }
+    let yi = raw_y.trunc() as i64;
+    let year = if (0..=99).contains(&yi) { 1900 + yi } else { yi };
+    let month_0 = args.get(1).map_or(0, |v| v.to_number().trunc() as i64);
+    let day = args.get(2).map_or(1, |v| v.to_number().trunc() as i64);
+    let hour = args.get(3).map_or(0, |v| v.to_number().trunc() as i64);
+    let min = args.get(4).map_or(0, |v| v.to_number().trunc() as i64);
+    let sec = args.get(5).map_or(0, |v| v.to_number().trunc() as i64);
+    let ms = args.get(6).map_or(0, |v| v.to_number().trunc() as i64);
+    utc_parts_to_unix_ms(year, month_0, day, hour, min, sec, ms) as f64
+}
+
+fn parse_date_str_ms(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<f64>()
+        && n.is_finite()
+    {
+        return Some(n);
+    }
+    let sep_pos = s.find(['T', ' ']);
+    let (date_part, time_part_opt) = match sep_pos {
+        Some(idx) => (&s[..idx], Some(s[idx + 1..].trim())),
+        None => (s, None),
+    };
+    let d_nums: Vec<i64> = date_part
+        .split(['-', '/'])
+        .filter_map(|p| p.trim().parse::<i64>().ok())
+        .collect();
+    if d_nums.len() < 3 {
+        return None;
+    }
+    let (year, month, day) = (d_nums[0], d_nums[1], d_nums[2]);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let mut hour = 0i64;
+    let mut min = 0i64;
+    let mut sec = 0i64;
+    let mut ms = 0i64;
+    let mut tz_offset_ms = 0i64;
+
+    if let Some(mut tp) = time_part_opt {
+        tp = tp.strip_suffix("UTC").or_else(|| tp.strip_suffix("GMT")).unwrap_or(tp).trim();
+        if let Some(stripped) = tp.strip_suffix('Z').or_else(|| tp.strip_suffix('z')) {
+            tp = stripped;
+        } else if let Some(sign_pos) = tp.rfind(['+', '-'])
+            && sign_pos > 0
+        {
+            let sign = if &tp[sign_pos..=sign_pos] == "-" { -1i64 } else { 1i64 };
+            let off = &tp[sign_pos + 1..];
+            let mut off_parts = off.split(':').filter_map(|v| v.parse::<i64>().ok());
+            let oh = off_parts.next().unwrap_or(0);
+            let om = off_parts.next().unwrap_or(0);
+            tz_offset_ms = sign * (oh * 3_600_000 + om * 60_000);
+            tp = &tp[..sign_pos];
+        }
+        let (hms, frac_opt) = match tp.split_once('.') {
+            Some((a, b)) => (a, Some(b)),
+            None => (tp, None),
+        };
+        let t_nums: Vec<i64> = hms
+            .split(':')
+            .filter_map(|v| v.trim().parse::<i64>().ok())
+            .collect();
+        hour = *t_nums.first().unwrap_or(&0);
+        min = *t_nums.get(1).unwrap_or(&0);
+        sec = *t_nums.get(2).unwrap_or(&0);
+        if let Some(frac) = frac_opt {
+            let digits: String = frac.chars().take(3).collect();
+            let padded = format!("{digits:0<3}");
+            ms = padded.parse::<i64>().unwrap_or(0);
+        }
+    }
+
+    let utc_ms = utc_parts_to_unix_ms(year, month - 1, day, hour, min, sec, ms) - tz_offset_ms;
+    Some(utc_ms as f64)
+}
+
+fn parse_date_args(args: &[JsValue]) -> f64 {
+    if args.is_empty() {
+        return now_unix_ms() as f64;
+    }
+    if args.len() == 1 {
+        return match &args[0] {
+            JsValue::Number(n) => *n,
+            JsValue::Str(s) => parse_date_str_ms(s).unwrap_or(f64::NAN),
+            JsValue::Object(map) => map.get("__date_ms").map_or(f64::NAN, JsValue::to_number),
+            other => other.to_number(),
+        };
+    }
+    parse_date_utc_tuple(args)
+}
+
+fn build_date_object(ms: f64) -> JsValue {
+    let mut map = BTreeMap::new();
+    map.insert("__date_ms".to_string(), JsValue::Number(ms));
+    JsValue::Object(map)
+}
+
+fn format_iso_date_utc(ms: f64) -> String {
+    if !ms.is_finite() {
+        return "Invalid Date".to_string();
+    }
+    let (y, m0, d, _, hh, mm, ss, mil) = unix_ms_to_utc_parts(ms.trunc() as i64);
+    format!(
+        "{y:04}-{:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{mil:03}Z",
+        m0 + 1
+    )
+}
+
+fn format_js_date_utc(ms: f64) -> String {
+    if !ms.is_finite() {
+        return "Invalid Date".to_string();
+    }
+    let (y, m0, d, _, hh, mm, ss, _) = unix_ms_to_utc_parts(ms.trunc() as i64);
+    format!("{y:04}-{:02}-{d:02} {hh:02}:{mm:02}:{ss:02} UTC", m0 + 1)
+}
+
+fn eval_date_method(ms: f64, prop: &str) -> JsValue {
+    if !ms.is_finite() {
+        return match prop {
+            "toISOString" | "toJSON" | "toString" | "toDateString" | "toTimeString"
+            | "toUTCString" => JsValue::Str("Invalid Date".to_string()),
+            _ => JsValue::Number(f64::NAN),
+        };
+    }
+    let (y, m0, d, wd, hh, mm, ss, mil) = unix_ms_to_utc_parts(ms.trunc() as i64);
+    match prop {
+        "getTime" | "valueOf" => JsValue::Number(ms.trunc()),
+        "getFullYear" | "getUTCFullYear" => JsValue::Number(y as f64),
+        "getMonth" | "getUTCMonth" => JsValue::Number(f64::from(m0)),
+        "getDate" | "getUTCDate" => JsValue::Number(f64::from(d)),
+        "getDay" | "getUTCDay" => JsValue::Number(f64::from(wd)),
+        "getHours" | "getUTCHours" => JsValue::Number(f64::from(hh)),
+        "getMinutes" | "getUTCMinutes" => JsValue::Number(f64::from(mm)),
+        "getSeconds" | "getUTCSeconds" => JsValue::Number(f64::from(ss)),
+        "getMilliseconds" | "getUTCMilliseconds" => JsValue::Number(f64::from(mil)),
+        "getTimezoneOffset" => JsValue::Number(0.0),
+        "toISOString" | "toJSON" => JsValue::Str(format_iso_date_utc(ms)),
+        "toDateString" => JsValue::Str(format!("{y:04}-{:02}-{d:02}", m0 + 1)),
+        "toTimeString" => JsValue::Str(format!("{hh:02}:{mm:02}:{ss:02} GMT")),
+        "toString" | "toUTCString" => JsValue::Str(format_js_date_utc(ms)),
+        _ => JsValue::Undefined,
     }
 }
 
@@ -4320,5 +5080,120 @@ mod tests {
             dom.find_by_id_mut("prom").unwrap().get_text(),
             "S:15|Bir:Tamam2"
         );
+    }
+
+    #[test]
+    fn test_v049_promise_catch_finally_date_math_ve_string() {
+        let mut dom = anka_html::parse_html(
+            r#"<body>
+                <p id="p1"></p>
+                <p id="p2"></p>
+                <p id="p3"></p>
+                <p id="iz"></p>
+                <p id="net"></p>
+                <p id="math"></p>
+                <p id="date"></p>
+                <p id="str"></p>
+            </body>"#,
+        );
+        let mut js = JsRuntime::new();
+
+        js.eval(
+            r##"
+            let iz = "";
+            Promise.reject("AgReddi")
+                .catch(e => "Y:" + e)
+                .finally(() => { iz = iz + "F1"; })
+                .then(v => { document.getElementById("p1").innerText = v; });
+
+            Promise.resolve(5)
+                .then(x => { throw new Error("Pat"); })
+                .then(x => "atma")
+                .catch(e => "H:" + e.message)
+                .finally(() => { iz = iz + "|F2"; })
+                .then(v => { document.getElementById("p2").innerText = v; });
+
+            Promise.all([Promise.resolve(1), Promise.reject("Dur")])
+                .then(x => "atma2", e => "T2:" + e)
+                .then(v => { document.getElementById("p3").innerText = v; });
+
+            fetch("http://127.0.0.1:1/yok")
+                .then(r => r.text())
+                .catch(e => "FNet:" + e.message)
+                .finally(() => { iz = iz + "|F3"; document.getElementById("iz").innerText = iz; })
+                .then(v => { document.getElementById("net").innerText = v; });
+
+            let rnd = Math.random();
+            let mathOk = (rnd >= 0 && rnd < 1)
+                && Math.round(-1.5) == -1
+                && Math.floor(4.9) == 4
+                && Math.ceil(4.1) == 5
+                && Math.abs(-9) == 9
+                && Math.min(7, 2, 9) == 2
+                && Math.max(7, 2, 9) == 9
+                && Math.pow(2, 5) == 32
+                && Math.sqrt(81) == 9
+                && Math.sign(-42) == -1
+                && Math.PI > 3.14;
+            document.getElementById("math").innerText = "" + mathOk;
+
+            let d = new Date("2026-06-15T14:30:45.250Z");
+            let d0 = new Date(Date.UTC(2026, 0, 1, 0, 0, 0));
+            let dateOk = Date.now() > 1700000000000
+                && d.getUTCFullYear() == 2026
+                && d.getUTCMonth() == 5
+                && d.getUTCDate() == 15
+                && d.getUTCHours() == 14
+                && d.getUTCMinutes() == 30
+                && d.getUTCSeconds() == 45
+                && d.getUTCMilliseconds() == 250
+                && d0.getUTCDay() == 4;
+            document.getElementById("date").innerText = dateOk + "|" + d.toISOString() + "|" + JSON.stringify(d);
+
+            let s1 = "  Merhaba Anka  ".trim().toLowerCase().replace("anka", "dunya");
+            let s2 = "foo-bar-foo".replaceAll("foo", "baz");
+            let s3 = "a,b,c".split(",").join("|");
+            let s4 = "Telek";
+            let strOk = s4.includes("el")
+                && s4.startsWith("Te")
+                && s4.endsWith("ek")
+                && s4.indexOf("e") == 1
+                && s4.lastIndexOf("e") == 3
+                && s4.slice(1, 4) == "ele"
+                && s4.slice(-2) == "ek"
+                && s4.substring(4, 1) == "ele"
+                && s4.charAt(0) == "T"
+                && "42".padStart(4, "0") == "0042"
+                && "a".repeat(3) == "aaa";
+            document.getElementById("str").innerText = strOk + "|" + s1 + "|" + s2 + "|" + s3;
+            "##,
+            &mut dom,
+        );
+
+        assert_eq!(dom.find_by_id_mut("p1").unwrap().get_text(), "Y:AgReddi");
+        assert_eq!(dom.find_by_id_mut("p2").unwrap().get_text(), "H:Pat");
+        assert_eq!(dom.find_by_id_mut("p3").unwrap().get_text(), "T2:Dur");
+        assert_eq!(dom.find_by_id_mut("math").unwrap().get_text(), "true");
+        assert_eq!(
+            dom.find_by_id_mut("date").unwrap().get_text(),
+            "true|2026-06-15T14:30:45.250Z|\"2026-06-15T14:30:45.250Z\""
+        );
+        assert_eq!(
+            dom.find_by_id_mut("str").unwrap().get_text(),
+            "true|merhaba dunya|baz-bar-baz|a|b|c"
+        );
+
+        assert_eq!(js.pending_fetches.len(), 1);
+        let t = js.pending_fetches.remove(0);
+        let err_obj = JsValue::Object(BTreeMap::from([
+            ("name".to_string(), JsValue::Str("TypeError".to_string())),
+            ("message".to_string(), JsValue::Str("Baglanti yok".to_string())),
+        ]));
+        js.reject_fetch_task(&t, err_obj, &mut dom);
+        assert_eq!(
+            dom.find_by_id_mut("net").unwrap().get_text(),
+            "FNet:Baglanti yok"
+        );
+        assert_eq!(dom.find_by_id_mut("iz").unwrap().get_text(), "F1|F2|F3");
     }
 }

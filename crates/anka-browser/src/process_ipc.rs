@@ -251,7 +251,7 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             ("0".to_string(), String::new())
         };
         out.push_str(&format!(
-            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             cmd.x,
             cmd.y,
             cmd.width,
@@ -306,6 +306,9 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
                 || "-".to_string(),
                 |(x0, y0, x1, y1)| format!("{x0},{y0},{x1},{y1}")
             ),
+            cmd.object_fit,
+            cmd.progress_pct
+                .map_or_else(|| "-".to_string(), |v| v.to_string()),
         ));
     }
     for cookie in &snap.set_cookies {
@@ -480,6 +483,10 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
                 let mut parts = s.split(',').filter_map(|v| v.parse::<i32>().ok());
                 Some((parts.next()?, parts.next()?, parts.next()?, parts.next()?))
             }),
+            object_fit: p.get(52).and_then(|s| s.parse::<u8>().ok()).unwrap_or(0),
+            progress_pct: p
+                .get(53)
+                .and_then(|s| (*s != "-").then(|| s.parse::<u8>().ok()).flatten()),
         });
     }
 
@@ -1498,7 +1505,7 @@ mod tests {
         let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
 
         assert!(dec.display_list.iter().any(|c| {
-            c.text.contains("Telek v0.4.8")
+            c.text.contains("Telek v0.4.9")
                 && c.text.contains("JS Dizi+Dongu+JSON")
                 && c.text.contains("CSS Tablo+SVG Path")
         }));
@@ -1786,5 +1793,37 @@ mod tests {
         assert_eq!(scroll_cmd2.scroll_offset_y, max_y);
         assert!(!dec2.display_list.iter().any(|c| c.text == "S1"));
         assert!(dec2.display_list.iter().any(|c| c.text == "S5"));
+    }
+
+    #[test]
+    fn test_v049_ipc_object_fit_progress_ve_details_tasima() {
+        let mut worker = WorkerState::new();
+        let html = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+            "<html><body>",
+            "<img src=\"x.png\" style=\"width:100px; height:60px; object-fit:cover;\" />",
+            "<progress value=\"40\" max=\"100\"></progress>",
+            "<details><summary>Ozet</summary><p>Acilan Detay</p></details>",
+            "</body></html>"
+        );
+        let load_req = format!(
+            "LOAD_HTML\t900\t1\t{}\t{}\n",
+            encode_hex(b"http://test.local/"),
+            encode_hex(html.as_bytes()),
+        );
+        let snap1 = worker.process_request_line(&load_req).unwrap();
+        let wire1 = serialize_snapshot(&snap1);
+        let dec1 = deserialize_snapshot(&mut Cursor::new(wire1.into_bytes())).unwrap();
+
+        assert!(dec1.display_list.iter().any(|c| c.tag == "img" && c.object_fit == 2));
+        assert!(dec1.display_list.iter().any(|c| c.tag == "progress" && c.progress_pct == Some(40)));
+        assert!(!dec1.display_list.iter().any(|c| c.text == "Acilan Detay"));
+
+        let ctl_req = format!(
+            "CTL\t900\t{}\t0\t-1\n",
+            encode_hex(b"details_summary")
+        );
+        let snap2 = worker.process_request_line(&ctl_req).unwrap();
+        assert!(snap2.display_list.iter().any(|c| c.text == "Acilan Detay"));
     }
 }

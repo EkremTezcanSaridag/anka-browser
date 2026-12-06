@@ -74,6 +74,8 @@ pub struct TabState {
     pub input_selected_all: bool,
     /// Bu sekme sabitlenmiş (pinned) mi?
     pub pinned: bool,
+    /// Bu sekme gizli gezinti (`Incognito`) modunda mı açıldı?
+    pub incognito: bool,
     /// Sekmeye özel yakınlaştırma oranı (%50 ..= %200, varsayılan %100)
     pub zoom_percent: u32,
     /// `Ctrl+F` sayfa içi arama çubuğu açık mı?
@@ -118,6 +120,7 @@ pub struct DownloadEntry {
     pub saved_path: String,
     pub downloaded_epoch: u64,
     pub status: String,
+    pub sha256_hex: String,
 }
 
 /// Tarayıcının kalıcı kullanıcı ayarları (`settings.tsv`):
@@ -185,8 +188,12 @@ pub struct BrowserState {
     pub shield_enabled: bool,
     /// Tüm sekmeler arasında paylaşılan oturum ve HTTP çerez kavanozu
     pub cookies: CookieJar,
+    /// Gizli sekmelere özgü yalnızca bellek içi çerez kavanozu (`cookies.tsv`'ye yazılmaz)
+    pub incognito_cookies: CookieJar,
     /// Origin bazlı kalıcı `localStorage` depoları (`local_storage.tsv`)
     pub local_storage: HashMap<String, BTreeMap<String, String>>,
+    /// Gizli sekmelere özgü bellek içi `localStorage` deposu (`local_storage.tsv`'ye yazılmaz)
+    pub incognito_local_storage: HashMap<String, BTreeMap<String, String>>,
     /// Kapatılan sekmeler yığını (`Ctrl+Shift+T` ile son kapatılanı geri açmak için)
     closed_tabs: Vec<ClosedTabRecord>,
     /// Yer imlerinin kaydedileceği dosya yolu (`None` ise disk kaydı yapılmaz — test izolasyonu için)
@@ -283,8 +290,16 @@ fn serialize_session(
     tabs: &[TabState],
     closed_tabs: &[ClosedTabRecord],
 ) -> String {
-    let mut out = format!("ACTIVE\t{active_tab}\n");
-    for t in tabs {
+    let mut mapped_active = 0usize;
+    let mut tab_lines = Vec::new();
+    let mut kept_idx = 0usize;
+    for (idx, t) in tabs.iter().enumerate() {
+        if t.incognito {
+            continue;
+        }
+        if idx == active_tab {
+            mapped_active = kept_idx;
+        }
         let u = if t.current_url.is_empty() {
             t.loading_url.as_deref().unwrap_or("")
         } else {
@@ -292,13 +307,18 @@ fn serialize_session(
         };
         let clean = u.replace(['\t', '\r', '\n'], "");
         if !clean.is_empty() {
-            out.push_str(&format!(
+            tab_lines.push(format!(
                 "TAB\t{}\t{}\t{}\n",
                 u8::from(t.pinned),
                 t.zoom_percent.clamp(50, 200),
                 clean
             ));
+            kept_idx += 1;
         }
+    }
+    let mut out = format!("ACTIVE\t{mapped_active}\n");
+    for line in tab_lines {
+        out.push_str(&line);
     }
     for c in closed_tabs {
         let clean = c.url.replace(['\t', '\r', '\n'], "");
@@ -442,6 +462,97 @@ fn sanitize_filename(raw: &str) -> String {
     }
 }
 
+/// Saf Rust ile FIPS 180-4 SHA-256 özeti (küçük harf onaltılık dize) üretir.
+pub fn compute_sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        hex.push_str(&format!("{word:08x}"));
+    }
+    hex
+}
+
+/// Dosya boyutunu insan tarafından okunabilir `B / KB / MB` özetine biçimlendirir.
+pub fn format_human_bytes(size: usize) -> String {
+    if size < 1024 {
+        format!("{size} B")
+    } else if size < 1024 * 1024 {
+        format!("{:.1} KB", size as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", size as f64 / (1024.0 * 1024.0))
+    }
+}
+
 pub fn serialize_downloads(entries: &[DownloadEntry]) -> String {
     let mut out = String::new();
     for d in entries {
@@ -449,9 +560,14 @@ pub fn serialize_downloads(entries: &[DownloadEntry]) -> String {
         let url_c = d.url.replace(['\t', '\r', '\n'], "");
         let path_c = d.saved_path.replace(['\t', '\r', '\n'], "");
         let st_c = d.status.replace(['\t', '\r', '\n'], " ");
+        let sha_c = if d.sha256_hex.trim().is_empty() {
+            "-".to_string()
+        } else {
+            d.sha256_hex.replace(['\t', '\r', '\n'], "")
+        };
         out.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\n",
-            d.downloaded_epoch, d.size_bytes, fn_c, url_c, path_c, st_c
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            d.downloaded_epoch, d.size_bytes, fn_c, url_c, path_c, st_c, sha_c
         ));
     }
     out
@@ -460,7 +576,7 @@ pub fn serialize_downloads(entries: &[DownloadEntry]) -> String {
 pub fn deserialize_downloads(raw: &str) -> Vec<DownloadEntry> {
     let mut list = Vec::new();
     for line in raw.lines() {
-        let parts: Vec<&str> = line.splitn(6, '\t').collect();
+        let parts: Vec<&str> = line.splitn(7, '\t').collect();
         if parts.len() < 5 {
             continue;
         }
@@ -479,6 +595,12 @@ pub fn deserialize_downloads(raw: &str) -> Vec<DownloadEntry> {
             .filter(|s| !s.is_empty())
             .unwrap_or("Tamamlandi")
             .to_string();
+        let sha256_hex = parts
+            .get(6)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && *s != "-")
+            .unwrap_or("")
+            .to_string();
         if !filename.is_empty() && !url.is_empty() {
             list.push(DownloadEntry {
                 filename,
@@ -487,6 +609,7 @@ pub fn deserialize_downloads(raw: &str) -> Vec<DownloadEntry> {
                 saved_path,
                 downloaded_epoch,
                 status,
+                sha256_hex,
             });
         }
     }
@@ -877,6 +1000,7 @@ impl BrowserState {
                 input_sel_anchor: None,
                 input_selected_all: false,
                 pinned: false,
+                incognito: false,
                 zoom_percent: 100,
                 find_open: false,
                 find_query: String::new(),
@@ -893,7 +1017,9 @@ impl BrowserState {
             viewport_height: 720,
             shield_enabled: true,
             cookies,
+            incognito_cookies: CookieJar::new(),
             local_storage,
+            incognito_local_storage: HashMap::new(),
             closed_tabs: Vec::new(),
             bookmarks_file,
             cookies_file,
@@ -1116,6 +1242,10 @@ impl BrowserState {
     }
 
     fn sync_snapshot_storage(&mut self, snap: &RenderSnapshot) {
+        self.sync_snapshot_storage_for_tab(self.active_tab, snap);
+    }
+
+    fn sync_snapshot_storage_for_tab(&mut self, tab_idx: usize, snap: &RenderSnapshot) {
         if !snap.local_storage_dirty || snap.storage_origin.is_empty() {
             return;
         }
@@ -1123,12 +1253,31 @@ impl BrowserState {
         for (k, v) in &snap.local_storage {
             map.insert(k.clone(), v.clone());
         }
+        let is_incognito = self.tabs.get(tab_idx).is_some_and(|t| t.incognito);
+        if is_incognito {
+            if map.is_empty() {
+                self.incognito_local_storage.remove(&snap.storage_origin);
+            } else {
+                self.incognito_local_storage
+                    .insert(snap.storage_origin.clone(), map);
+            }
+            return;
+        }
         if map.is_empty() {
             self.local_storage.remove(&snap.storage_origin);
         } else {
             self.local_storage.insert(snap.storage_origin.clone(), map);
         }
         self.persist_local_storage();
+    }
+
+    fn storage_entries_for_tab(&self, tab_idx: usize, origin: &str) -> BTreeMap<String, String> {
+        let store = if self.tabs.get(tab_idx).is_some_and(|t| t.incognito) {
+            &self.incognito_local_storage
+        } else {
+            &self.local_storage
+        };
+        store.get(origin).cloned().unwrap_or_default()
     }
 
     /// Tüm origin'lere ait `localStorage` verilerini temizler.
@@ -1187,13 +1336,16 @@ impl BrowserState {
             saved_path: dest.to_string_lossy().into_owned(),
             downloaded_epoch: now,
             status: "Tamamlandi".to_string(),
+            sha256_hex: compute_sha256_hex(bytes),
         };
         self.downloads.insert(0, entry.clone());
         self.downloads.truncate(MAX_DOWNLOADS);
         self.persist_downloads();
         self.download_notice = Some(format!(
-            "✓ Indirildi: {} ({} bayt)",
-            entry.filename, entry.size_bytes
+            "✓ Indirildi: {} ({} / {} bayt)",
+            entry.filename,
+            format_human_bytes(entry.size_bytes),
+            entry.size_bytes
         ));
         Ok(entry)
     }
@@ -1240,6 +1392,7 @@ impl BrowserState {
                 .unwrap_or_default(),
             downloaded_epoch: now,
             status: format!("Basarisiz: {err}"),
+            sha256_hex: String::new(),
         };
         self.downloads.insert(0, entry);
         self.downloads.truncate(MAX_DOWNLOADS);
@@ -1330,6 +1483,7 @@ impl BrowserState {
             saved_path,
             downloaded_epoch: now,
             status: "Indiriliyor".to_string(),
+            sha256_hex: String::new(),
         };
         for task in &mut self.pending_downloads {
             task.entry_idx += 1;
@@ -1440,6 +1594,7 @@ impl BrowserState {
             saved_path: dest.to_string_lossy().into_owned(),
             downloaded_epoch: now,
             status: "Tamamlandi".to_string(),
+            sha256_hex: compute_sha256_hex(bytes),
         };
         if index < self.downloads.len() {
             self.downloads[index] = entry.clone();
@@ -1448,8 +1603,10 @@ impl BrowserState {
         }
         self.persist_downloads();
         self.download_notice = Some(format!(
-            "✓ Indirildi: {} ({} bayt)",
-            entry.filename, entry.size_bytes
+            "✓ Indirildi: {} ({} / {} bayt)",
+            entry.filename,
+            format_human_bytes(entry.size_bytes),
+            entry.size_bytes
         ));
         Ok(entry)
     }
@@ -1969,6 +2126,7 @@ impl BrowserState {
             "☆"
         };
         let active = self.active();
+        let priv_prefix = if active.incognito { "[Gizli] " } else { "" };
         let pid_tag = if active.page.crashed {
             format!("PID:{} (COKTU)", active.page.pid)
         } else {
@@ -1982,7 +2140,7 @@ impl BrowserState {
             active.page.status_message.clone()
         };
         format!(
-            "[Sekme {}/{} | {} | %{} | {}] {}",
+            "{priv_prefix}[Sekme {}/{} | {} | %{} | {}] {}",
             self.active_tab + 1,
             self.tabs.len(),
             pid_tag,
@@ -2000,17 +2158,22 @@ impl BrowserState {
         self.active().page.page_bg
     }
 
+    pub fn is_incognito(&self) -> bool {
+        self.active().incognito
+    }
+
     pub fn window_title(&self) -> String {
-        let tab_info = format!("[Sekme {}/{}]", self.active_tab + 1, self.tabs.len());
+        let gizli = if self.is_incognito() { " [Gizli]" } else { "" };
+        let tab_info = format!("[Sekme {}/{}]{gizli}", self.active_tab + 1, self.tabs.len());
         if self.active().loading_url.is_some() {
             return format!(
-                "{} Yukleniyor... {tab_info} — Anka Browser v0.4.8",
+                "{} Yukleniyor... {tab_info} — Anka Browser v0.4.9",
                 self.loading_spinner_frame()
             );
         }
         match &self.active().page.page_title {
-            Some(t) => format!("{t} {tab_info} — Anka Browser v0.4.8"),
-            None => format!("Anka Browser v0.4.8 {tab_info} — Telek Engine"),
+            Some(t) => format!("{t} {tab_info} — Anka Browser v0.4.9"),
+            None => format!("Anka Browser v0.4.9 {tab_info} — Telek Engine"),
         }
     }
 
@@ -2042,6 +2205,9 @@ impl BrowserState {
     }
 
     pub fn tab_favicon_badge(&self, index: usize) -> String {
+        if self.tabs.get(index).is_some_and(|t| t.incognito) {
+            return "🕵".to_string();
+        }
         if self.tab_has_favicon(index) {
             return "◈".to_string();
         }
@@ -2055,6 +2221,7 @@ impl BrowserState {
             if parsed.host == "anka.local" {
                 return match parsed.path.as_str() {
                     "/hosgeldiniz" | "/" => "⌂".to_string(),
+                    "/gizli" => "🕵".to_string(),
                     "/ayarlar" | "/ayarlar-kaydet" | "/ayarlar-sifirla" => "⚙".to_string(),
                     "/yer-imleri" => "★".to_string(),
                     "/gecmis" => "◷".to_string(),
@@ -2129,10 +2296,22 @@ impl BrowserState {
         }
     }
 
-    fn record_snapshot_cookies(&mut self, request_url: &str, set_cookies: &[String]) {
+    fn record_snapshot_cookies_for_tab(
+        &mut self,
+        tab_idx: usize,
+        request_url: &str,
+        set_cookies: &[String],
+    ) {
         if !set_cookies.is_empty()
             && let Ok(parsed) = Url::parse(request_url)
         {
+            let is_incognito = self.tabs.get(tab_idx).is_some_and(|t| t.incognito);
+            if is_incognito {
+                for line in set_cookies {
+                    self.incognito_cookies.store_header_line(&parsed, line);
+                }
+                return;
+            }
             for line in set_cookies {
                 self.cookies.store_header_line(&parsed, line);
             }
@@ -2143,12 +2322,24 @@ impl BrowserState {
     fn cookie_header_for_str(&self, raw_url: &str) -> Option<String> {
         let norm = normalize_address(raw_url);
         let stripped = norm.strip_prefix("view-source:").unwrap_or(&norm);
+        let jar = if self.is_incognito() {
+            &self.incognito_cookies
+        } else {
+            &self.cookies
+        };
         Url::parse(stripped)
             .ok()
-            .and_then(|u| self.cookies.cookie_header_for(&u))
+            .and_then(|u| jar.cookie_header_for(&u))
     }
 
-    pub fn new_tab(&mut self, initial_address: &str) -> usize {
+    fn maybe_wipe_incognito_stores(&mut self) {
+        if !self.tabs.iter().any(|t| t.incognito) {
+            self.incognito_cookies.clear();
+            self.incognito_local_storage.clear();
+        }
+    }
+
+    fn push_blank_tab(&mut self, incognito: bool) -> usize {
         self.tabs.push(TabState {
             current_url: String::new(),
             page: RenderSnapshot::empty(),
@@ -2166,6 +2357,7 @@ impl BrowserState {
             input_sel_anchor: None,
             input_selected_all: false,
             pinned: false,
+            incognito,
             zoom_percent: 100,
             find_open: false,
             find_query: String::new(),
@@ -2175,41 +2367,34 @@ impl BrowserState {
             hovered_href: None,
         });
         self.active_tab = self.tabs.len() - 1;
+        self.active_tab
+    }
+
+    pub fn new_tab(&mut self, initial_address: &str) -> usize {
+        self.push_blank_tab(false);
         self.open_request(initial_address, None, false);
         self.persist_session();
         self.active_tab
     }
 
     pub fn new_tab_async(&mut self, initial_address: &str) -> usize {
-        self.tabs.push(TabState {
-            current_url: String::new(),
-            page: RenderSnapshot::empty(),
-            worker: TabWorkerClient::new(!cfg!(test)),
-            loading_url: None,
-            loading_tick: 0,
-            nav_seq: 0,
-            pending_load: None,
-            history: Vec::new(),
-            forward_history: Vec::new(),
-            scroll_y: 0,
-            focused_input: None,
-            input_values: HashMap::new(),
-            input_cursor: 0,
-            input_sel_anchor: None,
-            input_selected_all: false,
-            pinned: false,
-            zoom_percent: 100,
-            find_open: false,
-            find_query: String::new(),
-            find_matches: Vec::new(),
-            find_active: 0,
-            hovered_cmd: None,
-            hovered_href: None,
-        });
-        self.active_tab = self.tabs.len() - 1;
+        self.push_blank_tab(false);
         let _ = self.start_navigate_async(initial_address, None, false);
         self.persist_session();
         self.active_tab
+    }
+
+    /// Yalıtılmış bellek içi gizli sekme açar (`history.tsv`, `cookies.tsv`, `local_storage.tsv`, `session.tsv` yazmaz).
+    pub fn new_incognito_tab(&mut self, initial_address: &str) -> usize {
+        self.push_blank_tab(true);
+        self.open_request(initial_address, None, false);
+        self.persist_session();
+        self.active_tab
+    }
+
+    /// Varsayılan gizli karşılama sayfasıyla yeni bir gizli sekme açar (`Ctrl+Shift+N`).
+    pub fn new_incognito_tab_home(&mut self) -> usize {
+        self.new_incognito_tab("http://anka.local/gizli")
     }
 
     /// Kullanıcının ayarladığı ana sayfa adresinde (`home_url`) yeni bir sekme açar.
@@ -2295,7 +2480,8 @@ impl BrowserState {
         }
         let kapatilan = {
             let tab = &self.tabs[index];
-            if !tab.current_url.is_empty()
+            if !tab.incognito
+                && !tab.current_url.is_empty()
                 && (self.tabs.len() > 1 || tab.current_url != "http://anka.local/hosgeldiniz")
             {
                 Some(ClosedTabRecord {
@@ -2317,6 +2503,8 @@ impl BrowserState {
         }
 
         if self.tabs.len() <= 1 {
+            self.active_mut().incognito = false;
+            self.maybe_wipe_incognito_stores();
             self.navigate("http://anka.local/hosgeldiniz", false);
             return true;
         }
@@ -2328,6 +2516,7 @@ impl BrowserState {
         } else if self.active_tab > index {
             self.active_tab -= 1;
         }
+        self.maybe_wipe_incognito_stores();
         self.persist_session();
         true
     }
@@ -2337,19 +2526,27 @@ impl BrowserState {
         if self.tabs.len() >= 5 {
             return false;
         }
-        let Some((url, scroll_y, zoom_percent)) = self
+        let Some((url, scroll_y, zoom_percent, incognito)) = self
             .tabs
             .get(index)
-            .map(|t| (t.current_url.clone(), t.scroll_y, t.zoom_percent))
+            .map(|t| (t.current_url.clone(), t.scroll_y, t.zoom_percent, t.incognito))
         else {
             return false;
         };
         let target = if url.is_empty() {
-            "http://anka.local/hosgeldiniz".to_string()
+            if incognito {
+                "http://anka.local/gizli".to_string()
+            } else {
+                "http://anka.local/hosgeldiniz".to_string()
+            }
         } else {
             url
         };
-        self.new_tab(&target);
+        if incognito {
+            self.new_incognito_tab(&target);
+        } else {
+            self.new_tab(&target);
+        }
         let tab = self.active_mut();
         tab.scroll_y = scroll_y;
         tab.zoom_percent = zoom_percent;
@@ -2372,7 +2569,8 @@ impl BrowserState {
                 next_tabs.push(tab);
             } else {
                 closed_any = true;
-                if !tab.current_url.is_empty()
+                if !tab.incognito
+                    && !tab.current_url.is_empty()
                     && tab.current_url != "http://anka.local/hosgeldiniz"
                 {
                     if self.closed_tabs.len() >= MAX_CLOSED_TABS {
@@ -2390,6 +2588,7 @@ impl BrowserState {
         }
         self.tabs = next_tabs;
         self.active_tab = new_active.min(self.tabs.len().saturating_sub(1));
+        self.maybe_wipe_incognito_stores();
         if closed_any {
             self.persist_session();
         }
@@ -2638,11 +2837,41 @@ impl BrowserState {
             } else {
                 format!("<p>Konum: {safe_path}</p>")
             };
+            let human_size = format_human_bytes(d.size_bytes);
+            let integrity_line = if d.sha256_hex.is_empty() {
+                String::new()
+            } else {
+                let verify_tag = if is_ok && !d.saved_path.is_empty() {
+                    match std::fs::metadata(&d.saved_path) {
+                        Ok(meta) if meta.len() <= 8 * 1024 * 1024 => {
+                            match std::fs::read(&d.saved_path) {
+                                Ok(disk_bytes) => {
+                                    if compute_sha256_hex(&disk_bytes) == d.sha256_hex {
+                                        "✓ Disk Dogrulandi"
+                                    } else {
+                                        "⚠ Hash Uyusmuyor"
+                                    }
+                                }
+                                Err(_) => "⚠ Dosya Okunamadi",
+                            }
+                        }
+                        Ok(_) => "Bilgi Kayitli",
+                        Err(_) => "⚠ Diskte Eksik",
+                    }
+                } else {
+                    "Ozet Hazir"
+                };
+                format!(
+                    "<p>SHA-256 ({verify_tag}): {}</p>",
+                    html_escape(&d.sha256_hex)
+                )
+            };
             items_html.push_str(&format!(
                 "<div class=\"{card_cls}\">\
-                 <p>{matched_count}. [{safe_status}] {safe_name} ({size} bayt | {when})</p>\
+                 <p>{matched_count}. [{safe_status}] {safe_name} ({human_size} | {size} bayt | {when})</p>\
                  <p>Kaynak: {safe_url}</p>\
                  {path_line}\
+                 {integrity_line}\
                  <nav>{action_btns}</nav>\
                  </div>",
                 size = d.size_bytes,
@@ -2737,9 +2966,17 @@ impl BrowserState {
     }
 
     fn build_devtools_http_response(&self, inspected_url: &str, snap: &RenderSnapshot) -> String {
+        let is_incog = self.is_incognito();
+        let active_jar = if is_incog {
+            &self.incognito_cookies
+        } else {
+            &self.cookies
+        };
         let mut cookie_html = String::new();
-        for c in self.cookies.all() {
-            let lifetime = if c.expires_epoch.is_some() {
+        for c in active_jar.all() {
+            let lifetime = if is_incog {
+                "Gizli Bellek (Gecici)"
+            } else if c.expires_epoch.is_some() {
                 "Kalici (Disk)"
             } else {
                 "Oturum"
@@ -2801,7 +3038,12 @@ impl BrowserState {
             .unwrap_or_else(|_| "http://anka.local".to_string());
         let mut ls_html = String::new();
         let mut ls_count = 0usize;
-        if let Some(entries) = self.local_storage.get(&inspected_origin) {
+        let active_ls_store = if is_incog {
+            &self.incognito_local_storage
+        } else {
+            &self.local_storage
+        };
+        if let Some(entries) = active_ls_store.get(&inspected_origin) {
             ls_count = entries.len();
             for (k, v) in entries {
                 ls_html.push_str(&format!(
@@ -3012,7 +3254,7 @@ impl BrowserState {
 
         if let Ok(parsed_orig) = Url::parse(&clean_url) {
             let origin = storage_origin_from_url(&parsed_orig);
-            let entries = self.local_storage.get(&origin).cloned().unwrap_or_default();
+            let entries = self.storage_entries_for_tab(self.active_tab, &origin);
             self.active_mut()
                 .worker
                 .sync_origin_storage(&origin, &entries);
@@ -3266,8 +3508,9 @@ impl BrowserState {
         if tab_idx >= self.tabs.len() {
             return;
         }
-        self.record_snapshot_cookies(&clean_url, &loaded.set_cookies);
-        self.sync_snapshot_storage(&loaded);
+        let is_incognito = self.tabs[tab_idx].incognito;
+        self.record_snapshot_cookies_for_tab(tab_idx, &clean_url, &loaded.set_cookies);
+        self.sync_snapshot_storage_for_tab(tab_idx, &loaded);
         let loaded_title = loaded.page_title.clone();
         let loaded_crashed = loaded.crashed;
 
@@ -3297,7 +3540,7 @@ impl BrowserState {
             tab.hovered_href = None;
         }
 
-        if !loaded_crashed {
+        if !loaded_crashed && !is_incognito {
             self.record_history_visit(&clean_url, loaded_title.as_deref());
         }
         self.persist_session();
@@ -3324,7 +3567,7 @@ impl BrowserState {
         let cookie_hdr = self.cookie_header_for_str(&clean_url);
         let orig_storage = Url::parse(&clean_url).ok().map(|parsed_orig| {
             let origin = storage_origin_from_url(&parsed_orig);
-            let entries = self.local_storage.get(&origin).cloned().unwrap_or_default();
+            let entries = self.storage_entries_for_tab(self.active_tab, &origin);
             (origin, entries)
         });
 
@@ -3779,7 +4022,7 @@ impl BrowserState {
         }
         let vw = self.viewport_width;
         let active_idx = self.active_tab;
-        let mut dirty_snaps = Vec::new();
+        let mut dirty_snaps: Vec<(usize, RenderSnapshot)> = Vec::new();
 
         for (idx, tab) in self.tabs.iter_mut().enumerate() {
             if tab.loading_url.is_some() || !tab.page.has_pending_async {
@@ -3804,7 +4047,7 @@ impl BrowserState {
                         .iter()
                         .map(|(x, y, r, g, b, t)| (*x, *y, *r, *g, *b, t.as_str())));
             if new_snap.local_storage_dirty {
-                dirty_snaps.push(new_snap.clone());
+                dirty_snaps.push((idx, new_snap.clone()));
             }
             tab.page = new_snap;
             if idx == active_idx && changed {
@@ -3812,8 +4055,8 @@ impl BrowserState {
             }
         }
 
-        for snap in &dirty_snaps {
-            self.sync_snapshot_storage(snap);
+        for (tab_idx, snap) in &dirty_snaps {
+            self.sync_snapshot_storage_for_tab(*tab_idx, snap);
         }
 
         if active_changed && self.active().find_open && !self.active().find_query.is_empty() {
@@ -4674,7 +4917,10 @@ impl BrowserState {
                 || komut.onclick.is_some()
                 || komut.input_name.is_some()
                 || komut.is_submit
-                || matches!(komut.tag.as_str(), "checkbox" | "radio" | "select")
+                || matches!(
+                    komut.tag.as_str(),
+                    "checkbox" | "radio" | "select" | "details_summary"
+                )
         })
         .is_some()
     }
@@ -4766,7 +5012,10 @@ impl BrowserState {
             let draw_bottom = draw_y + komut.height as i32;
 
             if lx >= draw_x && lx <= draw_right && ly >= draw_y && ly <= draw_bottom {
-                if matches!(komut.tag.as_str(), "checkbox" | "radio" | "select") {
+                if matches!(
+                    komut.tag.as_str(),
+                    "checkbox" | "radio" | "select" | "details_summary"
+                ) {
                     let ord = tab.page.display_list[..idx]
                         .iter()
                         .filter(|c| c.tag == komut.tag)
@@ -5225,7 +5474,7 @@ mod tests {
             state
                 .display_list()
                 .iter()
-                .any(|b| b.text.contains("Anka JS v0.4.8 baslatildi"))
+                .any(|b| b.text.contains("Anka JS v0.4.9 baslatildi"))
         );
 
         // view-source: sayfanin ham HTML kaynağını satır numaralarıyla göstermeli:
@@ -5765,15 +6014,15 @@ mod tests {
     #[test]
     fn test_v041_ozellik_vitrin_ve_svg_hover_kontrol() {
         let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 900);
-        assert!(state.window_title().contains("Anka Browser v0.4.8"));
+        assert!(state.window_title().contains("Anka Browser v0.4.9"));
 
         // `fetch("http://anka.local/durum-json")` + `res.json()` + `forEach` calismis olmali:
         assert!(state.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.4.8") && c.text.contains("CSS Tablo+SVG Path")
+            c.text.contains("Telek v0.4.9") && c.text.contains("CSS Tablo+SVG Path")
         }));
 
         // `[data-rol="rozet"]`, gradient, monospace ve `<svg>` bulunmali:
-        assert!(state.display_list().iter().any(|c| c.text == "v0.4.8"));
+        assert!(state.display_list().iter().any(|c| c.text == "v0.4.9"));
         assert!(state.display_list().iter().any(|c| c.bg_gradient.is_some()));
         assert!(
             state
@@ -6416,7 +6665,7 @@ mod tests {
         assert_eq!(st_reloaded.tab_favicon_badge(0), "⌂");
         assert!(st_reloaded.site_info_summary().contains("Tema: Koyu"));
         assert!(st_reloaded.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.4.8 (HTTP 200)")
+            c.text.contains("Telek v0.4.9 (HTTP 200)")
         }));
 
         st.navigate("http://anka.local/ayarlar-sifirla", true);
@@ -6964,6 +7213,244 @@ mod tests {
         assert_eq!(dl_st.downloads[0].status, "Tamamlandi");
         assert!(dl_st.downloads[0].size_bytes > 0);
         assert!(std::path::Path::new(&dl_st.downloads[0].saved_path).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v049_details_summary_tiklama_ile_acilip_kapanir() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = "<html><body><details><summary>Ozet Baslik</summary><p>Gizli Detay Metni</p></details></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let url = format!("http://{addr}/");
+        let mut st = BrowserState::with_session_path(&url, 900, None, false);
+        let _ = srv.join();
+        assert!(st
+            .display_list()
+            .iter()
+            .all(|c| c.text != "Gizli Detay Metni"));
+        let sum_box = st
+            .display_list()
+            .iter()
+            .find(|c| c.tag == "details_summary")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            st.click_at(sum_box.x as i32 + 12, sum_box.y as i32 + 6),
+            ClickAction::Redraw
+        );
+        assert!(st
+            .display_list()
+            .iter()
+            .any(|c| c.text == "Gizli Detay Metni"));
+
+        let sum_box2 = st
+            .display_list()
+            .iter()
+            .find(|c| c.tag == "details_summary")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            st.click_at(sum_box2.x as i32 + 12, sum_box2.y as i32 + 6),
+            ClickAction::Redraw
+        );
+        assert!(st
+            .display_list()
+            .iter()
+            .all(|c| c.text != "Gizli Detay Metni"));
+    }
+
+    #[test]
+    fn test_v049_view_source_renklendirme_ve_sha256_indirme() {
+        assert_eq!(
+            compute_sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            compute_sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(format_human_bytes(512), "512 B");
+        assert_eq!(format_human_bytes(2048), "2.0 KB");
+
+        let dir = std::env::temp_dir().join("anka-v049-sha-vs-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dl_tsv = dir.join("downloads.tsv");
+        let dl_dir = dir.join("downloads");
+        let saved_target = dir.join("kayit.txt");
+
+        {
+            let mut st = BrowserState::with_complete_storage_paths(
+                "http://anka.local/hosgeldiniz",
+                900,
+                None,
+                None,
+                None,
+                Some(dl_tsv.clone()),
+                Some(dl_dir.clone()),
+                None,
+            );
+            // 1. view-source renklendirme: .tg (sky #38bdf8 = 56,189,248) ve .st (green #4ade80 = 74,222,128)
+            st.navigate("view-source:http://anka.local/hosgeldiniz", true);
+            assert!(st
+                .display_list()
+                .iter()
+                .any(|c| c.text.contains("<html>") && c.color.r == 56 && c.color.g == 189 && c.color.b == 248));
+            assert!(st
+                .display_list()
+                .iter()
+                .any(|c| c.color.r == 74 && c.color.g == 222 && c.color.b == 128));
+
+            // 2. Indirme + SHA-256 + disk dogrulamasi:
+            let entry = st
+                .download_url_to_path("http://anka.local/saat", Some(saved_target.clone()))
+                .unwrap();
+            assert_eq!(entry.sha256_hex.len(), 64);
+            let disk_bytes = std::fs::read(&saved_target).unwrap();
+            assert_eq!(entry.sha256_hex, compute_sha256_hex(&disk_bytes));
+
+            st.navigate("http://anka.local/indirilenler", false);
+            assert!(st
+                .display_list()
+                .iter()
+                .any(|c| c.text.contains("✓ Disk Dogrulandi") && c.text.contains(&entry.sha256_hex)));
+
+            // Diskteki dosyayi degistirince uyari gostermeli:
+            std::fs::write(&saved_target, b"degismis-icerik").unwrap();
+            st.navigate("http://anka.local/indirilenler", false);
+            assert!(st
+                .display_list()
+                .iter()
+                .any(|c| c.text.contains("⚠ Hash Uyusmuyor")));
+        }
+
+        // downloads.tsv yeniden yuklendiginde SHA-256 korunmali:
+        let raw_dl = std::fs::read_to_string(&dl_tsv).unwrap();
+        let parsed = deserialize_downloads(&raw_dl);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].sha256_hex.len(), 64);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v049_gizli_sekme_yalitimi_ve_js_fetch_catch() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join("anka-v049-incognito-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ck_path = dir.join("cookies.tsv");
+        let hs_path = dir.join("history.tsv");
+        let ls_path = dir.join("local_storage.tsv");
+        let sess_path = dir.join("session.tsv");
+
+        let drop_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = drop_l.local_addr().unwrap().port();
+        drop(drop_l);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = format!(
+                    "<html><head><title>Gizli Test</title></head><body>\
+                     <p id=\"cres\">Bekleniyor</p>\
+                     <script>\
+                     localStorage.setItem(\"gizli_k\", \"gizli_v\");\
+                     fetch(\"http://127.0.0.1:{dead_port}/yok\").then(() => \"atma\").catch(e => \"Y:\" + e.message).then(v => {{ document.getElementById(\"cres\").innerText = v; }});\
+                     </script></body></html>"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: gizli_cerez=1; Path=/; Max-Age=3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut st = BrowserState::with_complete_storage_paths(
+            "http://anka.local/hosgeldiniz",
+            900,
+            None,
+            Some(ck_path.clone()),
+            Some(hs_path.clone()),
+            None,
+            None,
+            Some(ls_path.clone()),
+        );
+        st.apply_session_file_on_startup(sess_path.clone(), false);
+        let normal_history_before = st.history_entries.len();
+
+        let incog_idx = st.new_incognito_tab_home();
+        assert_eq!(incog_idx, 1);
+        assert!(st.is_incognito());
+        assert!(st.tab_label(1).starts_with("🕵"));
+        assert!(st.window_title().contains("[Gizli]"));
+        assert!(st.status_message().starts_with("[Gizli]"));
+
+        let srv_url = format!("http://{srv_addr}/gizli-sayfa");
+        st.navigate(&srv_url, true);
+        let _ = srv.join();
+        for _ in 0..20 {
+            st.tick_async(50);
+            if st
+                .display_list()
+                .iter()
+                .any(|c| c.text.starts_with("Y:"))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(st.display_list().iter().any(|c| c.text.starts_with("Y:")));
+
+        // Gizli cerez/localStorage yalnizca bellek ici gizli havuzda olmali:
+        assert_eq!(st.incognito_cookies.count(), 1);
+        assert_eq!(st.cookies.count(), 0);
+        let ck_disk = std::fs::read_to_string(&ck_path).unwrap_or_default();
+        assert!(!ck_disk.contains("gizli_cerez"));
+
+        let srv_origin = format!("http://{srv_addr}");
+        assert!(st.incognito_local_storage.contains_key(&srv_origin));
+        assert!(!st.local_storage.contains_key(&srv_origin));
+        let ls_disk = std::fs::read_to_string(&ls_path).unwrap_or_default();
+        assert!(!ls_disk.contains("gizli_k"));
+
+        // Gecmis ve oturum dosyalarina yazilmamali:
+        assert_eq!(st.history_entries.len(), normal_history_before);
+        let hs_disk = std::fs::read_to_string(&hs_path).unwrap_or_default();
+        assert!(!hs_disk.contains("gizli-sayfa"));
+        let sess_disk = std::fs::read_to_string(&sess_path).unwrap_or_default();
+        assert!(!sess_disk.contains("gizli-sayfa"));
+
+        // Gizli sekme kapatilinca bellek temizlenmeli ve Ctrl+Shift+T yiginina girmemeli:
+        assert!(st.close_tab_at(1));
+        assert!(!st.is_incognito());
+        assert_eq!(st.incognito_cookies.count(), 0);
+        assert!(st.incognito_local_storage.is_empty());
+        assert!(!st.reopen_closed_tab());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

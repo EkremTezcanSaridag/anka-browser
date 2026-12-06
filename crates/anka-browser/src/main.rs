@@ -179,7 +179,7 @@ impl LoadedPage {
         };
 
         self.status_message = format!(
-            "{} {} | {} bayt | {} kutu | Telek Engine v0.4.8{}{}{}",
+            "{} {} | {} bayt | {} kutu | Telek Engine v0.4.9{}{}{}",
             protokol_etiketi,
             self.status_code,
             self.body_len,
@@ -315,16 +315,27 @@ impl LoadedPage {
                     ),
                 };
                 if let Some(dom) = self.dom.as_mut() {
-                    self.js_runtime.complete_fetch_task(
-                        &task,
-                        anka_js::JsValue::FetchResponse {
-                            body: yanit_metin,
-                            status,
-                            status_text,
-                            ok,
-                        },
-                        dom,
-                    );
+                    if status == 0 {
+                        let err_val = anka_js::JsValue::Object(std::collections::BTreeMap::from([
+                            (
+                                "name".to_string(),
+                                anka_js::JsValue::Str("TypeError".to_string()),
+                            ),
+                            ("message".to_string(), anka_js::JsValue::Str(yanit_metin)),
+                        ]));
+                        self.js_runtime.reject_fetch_task(&task, err_val, dom);
+                    } else {
+                        self.js_runtime.complete_fetch_task(
+                            &task,
+                            anka_js::JsValue::FetchResponse {
+                                body: yanit_metin,
+                                status,
+                                status_text,
+                                ok,
+                            },
+                            dom,
+                        );
+                    }
                     step_changed = true;
                 }
             }
@@ -531,6 +542,7 @@ impl LoadedPage {
                                 .is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"))
                     }
                     "select" => tag == "select",
+                    "details_summary" => tag == "details",
                     _ => false,
                 };
                 if matches_ctrl {
@@ -543,6 +555,12 @@ impl LoadedPage {
                             }
                         } else if target_tag == "radio" {
                             node.set_attribute("checked", "checked");
+                        } else if target_tag == "details_summary" {
+                            if node.get_attribute("open").is_some() {
+                                node.remove_attribute("open");
+                            } else {
+                                node.set_attribute("open", "open");
+                            }
                         } else if target_tag == "select" {
                             let mut opts = Vec::new();
                             collect_option_nodes(node, &mut opts);
@@ -566,7 +584,8 @@ impl LoadedPage {
                             }
                         }
                         *out_js = node
-                            .get_attribute("onchange")
+                            .get_attribute("ontoggle")
+                            .or_else(|| node.get_attribute("onchange"))
                             .or_else(|| node.get_attribute("oninput"))
                             .or_else(|| node.get_attribute("onclick"))
                             .map(str::to_string);
@@ -1395,12 +1414,12 @@ fn dahili_anka_local_http_with_headers(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.4.8 (Epoch: {secs})"
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.4.9 (Epoch: {secs})"
         )
     } else if url.path == "/durum-json" {
         concat!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n",
-            "{\"motor\":\"Telek v0.4.8\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"HTTP ETag 304\",\"CSS Tablo+SVG Path\",\"calc()+Sticky Sinir\",\"switch+map/filter+Promise.all+closest\"]}"
+            "{\"motor\":\"Telek v0.4.9\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"CSS Tablo+SVG Path\",\"transform+object-fit+details\",\".catch()+Date/Math+String\",\"Gizli Sekme+SHA-256\"]}"
         )
         .to_string()
     } else if url.path == "/api-yankila" {
@@ -1454,6 +1473,34 @@ fn dahili_anka_local_http_with_headers(
         dahili_oturum_sayfasi(method, post_body, cookie_header)
     } else if url.path == "/not" {
         dahili_not_sayfasi(method, post_body)
+    } else if url.path == "/gizli" {
+        concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/html\r\n\r\n",
+            "<html><head><title>Gizli Sekme</title><style>",
+            "body { background-color: #0f172a; color: #e2e8f0; font-family: sans-serif; margin: 0; padding: 20px; }",
+            ".shell { box-sizing: border-box; max-width: 760px; margin: 0 auto; }",
+            ".hero { background: linear-gradient(135deg, #1e293b, #312e81); border: 1px solid #475569; border-radius: 14px; padding: 20px; margin-bottom: 16px; }",
+            ".hero h1 { color: #f8fafc; font-size: 24px; margin: 0 0 8px 0; text-align: center; }",
+            ".hero p { color: #cbd5e1; font-size: 14px; margin: 0; text-align: center; }",
+            ".kart { background-color: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 14px 16px; margin-bottom: 14px; }",
+            "h2 { color: #93c5fd; font-size: 16px; margin: 0 0 8px 0; }",
+            "li { color: #e2e8f0; font-size: 14px; line-height: 22px; }",
+            ".pill { display: inline-block; color: #f8fafc; background-color: #334155; border: 1px solid #475569; border-radius: 8px; padding: 6px 12px; font-size: 13px; text-decoration: none; }",
+            "</style></head><body><div class=\"shell\">",
+            "<div class=\"hero\"><h1>🕵 Gizli Gezinti Modu Aktif</h1>",
+            "<p>Anka Browser v0.4.9 | Kisayol: Ctrl+Shift+N</p></div>",
+            "<div class=\"kart\"><h2>Bu sekmede neleri kaydetmeyiz?</h2><ul>",
+            "<li>Ziyaret gecmisi (history.tsv) kaydedilmez.</li>",
+            "<li>Cerezler (cookies.tsv) ve localStorage diske yazilmaz; son gizli sekme kapaninca bellekten silinir.</li>",
+            "<li>Acik/kapali sekme listesi session.tsv ve Ctrl+Shift+T yiginina eklenmez.</li>",
+            "</ul></div>",
+            "<p><a class=\"pill\" href=\"http://anka.local/hosgeldiniz\">Ana Vitrin (anka.local)</a> ",
+            "<a class=\"pill\" href=\"http://anka.local/oturum\">Oturum Testi (Gizli Cerez)</a> ",
+            "<a class=\"pill\" href=\"http://anka.local/gelistirici\">DevTools Denetimi</a></p>",
+            "</div></body></html>"
+        )
+        .to_string()
     } else if url.path == "/oturum-cikis" {
         concat!(
             "HTTP/1.1 200 OK\r\n",
@@ -1523,7 +1570,7 @@ fn dahili_anka_local_http_with_headers(
             "</style></head><body>",
             "<div class=\"shell\">",
             "<div class=\"hero\">",
-            "<h1>Anka Browser v0.4.8</h1>",
+            "<h1>Anka Browser v0.4.9</h1>",
             "<p id=\"json_ozet\">Telek Engine durumu yukleniyor...</p>",
             "</div>",
             "<div class=\"card\">",
@@ -1535,7 +1582,7 @@ fn dahili_anka_local_http_with_headers(
             "</div>",
             "<div class=\"card\">",
             "<h2>Hizli Erisim &amp; Tarayici Araclari</h2>",
-            "<div class=\"inline-chip\"><span>Motor: Telek v0.4.8</span><span>CSS: calc() + sticky sinir + input yatay kaydirma</span><span class=\"eski\">v0.4.7</span></div>",
+            "<div class=\"inline-chip\"><span>Motor: Telek v0.4.9</span><span>CSS: transform + object-fit + details + progress</span><span class=\"eski\">v0.4.8</span></div>",
             "<nav class=\"pills-flex\">",
             "<svg width=\"36\" height=\"36\" viewBox=\"0 0 36 36\" aria-label=\"Anka SVG Rozet\">",
             "<rect x=\"2\" y=\"2\" width=\"32\" height=\"32\" rx=\"8\" fill=\"#0f172a\" stroke=\"#38bdf8\" stroke-width=\"2\"/>",
@@ -1545,6 +1592,7 @@ fn dahili_anka_local_http_with_headers(
             "<a class=\"pill\" href=\"https://example.com\">Example.com</a>",
             "<a class=\"pill\" href=\"http://info.cern.ch\">CERN (1991)</a>",
             "<a class=\"pill\" href=\"https://tr.wikipedia.org\">Vikipedi TR</a>",
+            "<a class=\"pill\" href=\"http://anka.local/gizli\">🕵 Gizli Sayfa</a>",
             "<a class=\"pill\" href=\"http://anka.local/yer-imleri\">Yer Imleri</a>",
             "<a class=\"pill\" href=\"http://anka.local/gecmis\">Gecmis (Ctrl+H)</a>",
             "<a class=\"pill\" href=\"http://anka.local/indirilenler\">Indirilenler (Ctrl+J)</a>",
@@ -1562,12 +1610,18 @@ fn dahili_anka_local_http_with_headers(
             "<div class=\"gkart soluk\"><p id=\"depo_bilgi\">1. Sutun (localStorage)</p><p class=\"mono\">font-family: monospace + margin: 0 auto</p></div>",
             "<div class=\"gkart kirp\"><p>2. Sutun (Overflow Hidden / 92px)</p><p>Yukseklik siniri asan icerik kesilir; tasmalar komsu kutulari bozmaz.</p><p>Bu ucuncu satir maks yukseklik disinda kaldigi icin gizlenir.</p></div>",
             "<div class=\"gkart\"><p id=\"canli_saat\">Asenkron Saat: Yukleniyor...</p><button class=\"jsbtn\" onclick=\"saati_guncelle()\">Saati Yenile (fetch)</button></div>",
-            "<div class=\"gkart gkart-genis\"><b>CSS calc() + Sticky Sinir &amp; JS Promise.all</b><p id=\"try_durum\">try/catch/finally hazir</p></div>",
-            "<div class=\"gkart\"><b>Oturum Kurtarma &amp; @motor</b><p>session.tsv + @wiki/@ddg/@google &amp; indirme duraklat/surdur aktif.</p></div>",
+            "<div class=\"gkart gkart-genis\"><b>Promise .catch/.finally + Date/Math + String</b><p id=\"try_durum\">try/catch/finally hazir</p><p>Motor ilerlemesi: <progress value=\"92\" max=\"100\"></progress></p></div>",
+            "<div class=\"gkart\"><b>Gizli Sekme (Ctrl+Shift+N) &amp; SHA-256</b><p>view-source renklendirme, gizli sekme yalitimi &amp; indirilen dosya SHA-256 dogrulama aktif.</p></div>",
+            "</div>",
+            "<div class=\"card\">",
+            "<details><summary>v0.4.9 Yeniliklerini Ac / Kapat (&lt;details&gt; &amp; transform)</summary>",
+            "<p style=\"transform: translate(6px, 0px);\">• CSS transform (translate/scale), object-fit: cover/contain, &lt;progress&gt; ve tiklanabilir &lt;details&gt; kontrolleri etkin.</p>",
+            "<p>• JS Promise.reject/.catch/.finally, Date, Math ve String.prototype (.trim/.split/.replace/.includes) aktif.</p>",
+            "</details>",
             "</div>",
             "<div class=\"satir\">",
             "<div class=\"kart\">",
-            "<div data-rol=\"rozet\"><p>v0.4.8</p></div>",
+            "<div data-rol=\"rozet\"><p>v0.4.9</p></div>",
             "<p id=\"js_sayac\">Yukleniyor...</p>",
             "<button class=\"jsbtn\" onclick=\"artir()\">+1 Artir (JS)</button>",
             "<button class=\"jsbtn\" onclick=\"not_ekle()\">+ DOM Ekle</button>",
@@ -1581,30 +1635,30 @@ fn dahili_anka_local_http_with_headers(
             "<div id=\"yanki_sonuc\" class=\"mono\">POST Yanki API Hazir</div>",
             "<ul id=\"dom_liste\"></ul>",
             "</div>",
-            "<div id=\"duyuru\" class=\"sutun-flex\"><p>Telek v0.4.8 (flex: 1): CSS calc() boyutlandirma, sticky yatay/alt sinirlar, yatay input kaydirma, JS switch/map/filter, Promise.all, closest/matches ve oturum kurtarma (session.tsv) aktif.</p>",
+            "<div id=\"duyuru\" class=\"sutun-flex\"><p>Telek v0.4.9 (flex: 1): CSS transform + object-fit + &lt;progress&gt;/&lt;details&gt;, JS .catch/.finally/Date/Math/String, view-source renklendirme, Gizli sekme (Ctrl+Shift+N) ve SHA-256 indirme dogrulama aktif.</p>",
             "<div class=\"kaydirma-kutu\">",
-            "<p>1. CSS calc(...) + min-width &amp; position: sticky yatay/alt sinirlar</p>",
-            "<p>2. Uzun input/button metinlerinde yatay kaydirma &amp; kirpma</p>",
-            "<p>3. JS switch/case, Array.map/filter ve ok fonksiyonlari</p>",
-            "<p>4. Promise.all + ardisik .then().then() + matches/closest</p>",
-            "<p>5. session.tsv sekme kurtarma &amp; @ddg/@wiki/@google arama kisayolu</p>",
-            "<p>6. Indirme Yoneticisi duraklat / surdur / yeniden dene</p>",
+            "<p>1. CSS transform: translate/scale &amp; object-fit: cover/contain</p>",
+            "<p>2. Yerlesik &lt;progress&gt; cubugu ve acilir &lt;details&gt;&lt;summary&gt;</p>",
+            "<p>3. JS Promise.reject/.catch/.finally + Date/Math + String.prototype</p>",
+            "<p>4. view-source: HTML sozdizimi satir renklendirme</p>",
+            "<p>5. Gizli (Incognito) sekme modu &amp; Ctrl+Shift+N kisayolu</p>",
+            "<p>6. Indirme Yoneticisi saf Rust SHA-256 ve boyut ozeti</p>",
             "</div>",
             "<span class=\"gizli-yer\">Alan Koruyan Gizli Metin</span><span class=\"yok-say\">Akistan Cikarilan</span></div>",
             "</div>",
             "<div class=\"card\">",
-            "<h2>v0.4.8 Motor Yetenek Tablosu &amp; SVG Vektor Vitrini</h2>",
+            "<h2>v0.4.9 Motor Yetenek Tablosu &amp; SVG Vektor Vitrini</h2>",
             "<svg width=\"48\" height=\"40\" viewBox=\"0 0 48 40\" aria-label=\"Anka Vector Vitrin\">",
             "<ellipse cx=\"24\" cy=\"34\" rx=\"14\" ry=\"4\" fill=\"#cbd5e1\"/>",
             "<polygon points=\"24,4 38,28 10,28\" fill=\"#2563eb\" stroke=\"#0f172a\" stroke-width=\"1.5\"/>",
             "</svg>",
             "<table>",
             "<thead><tr><th>Alt Sistem</th><th>Yetenek</th><th>Durum</th></tr></thead>",
-            "<tbody><tr><td>CSS &amp; Duzen</td><td>calc() + em/vw + min-width + sticky yatay/alt sinir + yatay input scroll</td><td>Aktif</td></tr>",
-            "<tr><td>JS &amp; Chrome</td><td>switch + map/filter + Promise.all + closest/matches + session.tsv + @motor</td><td>Aktif</td></tr></tbody>",
+            "<tbody><tr><td>CSS &amp; Medya</td><td>transform (translate/scale) + object-fit + &lt;progress&gt; + &lt;details&gt;&lt;summary&gt;</td><td>Aktif</td></tr>",
+            "<tr><td>JS &amp; Chrome</td><td>.catch/.finally + Date/Math + String.prototype + Gizli Sekme + SHA-256</td><td>Aktif</td></tr></tbody>",
             "</table>",
             "</div>",
-            "<div class=\"card\"><img src=\"http://anka.local/anka-logo.bmp\" alt=\"Anka Telek Engine Piksel Amblemi\" width=\"380\" height=\"110\"></div>",
+            "<div class=\"card\"><img src=\"http://anka.local/anka-logo.bmp\" alt=\"Anka Telek Engine Piksel Amblemi\" width=\"380\" height=\"110\" style=\"object-fit: cover; border-radius: 10px;\"></div>",
             "</div>",
             "<script>",
             "let tiklama = 0;",
@@ -1612,8 +1666,11 @@ fn dahili_anka_local_http_with_headers(
             "document.getElementById(\"canli_onizleme\").innerHTML = \"<b>Olay + Attribute API:</b> Hazir\";",
             "document.getElementById(\"canli_onizleme\").classList.add(\"hazir\");",
             "document.getElementById(\"canli_onizleme\").setAttribute(\"data-durum\", \"hazir\");",
-            "console.log(\"Anka JS v0.4.8 baslatildi!\");",
-            "try { throw new Error(\"JS try/catch aktif\"); } catch (err) { document.getElementById(\"try_durum\").innerText = \"try/catch ok: \" + err.message; }",
+            "console.log(\"Anka JS v0.4.9 baslatildi!\");",
+            "let piVal = Math.round(Math.PI * 100) / 100;",
+            "let etiket = \" anka v0.4.9 \".trim().toUpperCase();",
+            "let simdiIso = new Date().toDateString();",
+            "Promise.reject(\"TestHatasi\").catch(e => etiket + \" ok (\" + e + \" | PI=\" + piVal + \" | \" + simdiIso + \")\").then(msg => { document.getElementById(\"try_durum\").innerText = msg; });",
             "let onceki = localStorage.getItem(\"anka_ziyaret\");",
             "let ziyaret = 1;",
             "if (onceki != null) { ziyaret = (onceki - 0) + 1; }",
@@ -1658,7 +1715,7 @@ fn dahili_anka_local_http_with_headers(
             "  fetch(\"http://anka.local/api-yankila\", {",
             "    method: \"POST\",",
             "    headers: { \"Content-Type\": \"application/json\" },",
-            "    body: \"{\\\"surum\\\":\\\"0.4.8\\\"}\"",
+            "    body: \"{\\\"surum\\\":\\\"0.4.9\\\"}\"",
             "  }).then(function(r) {",
             "    let v = r.json();",
             "    document.getElementById(\"yanki_sonuc\").innerText = \"Yanki HTTP \" + r.status + \" -> \" + v.method + \" \" + v.body;",
@@ -1690,6 +1747,116 @@ fn dahili_anka_local_http_with_headers(
         )
         .to_string()
     }
+}
+
+fn highlight_source_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out = String::with_capacity(len.saturating_mul(2));
+    let mut span_count = 0usize;
+    const MAX_SPANS: usize = 48;
+
+    while i < len {
+        if (span_count >= MAX_SPANS || i >= 400) && line.is_char_boundary(i) {
+            out.push_str("<span class=\"tx\">");
+            out.push_str(&html_escape(&line[i..]));
+            out.push_str("</span>");
+            break;
+        }
+        if line[i..].starts_with("<!--") {
+            let end = line[i + 4..]
+                .find("-->")
+                .map_or(len, |rel| i + 4 + rel + 3);
+            out.push_str("<span class=\"cm\">");
+            out.push_str(&html_escape(&line[i..end]));
+            out.push_str("</span>");
+            i = end;
+            span_count += 1;
+            continue;
+        }
+        if bytes[i] == b'<' {
+            let gt_opt = line[i..].find('>').map(|rel| i + rel);
+            if let Some(gt) = gt_opt {
+                let inner = &line[i..=gt];
+                if !inner.contains([' ', '\t']) {
+                    out.push_str("<span class=\"tg\">");
+                    out.push_str(&html_escape(inner));
+                    out.push_str("</span>");
+                    i = gt + 1;
+                    span_count += 1;
+                    continue;
+                }
+            }
+            let mut j = i + 1;
+            while j < len && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
+                j += 1;
+            }
+            out.push_str("<span class=\"tg\">");
+            out.push_str(&html_escape(&line[i..j]));
+            out.push_str("</span>");
+            i = j;
+            span_count += 1;
+
+            while i < len && span_count < MAX_SPANS {
+                if bytes[i].is_ascii_whitespace() {
+                    let s = i;
+                    while i < len && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    out.push_str(&html_escape(&line[s..i]));
+                } else if bytes[i] == b'>' {
+                    out.push_str("<span class=\"tg\">&gt;</span>");
+                    i += 1;
+                    span_count += 1;
+                    break;
+                } else if line[i..].starts_with("/>") {
+                    out.push_str("<span class=\"tg\">/&gt;</span>");
+                    i += 2;
+                    span_count += 1;
+                    break;
+                } else if bytes[i] == b'"' || bytes[i] == b'\'' {
+                    let q = bytes[i];
+                    let s = i;
+                    i += 1;
+                    while i < len && bytes[i] != q {
+                        i += 1;
+                    }
+                    if i < len {
+                        i += 1;
+                    }
+                    out.push_str("<span class=\"st\">");
+                    out.push_str(&html_escape(&line[s..i]));
+                    out.push_str("</span>");
+                    span_count += 1;
+                } else if bytes[i] == b'=' {
+                    out.push_str("<span class=\"br\">=</span>");
+                    i += 1;
+                    span_count += 1;
+                } else {
+                    let s = i;
+                    while i < len
+                        && !bytes[i].is_ascii_whitespace()
+                        && !matches!(bytes[i], b'=' | b'>' | b'"' | b'\'')
+                    {
+                        i += 1;
+                    }
+                    out.push_str("<span class=\"at\">");
+                    out.push_str(&html_escape(&line[s..i]));
+                    out.push_str("</span>");
+                    span_count += 1;
+                }
+            }
+            continue;
+        }
+        let next_lt = line[i..].find('<').map_or(len, |rel| i + rel);
+        out.push_str("<span class=\"tx\">");
+        out.push_str(&html_escape(&line[i..next_lt]));
+        out.push_str("</span>");
+        i = next_lt;
+        span_count += 1;
+    }
+    out
 }
 
 fn view_source_sayfasi(
@@ -1731,15 +1898,29 @@ fn view_source_sayfasi(
     }
 
     let mut lines_html = String::new();
-    for (idx, line) in yanit.body.lines().take(180).enumerate() {
+    let display_body: std::borrow::Cow<'_, str> =
+        if yanit.body.lines().count() <= 5 && yanit.body.len() > 400 {
+            let capped: String = yanit.body.chars().take(12_000).collect();
+            std::borrow::Cow::Owned(capped.replace("><", ">\n<"))
+        } else {
+            std::borrow::Cow::Borrowed(&yanit.body)
+        };
+    let total_lines = display_body.lines().count();
+    for (idx, line) in display_body.lines().take(200).enumerate() {
         let line_no = idx + 1;
         lines_html.push_str(&format!(
-            "<p>{line_no:03} | {}</p>",
-            html_escape(line)
+            "<p><span class=\"ln\">{line_no:03} | </span>{}</p>",
+            highlight_source_line(line)
+        ));
+    }
+    if total_lines > 200 {
+        lines_html.push_str(&format!(
+            "<p><span class=\"ln\">... ({} satir daha mevcut)</span></p>",
+            total_lines - 200
         ));
     }
     if lines_html.is_empty() {
-        lines_html = "<p>(Bos govde)</p>".to_string();
+        lines_html = "<p><span class=\"ln\">(Bos govde)</span></p>".to_string();
     }
 
     let source_http = format!(
@@ -1749,6 +1930,13 @@ fn view_source_sayfasi(
          .pill {{ color: #1e40af; background-color: #dbeafe; border: 1px solid #93c5fd; border-radius: 6px; font-size: 14px; }}\
          .kod {{ color: #e2e8f0; background-color: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 10px; font-size: 13px; }}\
          .baslik {{ color: #0f172a; background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 8px; font-size: 14px; }}\
+         .ln {{ color: #64748b; }}\
+         .tg {{ color: #38bdf8; }}\
+         .at {{ color: #a78bfa; }}\
+         .st {{ color: #4ade80; }}\
+         .cm {{ color: #94a3b8; font-style: italic; }}\
+         .br {{ color: #94a3b8; }}\
+         .tx {{ color: #e2e8f0; }}\
          </style></head><body>\
          <h1>Sayfa Kaynagi (view-source)</h1>\
          <nav>\
@@ -2001,7 +2189,7 @@ fn main() {
     // Ekransız (Headless / `--headless` / CI) ortamda terminal önizlemesi çalışır
     let sayfa = motoru_calistir(&baslangic_adresi, 860);
     println!(
-        "Anka Browser v0.4.8 ({}) [{}] | page_bg={:?} -> {}",
+        "Anka Browser v0.4.9 ({}) [{}] | page_bg={:?} -> {}",
         baslangic_adresi,
         sayfa.page_title.as_deref().unwrap_or("Adsız"),
         sayfa.page_bg,

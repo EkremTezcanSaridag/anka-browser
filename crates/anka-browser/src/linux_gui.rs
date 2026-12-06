@@ -1359,6 +1359,17 @@ unsafe extern "C" fn on_new_tab_clicked(_widget: *mut GtkWidget, _data: *mut c_v
     }
 }
 
+unsafe extern "C" fn on_new_incognito_tab_clicked(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+        && app.state.tabs.len() < MAX_TAB_SLOTS
+    {
+        app.state.new_incognito_tab_home();
+        arayuzu_guncelle(api, app);
+    }
+}
+
 unsafe extern "C" fn on_tab_ctx_duplicate(_widget: *mut GtkWidget, _data: *mut c_void) {
     let Some(api) = gtk_api() else { return };
     let idx = RIGHT_CLICKED_TAB.lock().ok().and_then(|g| *g).unwrap_or(0);
@@ -1824,6 +1835,13 @@ unsafe extern "C" fn on_chrome_menu_clicked(widget: *mut GtkWidget, _data: *mut 
     let Some(api) = gtk_api() else { return };
     unsafe {
         let menu = (api.gtk_menu_new)();
+        append_context_item(
+            api,
+            menu,
+            "Yeni Gizli Sekme (Ctrl+Shift+N)",
+            on_new_incognito_tab_clicked as GCallback,
+            0,
+        );
         append_context_item(
             api,
             menu,
@@ -2922,6 +2940,17 @@ unsafe extern "C" fn on_window_key_press(
         return 1;
     }
 
+    if ctrl && (mod_state & GDK_SHIFT_MASK) != 0 && matches!(keyval, 0x006e | 0x004e) {
+        if let Ok(mut guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_mut()
+            && app.state.tabs.len() < MAX_TAB_SLOTS
+        {
+            app.state.new_incognito_tab_home();
+            arayuzu_guncelle(api, app);
+        }
+        return 1;
+    }
+
     if ctrl && (mod_state & GDK_SHIFT_MASK) != 0 && matches!(keyval, 0x0074 | 0x0054) {
         if let Ok(mut guard) = LINUX_APP.lock()
             && let Some(app) = guard.as_mut()
@@ -3285,7 +3314,35 @@ unsafe extern "C" fn on_canvas_draw(
                     (api.cairo_fill)(cr);
                 }
 
-                // 2B. Gerçek `<img>` piksel çizimi
+                // 2A. `<progress>` ilerleme çubuğu dolgu katmanı
+                if let Some(pct) = komut.progress_pct {
+                    let frac = (pct.min(100) as c_double) / 100.0;
+                    let fill_w = (box_w * frac).max(if pct > 0 { 2.0 } else { 0.0 });
+                    if fill_w > 0.0 {
+                        (api.cairo_save)(cr);
+                        cairo_draw_box_path(
+                            api,
+                            cr,
+                            draw_x - 4.0,
+                            draw_y - 2.0,
+                            box_w,
+                            box_h,
+                            komut.border_radius,
+                        );
+                        (api.cairo_clip)(cr);
+                        (api.cairo_set_source_rgb)(
+                            cr,
+                            komut.color.r as c_double / 255.0,
+                            komut.color.g as c_double / 255.0,
+                            komut.color.b as c_double / 255.0,
+                        );
+                        (api.cairo_rectangle)(cr, draw_x - 4.0, draw_y - 2.0, fill_w, box_h);
+                        (api.cairo_fill)(cr);
+                        (api.cairo_restore)(cr);
+                    }
+                }
+
+                // 2B. Gerçek `<img>` piksel çizimi (`object-fit` + `border-radius` kırpması ile)
                 let mut gorsel_cizildi = false;
                 if let Some(img) = &komut.image
                     && img.width > 0
@@ -3313,12 +3370,53 @@ unsafe extern "C" fn on_canvas_draw(
                     );
                     if !surface.is_null() {
                         (api.cairo_save)(cr);
-                        (api.cairo_translate)(cr, draw_x - 4.0, draw_y - 2.0);
-                        (api.cairo_scale)(
+                        cairo_draw_box_path(
+                            api,
                             cr,
-                            box_w / (img.width as c_double),
-                            box_h / (img.height as c_double),
+                            draw_x - 4.0,
+                            draw_y - 2.0,
+                            box_w,
+                            box_h,
+                            komut.border_radius,
                         );
+                        (api.cairo_clip)(cr);
+                        if komut.object_fit == 0 {
+                            (api.cairo_translate)(cr, draw_x - 4.0, draw_y - 2.0);
+                            (api.cairo_scale)(
+                                cr,
+                                box_w / (img.width as c_double),
+                                box_h / (img.height as c_double),
+                            );
+                        } else {
+                            let fit = anka_paint::compute_object_fit(
+                                box_w.round().max(1.0) as u32,
+                                box_h.round().max(1.0) as u32,
+                                img.width,
+                                img.height,
+                                komut.object_fit,
+                            );
+                            if komut.object_fit == 2 {
+                                let sx = box_w / fit.src_w.max(1.0);
+                                let sy = box_h / fit.src_h.max(1.0);
+                                (api.cairo_translate)(
+                                    cr,
+                                    (draw_x - 4.0) - fit.src_x * sx,
+                                    (draw_y - 2.0) - fit.src_y * sy,
+                                );
+                                (api.cairo_scale)(cr, sx, sy);
+                            } else {
+                                (api.cairo_translate)(
+                                    cr,
+                                    (draw_x - 4.0) + fit.dst_x,
+                                    (draw_y - 2.0) + fit.dst_y,
+                                );
+                                (api.cairo_scale)(
+                                    cr,
+                                    fit.dst_w / (img.width as c_double),
+                                    fit.dst_h / (img.height as c_double),
+                                );
+                            }
+                        }
                         (api.cairo_set_source_surface)(cr, surface, 0.0, 0.0);
                         (api.cairo_paint)(cr);
                         (api.cairo_restore)(cr);
@@ -3595,7 +3693,7 @@ unsafe extern "C" fn on_canvas_draw(
                     komut.text.clone()
                 };
 
-                if !gorsel_cizildi && !render_text.is_empty() {
+                if !gorsel_cizildi && komut.progress_pct.is_none() && !render_text.is_empty() {
                     let clip_text =
                         komut.input_name.is_some() || komut.tag == "button" || komut.is_submit;
                     if clip_text {
