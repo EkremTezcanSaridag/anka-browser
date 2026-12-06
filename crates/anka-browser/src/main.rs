@@ -179,7 +179,7 @@ impl LoadedPage {
         };
 
         self.status_message = format!(
-            "{} {} | {} bayt | {} kutu | Telek Engine v0.5.0{}{}{}",
+            "{} {} | {} bayt | {} kutu | Telek Engine v0.5.1{}{}{}",
             protokol_etiketi,
             self.status_code,
             self.body_len,
@@ -209,6 +209,14 @@ impl LoadedPage {
 
             let fetches = std::mem::take(&mut self.js_runtime.pending_fetches);
             for task in fetches {
+                if self.js_runtime.is_fetch_aborted(&task) {
+                    if let Some(dom) = self.dom.as_mut() {
+                        let reason = self.js_runtime.abort_reason_for(&task);
+                        self.js_runtime.reject_fetch_task(&task, reason, dom);
+                        step_changed = true;
+                    }
+                    continue;
+                }
                 let resolved_url = self
                     .parsed_url
                     .as_ref()
@@ -1095,6 +1103,14 @@ fn yaniti_canli_sayfaya_donustur_onbellekli(
             if image_cache.contains_key(src) || src.contains("svg://") {
                 continue;
             }
+            if src.trim_start().len() >= 5
+                && src.trim_start()[..5].eq_ignore_ascii_case("data:")
+            {
+                if let Some(decoded) = DecodedImage::from_data_uri(src) {
+                    image_cache.insert(src.clone(), decoded);
+                }
+                continue;
+            }
             if src.contains("anka-logo") {
                 image_cache.insert(
                     src.clone(),
@@ -1437,12 +1453,12 @@ fn dahili_anka_local_http_with_headers(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.5.0 (Epoch: {secs})"
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.5.1 (Epoch: {secs})"
         )
     } else if url.path == "/durum-json" {
         concat!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n",
-            "{\"motor\":\"Telek v0.5.0\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"CSS Tablo+SVG Path\",\"max-age+async/await\",\"rotate+fieldset+bg-image\",\"Okuma Modu+Scrollbar\"]}"
+            "{\"motor\":\"Telek v0.5.1\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"CSS Tablo+SVG Path\",\"Keep-Alive+SWR+Range\",\"dataURI+letter-spacing\",\"class+AbortController+TabNav\"]}"
         )
         .to_string()
     } else if url.path == "/api-yankila" {
@@ -1512,7 +1528,7 @@ fn dahili_anka_local_http_with_headers(
             ".pill { display: inline-block; color: #f8fafc; background-color: #334155; border: 1px solid #475569; border-radius: 8px; padding: 6px 12px; font-size: 13px; text-decoration: none; }",
             "</style></head><body><div class=\"shell\">",
             "<div class=\"hero\"><h1>🕵 Gizli Gezinti Modu Aktif</h1>",
-            "<p>Anka Browser v0.5.0 | Kisayol: Ctrl+Shift+N</p></div>",
+            "<p>Anka Browser v0.5.1 | Kisayol: Ctrl+Shift+N</p></div>",
             "<div class=\"kart\"><h2>Bu sekmede neleri kaydetmeyiz?</h2><ul>",
             "<li>Ziyaret gecmisi (history.tsv) kaydedilmez.</li>",
             "<li>Cerezler (cookies.tsv) ve localStorage diske yazilmaz; son gizli sekme kapaninca bellekten silinir.</li>",
@@ -1593,7 +1609,7 @@ fn dahili_anka_local_http_with_headers(
             "</style></head><body>",
             "<div class=\"shell\">",
             "<div class=\"hero\">",
-            "<h1>Anka Browser v0.5.0</h1>",
+            "<h1>Anka Browser v0.5.1</h1>",
             "<p id=\"json_ozet\">Telek Engine durumu yukleniyor...</p>",
             "</div>",
             "<div class=\"card\">",
@@ -1605,8 +1621,9 @@ fn dahili_anka_local_http_with_headers(
             "</div>",
             "<div class=\"card\">",
             "<h2>Hizli Erisim &amp; Tarayici Araclari</h2>",
-            "<div class=\"inline-chip\"><span>Motor: Telek v0.5.0</span><span>CSS: rotate + fieldset + background-image</span><span class=\"eski\">v0.4.9</span></div>",
+            "<div class=\"inline-chip\"><span>Motor: Telek v0.5.1</span><span>CSS: text-transform + letter-spacing + CSS Tablo+SVG Path</span><span class=\"eski\">v0.5.0</span></div>",
             "<nav class=\"pills-flex\">",
+            "<img src=\"data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%27http://www.w3.org/2000/svg%27%20width%3D%2728%27%20height%3D%2728%27%20viewBox%3D%270%200%2024%2024%27%3E%3Crect%20width%3D%2724%27%20height%3D%2724%27%20rx%3D%276%27%20fill%3D%27%232563eb%27/%3E%3Cpolygon%20points%3D%2712,4%2019,17%205,17%27%20fill%3D%27%23ffffff%27/%3E%3C/svg%3E\" alt=\"Anka DataURI SVG\" width=\"28\" height=\"28\">",
             "<svg width=\"36\" height=\"36\" viewBox=\"0 0 36 36\" aria-label=\"Anka SVG Rozet\">",
             "<rect x=\"2\" y=\"2\" width=\"32\" height=\"32\" rx=\"8\" fill=\"#0f172a\" stroke=\"#38bdf8\" stroke-width=\"2\"/>",
             "<circle cx=\"18\" cy=\"18\" r=\"9\" fill=\"#ef4444\"/>",
@@ -1633,22 +1650,22 @@ fn dahili_anka_local_http_with_headers(
             "<div class=\"gkart soluk\"><p id=\"depo_bilgi\">1. Sutun (localStorage)</p><p class=\"mono\">font-family: monospace + margin: 0 auto</p></div>",
             "<div class=\"gkart kirp\"><p>2. Sutun (Overflow Hidden / 92px)</p><p>Yukseklik siniri asan icerik kesilir; tasmalar komsu kutulari bozmaz.</p><p>Bu ucuncu satir maks yukseklik disinda kaldigi icin gizlenir.</p></div>",
             "<div class=\"gkart\"><p id=\"canli_saat\">Asenkron Saat: Yukleniyor...</p><button class=\"jsbtn\" onclick=\"saati_guncelle()\">Saati Yenile (fetch)</button></div>",
-            "<div class=\"gkart gkart-genis\"><b>async/await + URL/URLSearchParams + Array.reduce</b><p id=\"try_durum\">try/catch/finally hazir</p><p id=\"v050_api_ozet\">async/await ve URL API bekleniyor...</p><p>Motor ilerlemesi: <progress value=\"100\" max=\"100\"></progress></p></div>",
-            "<div class=\"gkart\"><b>Okuma Modu (F9) &amp; Canli Indirme</b><p>Suruklenebilir sag kaydirma cubugu, F9 Okuma Modu, sag tik pano kopyalama &amp; canli progress aktif.</p></div>",
+            "<div class=\"gkart gkart-genis\"><b>JS class / Template Literal &amp; AbortController</b><p id=\"try_durum\">try/catch/finally hazir</p><p id=\"v050_api_ozet\">async/await ve class motoru bekleniyor...</p><p>Motor ilerlemesi: <progress value=\"100\" max=\"100\"></progress></p></div>",
+            "<div class=\"gkart\"><b>Keep-Alive, Range &amp; Tab Odak</b><p>Orta tik/Ctrl+Tik yeni sekme, Tab/Enter klavye odaklama, Range indirme &amp; yer imi klasorleri aktif.</p></div>",
             "</div>",
             "<div class=\"card\">",
-            "<fieldset><legend>v0.5.0 Yenilik Vitrini (&lt;fieldset&gt;, rotate &amp; Cache-Control)</legend>",
-            "<div style=\"display: inline-block; background-color: #dbeafe; color: #1e40af; border: 1px solid #93c5fd; border-radius: 6px; padding: 3px 8px; font-size: 12px; font-weight: 700; transform: rotate(-2deg);\">Telek v0.5.0 Hazir!</div>",
-            "<p>0-RTT Cache-Control: max-age, paralel gorsel cozme, transform: rotate, background-image url(...) &amp; CSS metin olcum kirpmasi etkin.</p>",
+            "<fieldset><legend>v0.5.1 Yenilik Vitrini (Keep-Alive, data:image URI, class &amp; Tab Odak)</legend>",
+            "<div style=\"display: inline-block; background-color: #dbeafe; color: #1e40af; border: 1px solid #93c5fd; border-radius: 6px; padding: 3px 8px; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; transform: rotate(-2deg);\">Telek v0.5.1 Hazir!</div>",
+            "<p>HTTP/TLS Keep-Alive havuzu, stale-while-revalidate, Range duraklat/surdur indirme, data:image/* + SVG Data URI, text-transform/letter-spacing ve yuzde offsetler etkin.</p>",
             "</fieldset>",
-            "<details><summary>v0.5.0 Ayrintilarini Ac / Kapat (&lt;details&gt;)</summary>",
-            "<p style=\"transform: translate(6px, 0px);\">• JS async/await + try/catch/finally, Object.keys/values/entries, URL/URLSearchParams ve Array.reduce/slice/splice.</p>",
-            "<p>• Okuma Modu (F9 / Ctrl+Shift+R), suruklenebilir sayfa scrollbar'i, sag tik kopyalama ve indirilenlerde tekli silme + canli ilerleme.</p>",
+            "<details><summary>v0.5.1 Ayrintilarini Ac / Kapat (&lt;details&gt;)</summary>",
+            "<p style=\"transform: translate(6px, 0px);\">• JS: `` template literals, class/extends/super/new/this ve AbortController / fetch({ signal }).</p>",
+            "<p>• Tarayici UX: Akilli OS imleci (el/I-beam), orta tik &amp; Ctrl+Tik yeni sekme, Tab/Shift+Tab odak halkasi ve yer imi klasor duzenleme.</p>",
             "</details>",
             "</div>",
             "<div class=\"satir\">",
             "<div class=\"kart\">",
-            "<div data-rol=\"rozet\"><p>v0.5.0</p></div>",
+            "<div data-rol=\"rozet\"><p>v0.5.1</p></div>",
             "<p id=\"js_sayac\">Yukleniyor...</p>",
             "<button class=\"jsbtn\" onclick=\"artir()\">+1 Artir (JS)</button>",
             "<button class=\"jsbtn\" onclick=\"not_ekle()\">+ DOM Ekle</button>",
@@ -1662,27 +1679,27 @@ fn dahili_anka_local_http_with_headers(
             "<div id=\"yanki_sonuc\" class=\"mono\">POST Yanki API Hazir</div>",
             "<ul id=\"dom_liste\"></ul>",
             "</div>",
-            "<div id=\"duyuru\" class=\"sutun-flex\"><p>Telek v0.5.0 (flex: 1): 0-RTT max-age, paralel gorsel, CSS rotate + background-image + fieldset, JS async/await + URL/Object, Okuma Modu (F9) ve suruklenebilir scrollbar aktif.</p>",
+            "<div id=\"duyuru\" class=\"sutun-flex\"><p>Telek v0.5.1 (flex: 1): Keep-Alive+SWR+Range ag hizlandirma, data:image SVG + letter-spacing + text-transform + % offset, JS class+template+AbortController, akilli imlec, Tab odak &amp; yer imi klasorleri aktif.</p>",
             "<div class=\"kaydirma-kutu\">",
-            "<p>1. Harf olcumu (measure_text_px) &amp; piksel kirpma (clip_rect)</p>",
-            "<p>2. HTTP Cache-Control max-age 0-RTT &amp; paralel gorsel cozme</p>",
-            "<p>3. CSS rotate, background-image cover/contain &amp; fieldset/legend</p>",
-            "<p>4. JS async/await + URL/URLSearchParams + Array.reduce/Object.*</p>",
-            "<p>5. Okuma Modu (F9) + sag dikey scrollbar + sag tik pano kopyalama</p>",
-            "<p>6. Indirme Yoneticisi canli ilerleme + tekli silme / temizleme</p>",
+            "<p>1. DNS onbellegi + HTTP/TLS Keep-Alive &amp; Range devamli indirme</p>",
+            "<p>2. stale-while-revalidate + data:image/svg+xml &amp; text-transform/letter-spacing</p>",
+            "<p>3. CSS position yuzde offsetler + JS template literal &amp; class/extends</p>",
+            "<p>4. AbortController/AbortSignal fetch iptali &amp; akilli el/metin imleci</p>",
+            "<p>5. Orta tik / Ctrl+Tik yeni sekme &amp; Tab/Enter klavye gezintisi</p>",
+            "<p>6. Yer imi klasorleri + baslik/klasor duzenleme ve kalici silme</p>",
             "</div>",
             "<span class=\"gizli-yer\">Alan Koruyan Gizli Metin</span><span class=\"yok-say\">Akistan Cikarilan</span></div>",
             "</div>",
             "<div class=\"card\">",
-            "<h2>v0.5.0 Motor Yetenek Tablosu &amp; SVG Vektor Vitrini</h2>",
+            "<h2>v0.5.1 Motor Yetenek Tablosu &amp; SVG Vektor Vitrini</h2>",
             "<svg width=\"48\" height=\"40\" viewBox=\"0 0 48 40\" aria-label=\"Anka Vector Vitrin\">",
             "<ellipse cx=\"24\" cy=\"34\" rx=\"14\" ry=\"4\" fill=\"#cbd5e1\"/>",
             "<polygon points=\"24,4 38,28 10,28\" fill=\"#2563eb\" stroke=\"#0f172a\" stroke-width=\"1.5\"/>",
             "</svg>",
             "<table>",
             "<thead><tr><th>Alt Sistem</th><th>Yetenek</th><th>Durum</th></tr></thead>",
-            "<tbody><tr><td>Ag &amp; CSS</td><td>Cache-Control max-age + paralel gorsel + rotate + background-image + fieldset + clip_rect</td><td>Aktif</td></tr>",
-            "<tr><td>JS &amp; Chrome</td><td>async/await + URL/Object/Array + Okuma Modu (F9) + Scrollbar + Canli Indirme</td><td>Aktif</td></tr></tbody>",
+            "<tbody><tr><td>Ag &amp; CSS</td><td>Keep-Alive + SWR + Range + dataURI SVG + text-transform + letter-spacing + % offset</td><td>Aktif</td></tr>",
+            "<tr><td>JS &amp; Chrome</td><td>template literal + class/super + AbortController + Imlec/OrtaTik/TabOdak + Klasorler</td><td>Aktif</td></tr></tbody>",
             "</table>",
             "</div>",
             "<div class=\"card\"><img src=\"http://anka.local/anka-logo.bmp\" alt=\"Anka Telek Engine Piksel Amblemi\" width=\"380\" height=\"110\" style=\"object-fit: cover; border-radius: 10px;\"></div>",
@@ -1693,18 +1710,20 @@ fn dahili_anka_local_http_with_headers(
             "document.getElementById(\"canli_onizleme\").innerHTML = \"<b>Olay + Attribute API:</b> Hazir\";",
             "document.getElementById(\"canli_onizleme\").classList.add(\"hazir\");",
             "document.getElementById(\"canli_onizleme\").setAttribute(\"data-durum\", \"hazir\");",
-            "console.log(\"Anka JS v0.5.0 baslatildi!\");",
+            "console.log(\"Anka JS v0.5.1 baslatildi!\");",
             "let piVal = Math.round(Math.PI * 100) / 100;",
-            "let etiket = \" anka v0.5.0 \".trim().toUpperCase();",
+            "let etiket = \" anka v0.5.1 \".trim().toUpperCase();",
             "let simdiIso = new Date().toDateString();",
-            "Promise.reject(\"TestHatasi\").catch(e => etiket + \" ok (\" + e + \" | PI=\" + piVal + \" | \" + simdiIso + \")\").then(msg => { document.getElementById(\"try_durum\").innerText = msg; });",
-            "let demoUrl = new URL(\"http://anka.local/hosgeldiniz?motor=Telek&surum=0.5.0\");",
+            "Promise.reject(\"TestHatasi\").catch(e => `${etiket} ok (${e} | PI=${piVal} | ${simdiIso})`).then(msg => { document.getElementById(\"try_durum\").innerText = msg; });",
+            "let demoUrl = new URL(\"http://anka.local/hosgeldiniz?motor=Telek&surum=0.5.1\");",
             "let reduceToplam = [10, 20, 30].reduce((a, b) => a + b, 0);",
+            "class MotorProfili { constructor(ad, surum) { this.ad = ad; this.surum = surum; } etiket() { return `${this.ad} ${this.surum}`; } }",
+            "let aktifMotor = new MotorProfili(\"Telek\", \"v0.5.1\");",
             "async function v050_ozet_yukle() {",
             "  try {",
             "    let res = await fetch(\"http://anka.local/durum-json\");",
             "    let veri = res.json();",
-            "    document.getElementById(\"v050_api_ozet\").innerText = \"async/await: \" + demoUrl.searchParams.get(\"motor\") + \" \" + veri.motor + \" | reduce=\" + reduceToplam + \" | keys=\" + Object.keys(veri).length;",
+            "    document.getElementById(\"v050_api_ozet\").innerText = `class/async: ${aktifMotor.etiket()} | ${demoUrl.searchParams.get(\"motor\")} ${veri.motor} | reduce=${reduceToplam} | keys=${Object.keys(veri).length}`;",
             "  } catch (err) {",
             "    document.getElementById(\"v050_api_ozet\").innerText = \"Hata: \" + err.message;",
             "  }",
@@ -1754,7 +1773,7 @@ fn dahili_anka_local_http_with_headers(
             "  fetch(\"http://anka.local/api-yankila\", {",
             "    method: \"POST\",",
             "    headers: { \"Content-Type\": \"application/json\" },",
-            "    body: \"{\\\"surum\\\":\\\"0.5.0\\\"}\"",
+            "    body: \"{\\\"surum\\\":\\\"0.5.1\\\"}\"",
             "  }).then(function(r) {",
             "    let v = r.json();",
             "    document.getElementById(\"yanki_sonuc\").innerText = \"Yanki HTTP \" + r.status + \" -> \" + v.method + \" \" + v.body;",
@@ -2002,13 +2021,28 @@ fn view_source_sayfasi(
     )
 }
 
-/// Belirtilen URL'deki ham baytları (`Vec<u8>`) ve önerilen dosya adını indirir (İndirme Yöneticisi için).
-pub(crate) fn fetch_raw_resource_with_progress(
+/// İndirme yöneticisi için tek seferlik indirme sonucu (`200`/`206` tamamlandı veya kısmi duraklatıldı).
+pub(crate) enum RawDownloadFetch {
+    Complete {
+        url: String,
+        bytes: Vec<u8>,
+        suggested: String,
+        status_code: u16,
+    },
+    Paused {
+        partial_bytes: Vec<u8>,
+    },
+}
+
+/// Belirtilen URL'deki ham baytları (`Range: bytes=<resume_from>-` ve iptal bayrağı desteğiyle) indirir.
+pub(crate) fn fetch_raw_resource_with_resume(
     raw_address: &str,
     cookie_header: Option<&str>,
     shield_enabled: bool,
+    resume_from: Option<usize>,
     on_progress: Option<&dyn Fn(usize, Option<usize>)>,
-) -> Result<(String, Vec<u8>, String), String> {
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<RawDownloadFetch, String> {
     let clean = normalize_address(raw_address);
     let url = Url::parse(&clean).map_err(|e| format!("Gecersiz URL ({clean}): {e:?}"))?;
     let last_seg = url
@@ -2031,7 +2065,12 @@ pub(crate) fn fetch_raw_resource_with_progress(
             if let Some(cb) = on_progress {
                 cb(banner.rgba.len(), Some(banner.rgba.len()));
             }
-            return Ok((clean, banner.rgba, "anka-logo.rgba".to_string()));
+            return Ok(RawDownloadFetch::Complete {
+                url: clean,
+                bytes: banner.rgba,
+                suggested: "anka-logo.rgba".to_string(),
+                status_code: 200,
+            });
         }
         let raw_http = dahili_anka_local_http(&url, "GET", None, cookie_header);
         let resp = parse_http_response(&raw_http)
@@ -2040,21 +2079,61 @@ pub(crate) fn fetch_raw_resource_with_progress(
         if let Some(cb) = on_progress {
             cb(bytes.len(), Some(bytes.len()));
         }
-        return Ok((clean, bytes, suggested));
+        return Ok(RawDownloadFetch::Complete {
+            url: clean,
+            bytes,
+            suggested,
+            status_code: 200,
+        });
     }
 
-    let resp = anka_net::fetch_request_with_progress(
+    match anka_net::fetch_download_with_resume(
         &url,
-        "GET",
-        None,
         None,
         cookie_header,
         shield_enabled,
-        &[],
+        resume_from,
         on_progress,
+        cancel,
     )
-    .map_err(|e| format!("Indirme hatasi ({clean}): {e:?}"))?;
-    Ok((clean, resp.raw_body, suggested))
+    .map_err(|e| format!("Indirme hatasi ({clean}): {e:?}"))?
+    {
+        anka_net::DownloadOutcome::Complete(resp) => Ok(RawDownloadFetch::Complete {
+            url: clean,
+            bytes: resp.raw_body,
+            suggested,
+            status_code: resp.status_code,
+        }),
+        anka_net::DownloadOutcome::Paused { partial_body } => Ok(RawDownloadFetch::Paused {
+            partial_bytes: partial_body,
+        }),
+    }
+}
+
+/// Belirtilen URL'deki ham baytları (`Vec<u8>`) ve önerilen dosya adını indirir (İndirme Yöneticisi için).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn fetch_raw_resource_with_progress(
+    raw_address: &str,
+    cookie_header: Option<&str>,
+    shield_enabled: bool,
+    on_progress: Option<&dyn Fn(usize, Option<usize>)>,
+) -> Result<(String, Vec<u8>, String), String> {
+    match fetch_raw_resource_with_resume(
+        raw_address,
+        cookie_header,
+        shield_enabled,
+        None,
+        on_progress,
+        None,
+    )? {
+        RawDownloadFetch::Complete {
+            url,
+            bytes,
+            suggested,
+            ..
+        } => Ok((url, bytes, suggested)),
+        RawDownloadFetch::Paused { .. } => Err("Indirme duraklatildi".to_string()),
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2254,7 +2333,7 @@ fn main() {
     // Ekransız (Headless / `--headless` / CI) ortamda terminal önizlemesi çalışır
     let sayfa = motoru_calistir(&baslangic_adresi, 860);
     println!(
-        "Anka Browser v0.5.0 ({}) [{}] | page_bg={:?} -> {}",
+        "Anka Browser v0.5.1 ({}) [{}] | page_bg={:?} -> {}",
         baslangic_adresi,
         sayfa.page_title.as_deref().unwrap_or("Adsız"),
         sayfa.page_bg,

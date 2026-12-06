@@ -10,10 +10,10 @@
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_ulong, c_void};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::browser_state::{BrowserState, ClickAction};
+use crate::browser_state::{BrowserState, ClickAction, CursorKind};
 
 // GTK / GDK / Cairo opak C işaretçi tipleri:
 type GtkWidget = c_void;
@@ -56,6 +56,7 @@ const GDK_MOD1_MASK: u32 = 1 << 3;
 const GDK_KEY_BACKSPACE: u32 = 0xff08;
 const GDK_KEY_TAB: u32 = 0xff09;
 const GDK_KEY_RETURN: u32 = 0xff0d;
+const GDK_KEY_SPACE: u32 = 0x0020;
 const GDK_KEY_ESCAPE: u32 = 0xff1b;
 const GDK_KEY_HOME: u32 = 0xff50;
 const GDK_KEY_LEFT: u32 = 0xff51;
@@ -194,6 +195,66 @@ struct GtkCairoApi {
     file_dialog: Option<FileDialogApi>,
     chrome_style: Option<ChromeStyleApi>,
     clipboard: Option<ClipboardApi>,
+    cursor: Option<CursorApi>,
+}
+
+struct CursorApi {
+    gdk_display_get_default: unsafe extern "C" fn() -> *mut c_void,
+    gdk_cursor_new_from_name: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    gtk_widget_get_window: unsafe extern "C" fn(*mut GtkWidget) -> *mut c_void,
+    gdk_window_set_cursor: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    g_object_unref: unsafe extern "C" fn(*mut c_void),
+}
+
+unsafe fn load_cursor_api(
+    gtk: *mut c_void,
+    gdk: *mut c_void,
+    gobj: *mut c_void,
+) -> Option<CursorApi> {
+    unsafe {
+        Some(CursorApi {
+            gdk_display_get_default: load_sym(gdk, c"gdk_display_get_default")?,
+            gdk_cursor_new_from_name: load_sym(gdk, c"gdk_cursor_new_from_name")?,
+            gtk_widget_get_window: load_sym(gtk, c"gtk_widget_get_window")?,
+            gdk_window_set_cursor: load_sym(gdk, c"gdk_window_set_cursor")?,
+            g_object_unref: load_sym(gobj, c"g_object_unref")?,
+        })
+    }
+}
+
+static LAST_CURSOR_KIND: AtomicU8 = AtomicU8::new(u8::MAX);
+
+unsafe fn update_canvas_cursor(api: &GtkCairoApi, widget: *mut GtkWidget, kind: CursorKind) {
+    let Some(cur_api) = &api.cursor else { return };
+    if widget.is_null() {
+        return;
+    }
+    let code = match kind {
+        CursorKind::Default => 0,
+        CursorKind::Pointer => 1,
+        CursorKind::Text => 2,
+    };
+    if LAST_CURSOR_KIND.load(Ordering::Relaxed) == code {
+        return;
+    }
+    unsafe {
+        let gdk_win = (cur_api.gtk_widget_get_window)(widget);
+        let display = (cur_api.gdk_display_get_default)();
+        if gdk_win.is_null() || display.is_null() {
+            return;
+        }
+        let name = match kind {
+            CursorKind::Default => c"default",
+            CursorKind::Pointer => c"pointer",
+            CursorKind::Text => c"text",
+        };
+        let cursor = (cur_api.gdk_cursor_new_from_name)(display, name.as_ptr());
+        (cur_api.gdk_window_set_cursor)(gdk_win, cursor);
+        if !cursor.is_null() {
+            (cur_api.g_object_unref)(cursor);
+        }
+        LAST_CURSOR_KIND.store(code, Ordering::Relaxed);
+    }
 }
 
 const GTK_STYLE_PROVIDER_PRIORITY_APPLICATION: u32 = 600;
@@ -1019,6 +1080,7 @@ fn gtk_api() -> Option<&'static GtkCairoApi> {
                 file_dialog: load_file_dialog_api(gtk),
                 chrome_style: load_chrome_style_api(gtk, gdk),
                 clipboard: load_clipboard_api(gtk, gdk),
+                cursor: load_cursor_api(gtk, gdk, gobj),
             })
         })
         .as_ref()
@@ -2450,13 +2512,23 @@ unsafe extern "C" fn on_canvas_motion_notify(
             return 1;
         }
     }
-    let update_res = LINUX_APP.lock().ok().and_then(|mut g| {
-        g.as_mut().and_then(|app| {
-            app.state
-                .update_hover(x as i32, y as i32)
-                .then(|| app.state.status_message())
+    let (cursor_kind, update_res) = LINUX_APP
+        .lock()
+        .ok()
+        .and_then(|mut g| {
+            g.as_mut().map(|app| {
+                let kind = app.state.cursor_kind_at(x as i32, y as i32);
+                let status = app
+                    .state
+                    .update_hover(x as i32, y as i32)
+                    .then(|| app.state.status_message());
+                (kind, status)
+            })
         })
-    });
+        .unwrap_or((CursorKind::Default, None));
+    unsafe {
+        update_canvas_cursor(api, widget, cursor_kind);
+    }
     if let Some(status_text) = update_res {
         let status_c = to_cstr(&status_text);
         if let Ok(guard) = LINUX_APP.lock()
@@ -2488,6 +2560,10 @@ unsafe extern "C" fn on_canvas_button_press(
 
     let mut button: u32 = 1;
     let _ = unsafe { (api.gdk_event_get_button)(event, &mut button) };
+    let mut mod_state: u32 = 0;
+    let _ = unsafe { (api.gdk_event_get_state)(event, &mut mod_state) };
+    let ctrl = (mod_state & GDK_CONTROL_MASK) != 0;
+
     if button == 3 {
         let target = LINUX_APP.lock().ok().and_then(|g| {
             g.as_ref()
@@ -2504,6 +2580,30 @@ unsafe extern "C" fn on_canvas_button_press(
 
     unsafe {
         (api.gtk_widget_grab_focus)(widget);
+    }
+
+    if button == 2 || (button == 1 && ctrl) {
+        let opened = if let Ok(mut guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_mut()
+        {
+            let res = if app.state.tabs.len() < MAX_TAB_SLOTS {
+                app.state.open_link_in_new_tab_at(x as i32, y as i32)
+            } else if let Some(url) = app.state.link_url_at(x as i32, y as i32) {
+                let _ = app.state.start_navigate_async(&url, None, true);
+                true
+            } else {
+                false
+            };
+            if res {
+                arayuzu_guncelle(api, app);
+            }
+            res
+        } else {
+            false
+        };
+        if opened || button == 2 {
+            return 1;
+        }
     }
 
     if button == 1 {
@@ -2670,13 +2770,19 @@ unsafe extern "C" fn on_canvas_key_press(
     if let Ok(mut guard) = LINUX_APP.lock()
         && let Some(app) = guard.as_mut()
     {
-        if app.state.focused_input().is_some() {
-            if keyval == GDK_KEY_TAB || keyval == GDK_KEY_ISO_LEFT_TAB {
-                let reverse = keyval == GDK_KEY_ISO_LEFT_TAB || (mod_state & GDK_SHIFT_MASK) != 0;
-                handled = app.state.focus_next_input(reverse);
-            } else if keyval == GDK_KEY_ESCAPE {
-                handled = app.state.blur_input();
-            } else if keyval == GDK_KEY_BACKSPACE {
+        let zoom_vh = ((visible_h * 100) / app.state.zoom_percent().max(50) as i32).max(200);
+        if keyval == GDK_KEY_TAB || keyval == GDK_KEY_ISO_LEFT_TAB {
+            let reverse = keyval == GDK_KEY_ISO_LEFT_TAB || shift;
+            handled = app.state.focus_next_interactive(reverse);
+            if handled {
+                app.state.ensure_focused_visible(zoom_vh);
+            }
+        } else if keyval == GDK_KEY_ESCAPE
+            && (app.state.focused_input().is_some() || app.state.focused_nav_cmd().is_some())
+        {
+            handled = app.state.blur_focus();
+        } else if app.state.focused_input().is_some() {
+            if keyval == GDK_KEY_BACKSPACE {
                 handled = app.state.backspace_input();
             } else if keyval == GDK_KEY_DELETE {
                 handled = app.state.delete_input_char();
@@ -2719,8 +2825,15 @@ unsafe extern "C" fn on_canvas_key_press(
                     handled = app.state.type_char(ch);
                 }
             }
+        } else if app.state.focused_nav_cmd().is_some()
+            && matches!(keyval, GDK_KEY_RETURN | GDK_KEY_KP_ENTER | GDK_KEY_SPACE)
+        {
+            submit_action = app.state.activate_focused_interactive();
+            if submit_action == ClickAction::Redraw {
+                arayuzu_guncelle(api, app);
+            }
+            handled = submit_action != ClickAction::None;
         } else {
-            let zoom_vh = ((visible_h * 100) / app.state.zoom_percent().max(50) as i32).max(200);
             handled = match keyval {
                 GDK_KEY_UP => {
                     app.state.scroll_by_clamped(-48, zoom_vh);
@@ -3391,6 +3504,8 @@ unsafe extern "C" fn on_canvas_draw(
                 let is_hovered = app.state.is_cmd_hovered(cmd_idx);
                 let is_focused_input = komut.input_name.is_some()
                     && app.state.focused_input() == komut.input_name.as_deref();
+                let is_focused_nav =
+                    !is_focused_input && app.state.focused_nav_cmd() == Some(cmd_idx);
                 let eff_bg = if is_focused_input && komut.focus_bg_color.is_some() {
                     komut.focus_bg_color
                 } else if is_hovered {
@@ -3562,50 +3677,9 @@ unsafe extern "C" fn on_canvas_draw(
                     }
                 }
 
-                // 3. Kutu çerçevesi (`border`) — Odaklı `<input>` ise CSS `:focus` veya canlı mavi halka çiz!
-                if is_focused_input {
-                    let ring = komut.focus_border_color.unwrap_or(anka_paint::RgbColor {
-                        r: 37,
-                        g: 99,
-                        b: 235,
-                    });
-                    (api.cairo_set_source_rgba)(
-                        cr,
-                        ring.r as c_double / 255.0,
-                        ring.g as c_double / 255.0,
-                        ring.b as c_double / 255.0,
-                        0.28,
-                    );
-                    (api.cairo_set_line_width)(cr, 5.0);
-                    cairo_draw_box_path(
-                        api,
-                        cr,
-                        draw_x - 5.5,
-                        draw_y - 3.5,
-                        box_w + 3.0,
-                        box_h + 3.0,
-                        komut.border_radius.saturating_add(2),
-                    );
-                    (api.cairo_stroke)(cr);
-
-                    (api.cairo_set_source_rgb)(
-                        cr,
-                        ring.r as c_double / 255.0,
-                        ring.g as c_double / 255.0,
-                        ring.b as c_double / 255.0,
-                    );
-                    (api.cairo_set_line_width)(cr, 2.0);
-                    cairo_draw_box_path(
-                        api,
-                        cr,
-                        draw_x - 4.0,
-                        draw_y - 2.0,
-                        box_w,
-                        box_h,
-                        komut.border_radius,
-                    );
-                    (api.cairo_stroke)(cr);
-                } else if let Some(border) = &komut.border_color
+                // 3. Kutu çerçevesi (`border`) + Odaklı `<input>` veya klavye `Tab` odak halkası çiz!
+                if !is_focused_input
+                    && let Some(border) = &komut.border_color
                     && komut.border_sides != 0
                 {
                     (api.cairo_set_source_rgb)(
@@ -3648,6 +3722,49 @@ unsafe extern "C" fn on_canvas_draw(
                             (api.cairo_fill)(cr);
                         }
                     }
+                }
+                if is_focused_input || is_focused_nav {
+                    let ring = komut.focus_border_color.unwrap_or(anka_paint::RgbColor {
+                        r: 37,
+                        g: 99,
+                        b: 235,
+                    });
+                    (api.cairo_set_source_rgba)(
+                        cr,
+                        ring.r as c_double / 255.0,
+                        ring.g as c_double / 255.0,
+                        ring.b as c_double / 255.0,
+                        0.28,
+                    );
+                    (api.cairo_set_line_width)(cr, 5.0);
+                    cairo_draw_box_path(
+                        api,
+                        cr,
+                        draw_x - 5.5,
+                        draw_y - 3.5,
+                        box_w + 3.0,
+                        box_h + 3.0,
+                        komut.border_radius.saturating_add(2),
+                    );
+                    (api.cairo_stroke)(cr);
+
+                    (api.cairo_set_source_rgb)(
+                        cr,
+                        ring.r as c_double / 255.0,
+                        ring.g as c_double / 255.0,
+                        ring.b as c_double / 255.0,
+                    );
+                    (api.cairo_set_line_width)(cr, 2.0);
+                    cairo_draw_box_path(
+                        api,
+                        cr,
+                        draw_x - 4.0,
+                        draw_y - 2.0,
+                        box_w,
+                        box_h,
+                        komut.border_radius,
+                    );
+                    (api.cairo_stroke)(cr);
                 }
 
                 // 3.5. `Ctrl+F` sayfa içi arama eşleşmesi vurgusu (aktif turuncu, diğerleri sarı)
@@ -3913,16 +4030,40 @@ unsafe extern "C" fn on_canvas_draw(
                                 if line_str.is_empty() {
                                     continue;
                                 }
-                                let c_line = to_cstr(line_str);
-                                (pango.pango_layout_set_text)(layout, c_line.as_ptr(), -1);
-
-                                let mut tw: c_int = 0;
-                                let mut th: c_int = 0;
-                                (pango.pango_layout_get_pixel_size)(layout, &mut tw, &mut th);
-
-                                let real_w = (tw as c_double)
-                                    .min((box_w - pad * 2.0).max(0.0))
-                                    .max(0.0);
+                                let ls_px = komut.letter_spacing as c_double;
+                                let (real_w, line_h) = if komut.letter_spacing == 0 {
+                                    let c_line = to_cstr(line_str);
+                                    (pango.pango_layout_set_text)(layout, c_line.as_ptr(), -1);
+                                    let mut tw: c_int = 0;
+                                    let mut th: c_int = 0;
+                                    (pango.pango_layout_get_pixel_size)(layout, &mut tw, &mut th);
+                                    (
+                                        (tw as c_double).min((box_w - pad * 2.0).max(0.0)).max(0.0),
+                                        (th as c_double).max(komut.font_size as c_double),
+                                    )
+                                } else {
+                                    let mut total_w = 0.0f64;
+                                    let mut max_h = komut.font_size as c_double;
+                                    let char_cnt = line_str.chars().count();
+                                    for (ci, ch) in line_str.chars().enumerate() {
+                                        let mut utf8_buf = [0u8; 4];
+                                        let s = ch.encode_utf8(&mut utf8_buf);
+                                        let c_ch = to_cstr(s);
+                                        (pango.pango_layout_set_text)(layout, c_ch.as_ptr(), -1);
+                                        let mut cw: c_int = 0;
+                                        let mut ch_px: c_int = 0;
+                                        (pango.pango_layout_get_pixel_size)(layout, &mut cw, &mut ch_px);
+                                        total_w += cw as c_double;
+                                        if ci + 1 < char_cnt {
+                                            total_w += ls_px;
+                                        }
+                                        max_h = max_h.max(ch_px as c_double);
+                                    }
+                                    (
+                                        total_w.min((box_w - pad * 2.0).max(0.0)).max(0.0),
+                                        max_h,
+                                    )
+                                };
                                 let text_x = if komut.is_multiline {
                                     draw_x + 4.0 + pad
                                 } else {
@@ -3937,10 +4078,25 @@ unsafe extern "C" fn on_canvas_draw(
                                     }
                                 };
 
-                                (api.cairo_move_to)(cr, text_x, top_y);
-                                (pango.pango_cairo_show_layout)(cr, layout);
+                                if komut.letter_spacing == 0 {
+                                    (api.cairo_move_to)(cr, text_x, top_y);
+                                    (pango.pango_cairo_show_layout)(cr, layout);
+                                } else {
+                                    let mut cur_x = text_x;
+                                    for ch in line_str.chars() {
+                                        let mut utf8_buf = [0u8; 4];
+                                        let s = ch.encode_utf8(&mut utf8_buf);
+                                        let c_ch = to_cstr(s);
+                                        (pango.pango_layout_set_text)(layout, c_ch.as_ptr(), -1);
+                                        let mut cw: c_int = 0;
+                                        let mut ch_px: c_int = 0;
+                                        (pango.pango_layout_get_pixel_size)(layout, &mut cw, &mut ch_px);
+                                        (api.cairo_move_to)(cr, cur_x, top_y);
+                                        (pango.pango_cairo_show_layout)(cr, layout);
+                                        cur_x += (cw as c_double) + ls_px;
+                                    }
+                                }
 
-                                let line_h = (th as c_double).max(komut.font_size as c_double);
                                 if has_underline && !komut.is_multiline {
                                     let underline_y = top_y + line_h - 1.0;
                                     (api.cairo_set_line_width)(cr, 1.0);
@@ -4009,8 +4165,11 @@ unsafe extern "C" fn on_canvas_draw(
                                 continue;
                             }
                             let c_line = to_cstr(line_str);
-                            let approx_text_w = ((line_str.chars().count() as c_double)
-                                * (komut.font_size as c_double * 0.56))
+                            let chars_len = line_str.chars().count();
+                            let approx_text_w = ((chars_len as c_double)
+                                * (komut.font_size as c_double * 0.56)
+                                + (chars_len.saturating_sub(1) as c_double)
+                                    * (komut.letter_spacing as c_double))
                                 .min(box_w - pad * 2.0)
                                 .max(0.0);
 
@@ -4028,8 +4187,22 @@ unsafe extern "C" fn on_canvas_draw(
                                 }
                             };
 
-                            (api.cairo_move_to)(cr, text_x, baseline_y);
-                            (api.cairo_show_text)(cr, c_line.as_ptr());
+                            if komut.letter_spacing == 0 {
+                                (api.cairo_move_to)(cr, text_x, baseline_y);
+                                (api.cairo_show_text)(cr, c_line.as_ptr());
+                            } else {
+                                let step_ch = (komut.font_size as c_double * 0.56)
+                                    + (komut.letter_spacing as c_double);
+                                let mut cur_x = text_x;
+                                for ch in line_str.chars() {
+                                    let mut utf8_buf = [0u8; 4];
+                                    let s = ch.encode_utf8(&mut utf8_buf);
+                                    let c_ch = to_cstr(s);
+                                    (api.cairo_move_to)(cr, cur_x, baseline_y);
+                                    (api.cairo_show_text)(cr, c_ch.as_ptr());
+                                    cur_x += step_ch.max(2.0);
+                                }
+                            }
 
                             if has_underline && !komut.is_multiline {
                                 (api.cairo_set_line_width)(cr, 1.0);

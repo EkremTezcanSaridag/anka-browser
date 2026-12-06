@@ -1,8 +1,11 @@
 // Anka Browser - Ağ Katmanı (HTTP ve TCP İstemcisi)
 
+use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 // Bir önceki modülde yazdığımız Url paketini buraya çağırıyoruz.
 // Böylece anka-net, anka-url'in parçaladığı adresleri anlayabilir.
@@ -144,9 +147,72 @@ pub fn fetch_request_with_headers(
     )
 }
 
+/// İndirme / kontrol destekli HTTP yanıt sonucu (`200`/`206` tamamlandı veya kullanıcı tarafından duraklatıldı).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadOutcome {
+    Complete(HttpResponse),
+    Paused { partial_body: Vec<u8> },
+}
+
 /// Akış sırasında indirme ilerlemesini (`(indirilen_bayt, Option<Content_Length>)`) raporlayarak HTTP/HTTPS isteği atar.
 #[allow(clippy::too_many_arguments)]
 pub fn fetch_request_with_progress(
+    url: &Url,
+    method: &str,
+    post_body: Option<&str>,
+    cookies: Option<&mut CookieJar>,
+    cookie_override: Option<&str>,
+    shield_enabled: bool,
+    extra_headers: &[(&str, &str)],
+    on_progress: Option<&dyn Fn(usize, Option<usize>)>,
+) -> Result<HttpResponse, NetError> {
+    match fetch_request_with_control(
+        url,
+        method,
+        post_body,
+        cookies,
+        cookie_override,
+        shield_enabled,
+        extra_headers,
+        on_progress,
+        None,
+    )? {
+        DownloadOutcome::Complete(resp) => Ok(resp),
+        DownloadOutcome::Paused { .. } => Err(NetError::InvalidResponse),
+    }
+}
+
+/// Akış sırasında `Range: bytes=<resume_from>-` kaldığı yerden devam ettirme ve iptal/duraklatma bayrağı destekler.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_download_with_resume(
+    url: &Url,
+    cookies: Option<&mut CookieJar>,
+    cookie_override: Option<&str>,
+    shield_enabled: bool,
+    resume_from: Option<usize>,
+    on_progress: Option<&dyn Fn(usize, Option<usize>)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<DownloadOutcome, NetError> {
+    let range_val = resume_from.filter(|&off| off > 0).map(|off| format!("bytes={off}-"));
+    let extra_headers: Vec<(&str, &str)> = match &range_val {
+        Some(v) => vec![("Range", v.as_str())],
+        None => Vec::new(),
+    };
+    fetch_request_with_control(
+        url,
+        "GET",
+        None,
+        cookies,
+        cookie_override,
+        shield_enabled,
+        &extra_headers,
+        on_progress,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_request_with_control(
     url: &Url,
     method: &str,
     post_body: Option<&str>,
@@ -155,13 +221,14 @@ pub fn fetch_request_with_progress(
     shield_enabled: bool,
     extra_headers: &[(&str, &str)],
     on_progress: Option<&dyn Fn(usize, Option<usize>)>,
-) -> Result<HttpResponse, NetError> {
+    cancel: Option<&AtomicBool>,
+) -> Result<DownloadOutcome, NetError> {
     if url.scheme == "file" {
         let resp = fetch_local_file(url)?;
         if let Some(cb) = on_progress {
             cb(resp.raw_body.len(), Some(resp.raw_body.len()));
         }
-        return Ok(resp);
+        return Ok(DownloadOutcome::Complete(resp));
     }
 
     const MAX_REDIRECTS: usize = 5;
@@ -194,7 +261,7 @@ pub fn fetch_request_with_progress(
             });
 
         // Protokole göre tek bir HTTP/1.1 veya HTTPS/TLS 1.3 isteği at:
-        let mut response = if current_url.scheme == "https" {
+        let outcome = if current_url.scheme == "https" {
             #[cfg(windows)]
             {
                 let resp = winhttp_tls::request_https_with_headers(
@@ -210,28 +277,35 @@ pub fn fetch_request_with_progress(
                 if let Some(jar) = cookies.as_deref_mut() {
                     jar.store_from_headers(&current_url, &resp.headers);
                 }
-                return Ok(resp);
+                return Ok(DownloadOutcome::Complete(resp));
             }
             #[cfg(not(windows))]
             {
-                linux_tls::request_https_once_with_progress(
+                linux_tls::request_https_once_with_control(
                     &current_url,
                     &current_method,
                     cookie_header.as_deref(),
                     current_body.as_deref(),
                     extra_headers,
                     on_progress,
+                    cancel,
                 )?
             }
         } else {
-            fetch_once_with_progress(
+            fetch_once_with_control(
                 &current_url,
                 &current_method,
                 cookie_header.as_deref(),
                 current_body.as_deref(),
                 extra_headers,
                 on_progress,
+                cancel,
             )?
+        };
+
+        let mut response = match outcome {
+            DownloadOutcome::Complete(resp) => resp,
+            paused @ DownloadOutcome::Paused { .. } => return Ok(paused),
         };
 
         if let Some(jar) = cookies.as_deref_mut() {
@@ -266,14 +340,15 @@ pub fn fetch_request_with_progress(
         }
 
         // Yönlendirme yoksa (örn: 200 OK veya 404), cevabı doğrudan teslim et!
-        return Ok(response);
+        return Ok(DownloadOutcome::Complete(response));
     }
 
     // 5 yönlendirmeyi aştıysak sonsuz döngüye girmemek için dur!
     Err(NetError::TooManyRedirects)
 }
 
-/// HTTP/1.1 istek metnine ek başlıklar (`If-None-Match`, `If-Modified-Since`) ekleyerek kurar.
+/// HTTP/1.1 istek metnine ek başlıklar (`If-None-Match`, `Range` vb.) ekleyerek kurar.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_http_request_with_headers(
     method: &str,
     url: &Url,
@@ -282,12 +357,32 @@ pub(crate) fn build_http_request_with_headers(
     accept_gzip: bool,
     extra_headers: &[(&str, &str)],
 ) -> String {
+    build_http_request_with_conn(
+        method,
+        url,
+        cookie_header,
+        post_body,
+        accept_gzip,
+        extra_headers,
+        false,
+    )
+}
+
+pub(crate) fn build_http_request_with_conn(
+    method: &str,
+    url: &Url,
+    cookie_header: Option<&str>,
+    post_body: Option<&str>,
+    accept_gzip: bool,
+    extra_headers: &[(&str, &str)],
+    keep_alive: bool,
+) -> String {
     let request_path = match &url.query {
         Some(q) => format!("{}?{}", url.path, q),
         None => url.path.clone(),
     };
     let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.5.0 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.5.1 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
         method, request_path, url.host
     );
     if accept_gzip {
@@ -310,7 +405,11 @@ pub(crate) fn build_http_request_with_headers(
         }
         req.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
-    req.push_str("Connection: close\r\n\r\n");
+    if keep_alive {
+        req.push_str("Connection: keep-alive\r\n\r\n");
+    } else {
+        req.push_str("Connection: close\r\n\r\n");
+    }
     if let Some(body) = post_body {
         req.push_str(body);
     }
@@ -341,8 +440,24 @@ fn fetch_local_file(url: &Url) -> Result<HttpResponse, NetError> {
     })
 }
 
-/// Verilen host/port için önce IPv4 adreslerini deneyerek zaman aşımlı TCP soketi açar.
-pub(crate) fn connect_tcp_with_timeout(host: &str, port: u16) -> std::io::Result<TcpStream> {
+const DNS_TTL: Duration = Duration::from_secs(60);
+const POOL_IDLE_TTL: Duration = Duration::from_secs(20);
+
+type DnsCacheMap = HashMap<(String, u16), (Instant, Vec<SocketAddr>)>;
+type HttpPoolMap = HashMap<(String, u16), Vec<(Instant, TcpStream)>>;
+
+static DNS_CACHE: OnceLock<Mutex<DnsCacheMap>> = OnceLock::new();
+static HTTP_POOL: OnceLock<Mutex<HttpPoolMap>> = OnceLock::new();
+
+fn resolve_addrs_cached(host: &str, port: u16, bypass_cache: bool) -> std::io::Result<Vec<SocketAddr>> {
+    let cache = DNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if !bypass_cache
+        && let Ok(guard) = cache.lock()
+        && let Some((ts, addrs)) = guard.get(&(host.to_string(), port))
+        && ts.elapsed() <= DNS_TTL
+    {
+        return Ok(addrs.clone());
+    }
     let mut addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
     if addrs.is_empty() {
         return Err(std::io::Error::new(
@@ -351,21 +466,149 @@ pub(crate) fn connect_tcp_with_timeout(host: &str, port: u16) -> std::io::Result
         ));
     }
     addrs.sort_by_key(|a| u8::from(!a.is_ipv4()));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 128 {
+            guard.clear();
+        }
+        guard.insert((host.to_string(), port), (Instant::now(), addrs.clone()));
+    }
+    Ok(addrs)
+}
+
+/// Verilen host/port için DNS önbelleğini de kullanarak önce IPv4 adreslerini deneyip zaman aşımlı TCP soketi açar.
+pub(crate) fn connect_tcp_with_timeout(host: &str, port: u16) -> std::io::Result<TcpStream> {
     let timeout = Duration::from_secs(6);
-    let mut last_err = None;
-    for addr in addrs {
-        match TcpStream::connect_timeout(&addr, timeout) {
-            Ok(stream) => {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
-                return Ok(stream);
+    for bypass in [false, true] {
+        let addrs = resolve_addrs_cached(host, port, bypass)?;
+        let mut last_err = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, timeout) {
+                Ok(stream) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
+                    return Ok(stream);
+                }
+                Err(e) => last_err = Some(e),
             }
-            Err(e) => last_err = Some(e),
+        }
+        if bypass {
+            return Err(last_err.unwrap_or_else(|| {
+                std::io::Error::new(ErrorKind::TimedOut, "TCP baglanti zaman asimi")
+            }));
         }
     }
-    Err(last_err.unwrap_or_else(|| {
-        std::io::Error::new(ErrorKind::TimedOut, "TCP baglanti zaman asimi")
-    }))
+    Err(std::io::Error::new(
+        ErrorKind::TimedOut,
+        "TCP baglanti zaman asimi",
+    ))
+}
+
+pub(crate) fn is_tcp_alive(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut probe = [0u8; 1];
+    let alive = matches!(stream.peek(&mut probe), Err(e) if e.kind() == ErrorKind::WouldBlock);
+    let _ = stream.set_nonblocking(false);
+    alive
+}
+
+fn take_pooled_http(host: &str, port: u16) -> Option<TcpStream> {
+    let pool = HTTP_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = pool.lock().ok()?;
+    let now = Instant::now();
+    let list = guard.get_mut(&(host.to_string(), port))?;
+    while let Some((ts, stream)) = list.pop() {
+        if now.duration_since(ts) <= POOL_IDLE_TTL && is_tcp_alive(&stream) {
+            return Some(stream);
+        }
+    }
+    None
+}
+
+fn put_pooled_http(host: &str, port: u16, stream: TcpStream) {
+    let pool = HTTP_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = pool.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    guard.retain(|_, v| {
+        v.retain(|(ts, _)| now.duration_since(*ts) <= POOL_IDLE_TTL);
+        !v.is_empty()
+    });
+    if guard.len() >= 24 {
+        return;
+    }
+    let list = guard.entry((host.to_string(), port)).or_default();
+    if list.len() < 6 {
+        list.push((now, stream));
+    }
+}
+
+pub(crate) fn should_keep_alive(raw: &[u8]) -> bool {
+    let Some(split_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let header_section = String::from_utf8_lossy(&raw[..split_pos]);
+    let mut lines = header_section.lines();
+    let Some(status_line) = lines.next() else {
+        return false;
+    };
+    let Some(status_code) = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+    else {
+        return false;
+    };
+
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("connection") && val.to_ascii_lowercase().contains("close")
+            {
+                return false;
+            }
+            if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if key.eq_ignore_ascii_case("content-length")
+                && let Ok(len) = val.parse::<usize>()
+            {
+                content_length = Some(len);
+            }
+        }
+    }
+
+    let body = &raw[split_pos + 4..];
+    if status_code == 204 || status_code == 304 {
+        return body.is_empty();
+    }
+    if is_chunked {
+        return body.ends_with(b"0\r\n\r\n") && is_chunked_body_complete(body);
+    }
+    if let Some(len) = content_length {
+        return body.len() == len;
+    }
+    false
+}
+
+pub(crate) fn extract_partial_body(raw: &[u8]) -> Vec<u8> {
+    let Some(split_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Vec::new();
+    };
+    let header_section = String::from_utf8_lossy(&raw[..split_pos]).to_ascii_lowercase();
+    if header_section.contains("transfer-encoding:") && header_section.contains("chunked") {
+        return Vec::new();
+    }
+    if header_section.contains("content-encoding:") && header_section.contains("gzip") {
+        return Vec::new();
+    }
+    raw[split_pos + 4..].to_vec()
 }
 
 pub(crate) fn extract_body_progress(raw: &[u8]) -> (usize, Option<usize>) {
@@ -388,36 +631,27 @@ pub(crate) fn extract_body_progress(raw: &[u8]) -> (usize, Option<usize>) {
     (got, content_len)
 }
 
-/// Verilen `Url` adresine TCP üzerinden tek bir HTTP/1.1 (`GET`/`POST`) isteği atar
-/// ve sunucudan dönen yanıtı `HttpResponse` paketi olarak döndürür.
-fn fetch_once_with_progress(
-    url: &Url,
-    method: &str,
-    cookie_header: Option<&str>,
-    post_body: Option<&str>,
-    extra_headers: &[(&str, &str)],
+fn exchange_http_once(
+    stream: &mut TcpStream,
+    req_bytes: &[u8],
     on_progress: Option<&dyn Fn(usize, Option<usize>)>,
-) -> Result<HttpResponse, NetError> {
-    if url.scheme != "http" {
-        return Err(NetError::UnsupportedScheme(url.scheme.clone()));
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    if cancel.is_some() {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(40)));
     }
-
-    let port = match url.effective_port() {
-        Some(p) => p,
-        None => return Err(NetError::MissingPort),
-    };
-
-    let mut stream = connect_tcp_with_timeout(url.host.as_str(), port)?;
-    let request =
-        build_http_request_with_headers(method, url, cookie_header, post_body, false, extra_headers);
-    stream.write_all(request.as_bytes())?;
-
+    stream.write_all(req_bytes)?;
     let mut raw_response = Vec::new();
     let mut buf = [0u8; 8192];
+    let mut last_activity = Instant::now();
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok((raw_response, true));
+        }
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                last_activity = Instant::now();
                 raw_response.extend_from_slice(&buf[..n]);
                 if let Some(cb) = on_progress {
                     let (got, tot) = extract_body_progress(&raw_response);
@@ -429,17 +663,85 @@ fn fetch_once_with_progress(
                     break;
                 }
             }
-            Err(e)
-                if !raw_response.is_empty()
-                    && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-            {
-                break;
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Ok((raw_response, true));
+                }
+                if cancel.is_some() && last_activity.elapsed() < Duration::from_secs(12) {
+                    continue;
+                }
+                if !raw_response.is_empty() {
+                    break;
+                }
+                return Err(e);
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((raw_response, false))
+}
+
+/// Verilen `Url` adresine TCP/Keep-Alive üzerinden HTTP/1.1 isteği atar ve `DownloadOutcome` döndürür.
+fn fetch_once_with_control(
+    url: &Url,
+    method: &str,
+    cookie_header: Option<&str>,
+    post_body: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    on_progress: Option<&dyn Fn(usize, Option<usize>)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<DownloadOutcome, NetError> {
+    if url.scheme != "http" {
+        return Err(NetError::UnsupportedScheme(url.scheme.clone()));
+    }
+
+    let port = match url.effective_port() {
+        Some(p) => p,
+        None => return Err(NetError::MissingPort),
+    };
+
+    let allow_keep_alive = method.eq_ignore_ascii_case("GET") && cancel.is_none();
+    let request = build_http_request_with_conn(
+        method,
+        url,
+        cookie_header,
+        post_body,
+        false,
+        extra_headers,
+        allow_keep_alive,
+    );
+
+    if allow_keep_alive
+        && let Some(mut pooled) = take_pooled_http(url.host.as_str(), port)
+        && let Ok((raw, cancelled)) =
+            exchange_http_once(&mut pooled, request.as_bytes(), on_progress, cancel)
+    {
+        if cancelled {
+            return Ok(DownloadOutcome::Paused {
+                partial_body: extract_partial_body(&raw),
+            });
+        }
+        if !raw.is_empty() && let Ok(resp) = parse_http_response_bytes(&raw) {
+            if should_keep_alive(&raw) {
+                put_pooled_http(url.host.as_str(), port, pooled);
+            }
+            return Ok(DownloadOutcome::Complete(resp));
         }
     }
 
-    parse_http_response_bytes(&raw_response)
+    let mut stream = connect_tcp_with_timeout(url.host.as_str(), port)?;
+    let (raw_response, cancelled) =
+        exchange_http_once(&mut stream, request.as_bytes(), on_progress, cancel)?;
+    if cancelled {
+        return Ok(DownloadOutcome::Paused {
+            partial_body: extract_partial_body(&raw_response),
+        });
+    }
+    let resp = parse_http_response_bytes(&raw_response)?;
+    if allow_keep_alive && should_keep_alive(&raw_response) {
+        put_pooled_http(url.host.as_str(), port, stream);
+    }
+    Ok(DownloadOutcome::Complete(resp))
 }
 
 /// Sunucu `Connection: keep-alive` soketini kapatmayı bekletse bile `Content-Length` veya
@@ -492,11 +794,13 @@ pub(crate) fn is_http_response_complete(raw: &[u8]) -> bool {
     false
 }
 
-/// `Cache-Control` başlıklarından `(no_store, fresh_max_age_secs)` bilgisini ayrıştırır.
-fn parse_cache_control(resp: &HttpResponse) -> (bool, Option<u64>) {
+/// `Cache-Control` başlıklarından `(no_store, fresh_max_age_secs, stale_while_revalidate_secs)` bilgisini ayrıştırır.
+fn parse_cache_control(resp: &HttpResponse) -> (bool, Option<u64>, Option<u64>) {
     let mut no_store = false;
     let mut must_revalidate = false;
     let mut max_age: Option<u64> = None;
+    let mut zero_max_age = false;
+    let mut swr: Option<u64> = None;
 
     for (k, v) in &resp.headers {
         if !k.eq_ignore_ascii_case("cache-control") {
@@ -512,37 +816,50 @@ fn parse_cache_control(resp: &HttpResponse) -> (bool, Option<u64>) {
                 let cleaned = val.trim().trim_matches('"').trim_matches('\'');
                 if let Ok(secs) = cleaned.parse::<u64>() {
                     if secs == 0 {
-                        must_revalidate = true;
+                        zero_max_age = true;
                     } else {
                         max_age = Some(secs.min(31_536_000));
                     }
+                }
+            } else if let Some(val) = d.strip_prefix("stale-while-revalidate=") {
+                let cleaned = val.trim().trim_matches('"').trim_matches('\'');
+                if let Ok(secs) = cleaned.parse::<u64>()
+                    && secs > 0
+                {
+                    swr = Some(secs.min(31_536_000));
                 }
             }
         }
     }
 
     if no_store {
-        return (true, None);
+        return (true, None, None);
     }
-    if must_revalidate {
-        return (false, None);
+    if must_revalidate || (zero_max_age && swr.is_none()) {
+        return (false, None, None);
     }
-    (false, max_age)
+    if zero_max_age && swr.is_some() {
+        return (false, Some(0), swr);
+    }
+    (false, max_age, swr)
 }
 
-/// Önbelleğe alınmış bir HTTP yanıtı (`ETag`, `Last-Modified` ve/veya `Cache-Control: max-age` tazelik süresiyle).
+/// Önbelleğe alınmış bir HTTP yanıtı (`ETag`, `Last-Modified`, `max-age` ve `stale-while-revalidate`).
 #[derive(Debug, Clone)]
 pub struct CachedEntry {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub expires_at: Option<std::time::Instant>,
+    pub stale_until: Option<std::time::Instant>,
     pub response: HttpResponse,
 }
 
-/// Tarayıcı sekmesi/işçisi için bellek içi HTTP önbelleği (`max-age` 0-RTT tazelik + `304 Not Modified`).
+/// Tarayıcı sekmesi/işçisi için bellek içi HTTP önbelleği (`max-age` + `stale-while-revalidate` + `304`).
 #[derive(Debug, Default, Clone)]
 pub struct HttpCache {
     entries: std::collections::HashMap<String, CachedEntry>,
+    swr_updates: Arc<Mutex<HashMap<String, CachedEntry>>>,
+    swr_inflight: Arc<Mutex<HashSet<String>>>,
     pub hits: u64,
     pub misses: u64,
 }
@@ -552,24 +869,138 @@ impl HttpCache {
         Self::default()
     }
 
-    /// URL önbellekteyse ve `Cache-Control: max-age` süresi henüz dolmadıysa ağ isteği atmadan doğrudan kopya döndürür.
-    pub fn fresh_entry(&mut self, url: &str) -> Option<HttpResponse> {
-        let expired_or_missing = match self.entries.get(url) {
-            Some(entry) => match entry.expires_at {
-                Some(exp) if std::time::Instant::now() < exp => {
+    fn drain_swr_updates(&mut self) {
+        let pending: Vec<(String, CachedEntry)> = {
+            let Ok(mut guard) = self.swr_updates.lock() else {
+                return;
+            };
+            guard.drain().collect()
+        };
+        for (k, entry) in pending {
+            self.entries.insert(k, entry);
+        }
+    }
+
+    fn build_cached_entry(
+        etag: Option<String>,
+        last_modified: Option<String>,
+        max_age: Option<u64>,
+        swr: Option<u64>,
+        response: HttpResponse,
+    ) -> CachedEntry {
+        let now = std::time::Instant::now();
+        let expires_at = max_age.map(|secs| now + std::time::Duration::from_secs(secs));
+        let stale_until = match (expires_at, swr) {
+            (Some(exp), Some(s)) => Some(exp + std::time::Duration::from_secs(s)),
+            (None, Some(s)) => Some(now + std::time::Duration::from_secs(s)),
+            _ => None,
+        };
+        CachedEntry {
+            etag,
+            last_modified,
+            expires_at,
+            stale_until,
+            response,
+        }
+    }
+
+    /// URL önbellekteyse ve taze (`max-age`) ya da `stale-while-revalidate` penceresindeyse yanıt döndürür;
+    /// dönen ikinci bool değeri arka planda tazeleme gerektiğini belirtir.
+    fn fresh_or_stale_entry(&mut self, url: &str) -> Option<(HttpResponse, bool)> {
+        self.drain_swr_updates();
+        let now = std::time::Instant::now();
+        let state = match self.entries.get(url) {
+            Some(entry) => {
+                if entry.expires_at.is_some_and(|exp| now < exp) {
                     self.hits += 1;
-                    return Some(entry.response.clone());
+                    return Some((entry.response.clone(), false));
                 }
-                _ => false,
-            },
+                if entry.stale_until.is_some_and(|stale| now < stale) {
+                    self.hits += 1;
+                    return Some((entry.response.clone(), true));
+                }
+                false
+            }
             None => true,
         };
-        if !expired_or_missing
+        if !state
             && let Some(entry) = self.entries.get_mut(url)
         {
             entry.expires_at = None;
+            entry.stale_until = None;
         }
         None
+    }
+
+    /// URL önbellekteyse ve `Cache-Control: max-age` süresi henüz dolmadıysa ağ isteği atmadan doğrudan kopya döndürür.
+    pub fn fresh_entry(&mut self, url: &str) -> Option<HttpResponse> {
+        self.fresh_or_stale_entry(url).map(|(resp, _)| resp)
+    }
+
+    fn spawn_swr_revalidate(&self, url: &Url, key: &str, cookie_override: Option<&str>, shield_enabled: bool) {
+        if let Ok(mut inflight) = self.swr_inflight.lock()
+            && !inflight.insert(key.to_string())
+        {
+            return;
+        }
+        let cond = self.conditional_headers(key);
+        let url_owned = url.clone();
+        let key_owned = key.to_string();
+        let cookie_owned = cookie_override.map(str::to_string);
+        let updates = Arc::clone(&self.swr_updates);
+        let inflight = Arc::clone(&self.swr_inflight);
+        let existing_entry = self.entries.get(key).cloned();
+
+        std::thread::spawn(move || {
+            let cond_refs: Vec<(&str, &str)> = cond.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            if let Ok(resp) = fetch_request_with_headers(
+                &url_owned,
+                "GET",
+                None,
+                None,
+                cookie_owned.as_deref(),
+                shield_enabled,
+                &cond_refs,
+            ) {
+                let (no_store, max_age, swr) = parse_cache_control(&resp);
+                if !no_store {
+                    let entry = if resp.status_code == 304 {
+                        existing_entry.map(|mut prev| {
+                            let fresh_tmp = Self::build_cached_entry(
+                                resp.get_header("etag").map(str::to_string).or(prev.etag.clone()),
+                                resp.get_header("last-modified").map(str::to_string).or(prev.last_modified.clone()),
+                                max_age,
+                                swr,
+                                prev.response.clone(),
+                            );
+                            prev.etag = fresh_tmp.etag;
+                            prev.last_modified = fresh_tmp.last_modified;
+                            prev.expires_at = fresh_tmp.expires_at;
+                            prev.stale_until = fresh_tmp.stale_until;
+                            prev
+                        })
+                    } else if (200..=299).contains(&resp.status_code) {
+                        Some(Self::build_cached_entry(
+                            resp.get_header("etag").map(str::to_string),
+                            resp.get_header("last-modified").map(str::to_string),
+                            max_age,
+                            swr,
+                            resp,
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(new_entry) = entry
+                        && let Ok(mut u) = updates.lock()
+                    {
+                        u.insert(key_owned.clone(), new_entry);
+                    }
+                }
+            }
+            if let Ok(mut inf) = inflight.lock() {
+                inf.remove(&key_owned);
+            }
+        });
     }
 
     /// URL önbellekteyse sunucuya gönderilecek doğrulama başlıklarını (`If-None-Match`, `If-Modified-Since`) döndürür.
@@ -587,7 +1018,7 @@ impl HttpCache {
     }
 
     /// Gelen HTTP yanıtı `304 Not Modified` ise önbellekteki gövdeyi `(response, true)` olarak iade eder;
-    /// değilse (`2xx` + `ETag`/`Last-Modified` veya `max-age > 0`) önbelleğe alır ve `(response, false)` döndürür.
+    /// değilse (`2xx` + `ETag`/`Last-Modified`/`max-age`/`stale-while-revalidate`) önbelleğe alır.
     pub fn resolve_or_store(
         &mut self,
         url: &str,
@@ -598,7 +1029,7 @@ impl HttpCache {
             return (response, false);
         }
 
-        let (no_store, max_age) = parse_cache_control(&response);
+        let (no_store, max_age, swr) = parse_cache_control(&response);
 
         if response.status_code == 304
             && let Some(cached) = self.entries.get_mut(url)
@@ -608,16 +1039,14 @@ impl HttpCache {
                 self.misses += 1;
                 return (response, false);
             }
-            if let Some(new_etag) = response.get_header("etag") {
-                cached.etag = Some(new_etag.to_string());
-            }
-            if let Some(new_lm) = response.get_header("last-modified") {
-                cached.last_modified = Some(new_lm.to_string());
-            }
-            if let Some(secs) = max_age {
-                cached.expires_at =
-                    Some(std::time::Instant::now() + std::time::Duration::from_secs(secs));
-            }
+            let updated = Self::build_cached_entry(
+                response.get_header("etag").map(str::to_string).or(cached.etag.clone()),
+                response.get_header("last-modified").map(str::to_string).or(cached.last_modified.clone()),
+                max_age,
+                swr,
+                cached.response.clone(),
+            );
+            *cached = updated;
             self.hits += 1;
             return (cached.response.clone(), true);
         }
@@ -631,18 +1060,13 @@ impl HttpCache {
         if (200..=299).contains(&response.status_code) {
             let etag = response.get_header("etag").map(str::to_string);
             let last_modified = response.get_header("last-modified").map(str::to_string);
-            let expires_at =
-                max_age.map(|secs| std::time::Instant::now() + std::time::Duration::from_secs(secs));
-            if etag.is_some() || last_modified.is_some() || expires_at.is_some() {
-                self.entries.insert(
-                    url.to_string(),
-                    CachedEntry {
-                        etag,
-                        last_modified,
-                        expires_at,
-                        response: response.clone(),
-                    },
-                );
+            let entry = Self::build_cached_entry(etag, last_modified, max_age, swr, response.clone());
+            if entry.etag.is_some()
+                || entry.last_modified.is_some()
+                || entry.expires_at.is_some()
+                || entry.stale_until.is_some()
+            {
+                self.entries.insert(url.to_string(), entry);
             }
         }
         (response, false)
@@ -662,6 +1086,9 @@ impl HttpCache {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        if let Ok(mut guard) = self.swr_updates.lock() {
+            guard.clear();
+        }
     }
 }
 
@@ -677,7 +1104,7 @@ fn cache_key(url: &Url) -> String {
     )
 }
 
-/// `HttpCache` tazelik (`max-age`) + doğrulama (`If-None-Match` -> `304 Not Modified`) desteğiyle HTTP/HTTPS isteği atar.
+/// `HttpCache` tazelik (`max-age`, `stale-while-revalidate`) + doğrulama (`If-None-Match` -> `304`) desteğiyle istek atar.
 /// Dönüş değeri: `(HttpResponse, from_cache_bool)`.
 pub fn fetch_with_cache(
     cache: &mut HttpCache,
@@ -690,9 +1117,12 @@ pub fn fetch_with_cache(
 ) -> Result<(HttpResponse, bool), NetError> {
     let url_str = cache_key(url);
     if method.eq_ignore_ascii_case("GET")
-        && let Some(fresh) = cache.fresh_entry(&url_str)
+        && let Some((cached_resp, needs_revalidate)) = cache.fresh_or_stale_entry(&url_str)
     {
-        return Ok((fresh, true));
+        if needs_revalidate {
+            cache.spawn_swr_revalidate(url, &url_str, cookie_override, shield_enabled);
+        }
+        return Ok((cached_resp, true));
     }
     let cond_owned = if method.eq_ignore_ascii_case("GET") {
         cache.conditional_headers(&url_str)
@@ -1214,5 +1644,147 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 3);
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn test_v051_keep_alive_swr_ve_range_indirme() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        // 1. Tek TCP soketi üzerinden 3 ardışık HTTP/1.1 Keep-Alive GET isteği
+        let ka_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ka_port = ka_listener.local_addr().unwrap().port();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_srv = Arc::clone(&accept_count);
+        let ka_srv = std::thread::spawn(move || {
+            let (mut stream, _) = ka_listener.accept().unwrap();
+            accept_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            for idx in 1..=3 {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                let body = format!("Yanit-{idx}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        for idx in 1..=3 {
+            let u = Url::parse(&format!("http://127.0.0.1:{ka_port}/p{idx}")).unwrap();
+            let r = fetch(&u).unwrap();
+            assert_eq!(r.body, format!("Yanit-{idx}"));
+        }
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            1,
+            "Uc ardisik GET tek keep-alive soketini yeniden kullanmaliydi"
+        );
+        ka_srv.join().unwrap();
+
+        // 2. Cache-Control: max-age=0, stale-while-revalidate=30 -> 0-RTT bayat yanıt + arka plan yenileme
+        let swr_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let swr_port = swr_listener.local_addr().unwrap().port();
+        let swr_srv = std::thread::spawn(move || {
+            for step in 0..2 {
+                let (mut s, _) = swr_listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let body = if step == 0 { "SwrV1" } else { "SwrV2" };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nCache-Control: max-age=0, stale-while-revalidate=30\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let swr_url = Url::parse(&format!("http://127.0.0.1:{swr_port}/swr")).unwrap();
+        let mut cache = HttpCache::new();
+        let (s1, h1) = fetch_with_cache(&mut cache, &swr_url, "GET", None, None, None, false).unwrap();
+        assert!(!h1);
+        assert_eq!(s1.body, "SwrV1");
+        let (s2, h2) = fetch_with_cache(&mut cache, &swr_url, "GET", None, None, None, false).unwrap();
+        assert!(h2, "SWR penceresinde ikinci istek aninda 0-RTT donmeli");
+        assert_eq!(s2.body, "SwrV1");
+        let mut updated = false;
+        for _ in 0..30 {
+            if let Some((s3, _)) = cache.fresh_or_stale_entry(&cache_key(&swr_url))
+                && s3.body == "SwrV2"
+            {
+                updated = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(updated, "Arka plan SWR tazelemesi SwrV2'yi yazmaliydi");
+        swr_srv.join().unwrap();
+
+        // 3. HTTP Range: bytes=5- (206 Partial Content) + cancel bayrağı ile kısmi duraklatma
+        let rng_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rng_port = rng_listener.local_addr().unwrap().port();
+        let rng_srv = std::thread::spawn(move || {
+            for step in 0..2 {
+                let (mut s, _) = rng_listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if step == 0 {
+                    assert!(req.contains("Range: bytes=5-"));
+                    let resp = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-9/10\r\nContent-Length: 5\r\nConnection: close\r\n\r\n56789";
+                    let _ = s.write_all(resp.as_bytes());
+                } else {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nABCD";
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.flush();
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        });
+        let rng_url = Url::parse(&format!("http://127.0.0.1:{rng_port}/part.bin")).unwrap();
+        let res_206 = fetch_download_with_resume(&rng_url, None, None, false, Some(5), None, None).unwrap();
+        match res_206 {
+            DownloadOutcome::Complete(resp) => {
+                assert_eq!(resp.status_code, 206);
+                assert_eq!(resp.raw_body, b"56789");
+            }
+            _ => panic!("206 tamamlamaliydi"),
+        }
+
+        let cancel = AtomicBool::new(false);
+        let cancel_trigger = &cancel;
+        let on_prog = |got: usize, _: Option<usize>| {
+            if got >= 4 {
+                cancel_trigger.store(true, Ordering::Relaxed);
+            }
+        };
+        let paused = fetch_download_with_resume(
+            &rng_url,
+            None,
+            None,
+            false,
+            None,
+            Some(&on_prog),
+            Some(&cancel),
+        )
+        .unwrap();
+        match paused {
+            DownloadOutcome::Paused { partial_body } => {
+                assert_eq!(partial_body, b"ABCD");
+            }
+            _ => panic!("Cancel bayragi ile Paused donmeliydi"),
+        }
+        rng_srv.join().unwrap();
     }
 }

@@ -251,7 +251,7 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             ("0".to_string(), String::new())
         };
         out.push_str(&format!(
-            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             cmd.x,
             cmd.y,
             cmd.width,
@@ -314,6 +314,7 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
                 |(x0, y0, x1, y1)| format!("{x0},{y0},{x1},{y1}")
             ),
             cmd.rotate_mdeg,
+            cmd.letter_spacing,
         ));
     }
     for cookie in &snap.set_cookies {
@@ -500,6 +501,7 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
                 Some((parts.next()?, parts.next()?, parts.next()?, parts.next()?))
             }),
             rotate_mdeg: p.get(55).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0),
+            letter_spacing: p.get(56).and_then(|s| s.parse::<i16>().ok()).unwrap_or(0),
         });
     }
 
@@ -1518,7 +1520,7 @@ mod tests {
         let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
 
         assert!(dec.display_list.iter().any(|c| {
-            c.text.contains("Telek v0.5.0")
+            c.text.contains("Telek v0.5.1")
                 && c.text.contains("JS Dizi+Dongu+JSON")
                 && c.text.contains("CSS Tablo+SVG Path")
         }));
@@ -1839,7 +1841,7 @@ mod tests {
         let snap2 = worker.process_request_line(&ctl_req).unwrap();
         assert!(snap2.display_list.iter().any(|c| c.text == "Acilan Detay"));
 
-        let clip_html = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><head><style>.k{overflow:hidden;max-height:40px;}.rot{transform:rotate(-15deg);}</style></head><body><div class=\"k\"><p>KlipMetin</p></div><div class=\"rot\">Donen</div></body></html>";
+        let clip_html = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><head><style>.k{overflow:hidden;max-height:40px;}.rot{transform:rotate(-15deg);}.ls{letter-spacing:2px;}</style></head><body><div class=\"k\"><p>KlipMetin</p></div><div class=\"rot\">Donen</div><p class=\"ls\">Aralikli</p></body></html>";
         let clip_req = format!(
             "LOAD_HTML\t900\t1\t{}\t{}\n",
             encode_hex(b"http://test.local/clip"),
@@ -1856,6 +1858,11 @@ mod tests {
             dec3.display_list
                 .iter()
                 .any(|c| c.text == "Donen" && c.rotate_mdeg == -15_000)
+        );
+        assert!(
+            dec3.display_list
+                .iter()
+                .any(|c| c.text == "Aralikli" && c.letter_spacing == 2)
         );
     }
 }

@@ -10,7 +10,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use crate::browser_state::{BrowserState, ClickAction};
+use crate::browser_state::{BrowserState, ClickAction, CursorKind};
 
 type HWND = *mut c_void;
 type HINSTANCE = *mut c_void;
@@ -61,6 +61,7 @@ const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
+const WM_MBUTTONUP: u32 = 0x0208;
 const MK_LBUTTON: usize = 0x0001;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_CONTEXTMENU: u32 = 0x007B;
@@ -79,6 +80,7 @@ const VK_SHIFT: i32 = 0x10;
 const VK_CONTROL: i32 = 0x11;
 const VK_MENU: i32 = 0x12;
 const VK_ESCAPE: usize = 0x1B;
+const VK_SPACE: usize = 0x20;
 const VK_PRIOR: usize = 0x21;
 const VK_NEXT: usize = 0x22;
 const VK_END: usize = 0x23;
@@ -101,6 +103,7 @@ const PS_SOLID: i32 = 0;
 const NULL_BRUSH: i32 = 5;
 const NULL_PEN: i32 = 8;
 const IDC_ARROW: *const u16 = 32512 as *const u16;
+const IDC_IBEAM: *const u16 = 32513 as *const u16;
 const IDC_HAND: *const u16 = 32649 as *const u16;
 const TRANSPARENT: i32 = 1;
 const FW_NORMAL: i32 = 400;
@@ -377,6 +380,7 @@ unsafe extern "system" {
     fn SetBkMode(hdc: HDC, mode: i32) -> i32;
     fn SetBkColor(hdc: HDC, color: u32) -> u32;
     fn SetTextColor(hdc: HDC, color: u32) -> u32;
+    fn SetTextCharacterExtra(hdc: HDC, extra: i32) -> i32;
     fn TextOutW(hdc: HDC, x: i32, y: i32, lpString: *const u16, c: i32) -> i32;
     fn SaveDC(hdc: HDC) -> i32;
     fn RestoreDC(hdc: HDC, nSavedDC: i32) -> i32;
@@ -1459,6 +1463,32 @@ fn win32_sayfa_eylemi_uygula(hwnd: HWND, action: ClickAction) {
     }
 }
 
+fn win32_open_link_new_tab_at(hwnd: HWND, click_x: i32, click_y: i32) -> bool {
+    if let Ok(mut guard) = DURUM.lock()
+        && let Some(st) = guard.as_mut()
+    {
+        let top_y = top_canvas_offset(st);
+        if click_y < top_y {
+            return false;
+        }
+        let cy = click_y - top_y;
+        let opened = if st.state.tabs.len() < MAX_TAB_SLOTS {
+            st.state.open_link_in_new_tab_at(click_x, cy)
+        } else if let Some(url) = st.state.link_url_at(click_x, cy) {
+            let _ = st.state.start_navigate_async(&url, None, true);
+            true
+        } else {
+            false
+        };
+        if opened {
+            pencereyi_yenile(hwnd, st);
+        }
+        opened
+    } else {
+        false
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2504,7 +2534,7 @@ unsafe extern "system" fn wnd_proc(
                     return 0;
                 }
             }
-            let (link_var_mi, hover_changed) = {
+            let (cursor_kind, hover_changed) = {
                 if let Ok(mut g) = DURUM.lock()
                     && let Some(st) = g.as_mut()
                 {
@@ -2512,19 +2542,23 @@ unsafe extern "system" fn wnd_proc(
                     if mouse_y >= top_y {
                         let cy = mouse_y - top_y;
                         (
-                            st.state.is_interactive_at(mouse_x, cy),
+                            st.state.cursor_kind_at(mouse_x, cy),
                             st.state.update_hover(mouse_x, cy),
                         )
                     } else {
-                        (false, false)
+                        (CursorKind::Default, false)
                     }
                 } else {
-                    (false, false)
+                    (CursorKind::Default, false)
                 }
             };
 
             unsafe {
-                let cursor = if link_var_mi { IDC_HAND } else { IDC_ARROW };
+                let cursor = match cursor_kind {
+                    CursorKind::Default => IDC_ARROW,
+                    CursorKind::Pointer => IDC_HAND,
+                    CursorKind::Text => IDC_IBEAM,
+                };
                 SetCursor(LoadCursorW(null_mut(), cursor));
                 if hover_changed {
                     InvalidateRect(hwnd, null(), 0);
@@ -2536,6 +2570,13 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let click_x = (lparam & 0xFFFF) as i16 as i32;
             let click_y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let ctrl = unsafe { (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0 };
+            if ctrl && win32_open_link_new_tab_at(hwnd, click_x, click_y) {
+                unsafe {
+                    SetFocus(hwnd);
+                }
+                return 0;
+            }
             let mut sb_rc = RECT { left: 0, top: 0, right: 900, bottom: 600 };
             unsafe {
                 GetClientRect(hwnd, &mut sb_rc);
@@ -2676,6 +2717,16 @@ unsafe extern "system" fn wnd_proc(
                 unsafe {
                     InvalidateRect(hwnd, null(), 0);
                 }
+            }
+            0
+        }
+
+        WM_MBUTTONUP => {
+            let click_x = (lparam & 0xFFFF) as i16 as i32;
+            let click_y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            win32_open_link_new_tab_at(hwnd, click_x, click_y);
+            unsafe {
+                SetFocus(hwnd);
             }
             0
         }
@@ -3067,6 +3118,9 @@ unsafe extern "system" fn wnd_proc(
                         let is_hovered = st.state.is_cmd_hovered(cmd_idx);
                         let is_focused_input = komut.input_name.is_some()
                             && st.state.focused_input() == komut.input_name.as_deref();
+                        let is_focused_nav =
+                            !is_focused_input && st.state.focused_nav_cmd() == Some(cmd_idx);
+                        let is_focused_any = is_focused_input || is_focused_nav;
                         let eff_fg = if is_hovered {
                             komut.hover_color.unwrap_or(komut.color)
                         } else {
@@ -3506,7 +3560,7 @@ unsafe extern "system" fn wnd_proc(
                                     )
                                 })
                                 .unwrap_or_else(|| rgb(147, 197, 253));
-                            if is_focused_input {
+                            if is_focused_any {
                                 let halo_rect = RECT {
                                     left: box_rect.left - 2,
                                     top: box_rect.top - 2,
@@ -3535,17 +3589,17 @@ unsafe extern "system" fn wnd_proc(
                                     DeleteObject(halo_brush as HGDIOBJ);
                                 }
                             }
-                            if is_focused_input
+                            if is_focused_any
                                 || (komut.border_color.is_some() && komut.border_sides != 0)
                             {
-                                let (border_c, pen_w) = if is_focused_input {
+                                let (border_c, pen_w) = if is_focused_any {
                                     (focus_ring, 2)
                                 } else if let Some(b) = &komut.border_color {
                                     (rgb(b.r, b.g, b.b), 1)
                                 } else {
                                     (0, 1)
                                 };
-                                let eff_sides = if is_focused_input { 15 } else { komut.border_sides };
+                                let eff_sides = if is_focused_any { 15 } else { komut.border_sides };
                                 if eff_sides == 15 {
                                     if rad_dia > 0 {
                                         let pen = CreatePen(PS_SOLID, pen_w, border_c);
@@ -3784,6 +3838,14 @@ unsafe extern "system" fn wnd_proc(
                                     None
                                 };
                                 SetTextColor(hdc, rgb(text_color.r, text_color.g, text_color.b));
+                                let prev_char_extra = if komut.letter_spacing != 0 {
+                                    Some(SetTextCharacterExtra(
+                                        hdc,
+                                        scale_px(komut.letter_spacing as i32, zoom),
+                                    ))
+                                } else {
+                                    None
+                                };
                                 let pad = scale_px(komut.padding as i32, zoom);
                                 let box_w = (box_rect.right - box_rect.left).max(1);
                                 if komut.is_multiline {
@@ -3817,8 +3879,10 @@ unsafe extern "system" fn wnd_proc(
                                     }
                                 } else {
                                     let wide_render = to_wide(&render_text);
-                                    let approx_text_w = (render_text.chars().count() as i32)
-                                        * ((font_px * 56) / 100);
+                                    let ch_count = render_text.chars().count() as i32;
+                                    let approx_text_w = (ch_count * ((font_px * 56) / 100))
+                                        + ((ch_count - 1).max(0)
+                                            * scale_px(komut.letter_spacing as i32, zoom));
                                     let text_x = match komut.text_align.as_str() {
                                         "center" => {
                                             box_rect.left + ((box_w - approx_text_w) / 2).max(pad)
@@ -3835,6 +3899,9 @@ unsafe extern "system" fn wnd_proc(
                                         wide_render.as_ptr(),
                                         (wide_render.len() - 1) as i32,
                                     );
+                                }
+                                if let Some(prev_ex) = prev_char_extra {
+                                    SetTextCharacterExtra(hdc, prev_ex);
                                 }
                                 if let Some(dc_id) = clip_saved {
                                     RestoreDC(hdc, dc_id);
@@ -4172,20 +4239,21 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
             if msg.message == WM_KEYDOWN {
                 let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
                 let shift = (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
-                let (input_focused, find_open, find_edit_hwnd, url_edit_hwnd) = DURUM
+                let (input_focused, nav_focused, find_open, find_edit_hwnd, url_edit_hwnd) = DURUM
                     .lock()
                     .ok()
                     .and_then(|g| {
                         g.as_ref().map(|s| {
                             (
                                 s.state.focused_input().is_some(),
+                                s.state.focused_nav_cmd().is_some(),
                                 s.state.is_find_open(),
                                 s.find_edit as HWND,
                                 s.url_edit as HWND,
                             )
                         })
                     })
-                    .unwrap_or((false, false, null_mut(), null_mut()));
+                    .unwrap_or((false, false, false, null_mut(), null_mut()));
 
                 if msg.hwnd == url_edit_hwnd && msg.wParam == VK_RETURN {
                     SendMessageW(hwnd, WM_COMMAND, ID_BTN_GO, 0);
@@ -4244,29 +4312,65 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                         InvalidateRect(hwnd, null(), 1);
                     }
                     continue;
-                } else if input_focused
+                } else if !ctrl
                     && msg.hwnd != url_edit_hwnd
                     && msg.hwnd != find_edit_hwnd
                     && msg.wParam == VK_TAB
                 {
+                    let mut rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 900,
+                        bottom: 600,
+                    };
+                    GetClientRect(hwnd, &mut rc);
                     if let Ok(mut guard) = DURUM.lock()
                         && let Some(st) = guard.as_mut()
-                        && st.state.focus_next_input(shift)
+                        && st.state.focus_next_interactive(shift)
                     {
+                        let visible_h =
+                            (rc.bottom - top_canvas_offset(st) - STATUS_HEIGHT).max(200);
+                        let zoom_vh = ((visible_h * 100) / st.state.zoom_percent().max(50) as i32)
+                            .max(200);
+                        st.state.ensure_focused_visible(zoom_vh);
                         SetFocus(hwnd);
                         InvalidateRect(hwnd, null(), 1);
                         continue;
                     }
-                } else if input_focused
+                } else if (input_focused || nav_focused)
                     && msg.hwnd != url_edit_hwnd
                     && msg.hwnd != find_edit_hwnd
                     && msg.wParam == VK_ESCAPE
                 {
                     if let Ok(mut guard) = DURUM.lock()
                         && let Some(st) = guard.as_mut()
-                        && st.state.blur_input()
+                        && st.state.blur_focus()
                     {
                         InvalidateRect(hwnd, null(), 1);
+                        continue;
+                    }
+                } else if !input_focused
+                    && nav_focused
+                    && !ctrl
+                    && msg.hwnd != url_edit_hwnd
+                    && msg.hwnd != find_edit_hwnd
+                    && (msg.wParam == VK_RETURN || msg.wParam == VK_SPACE)
+                {
+                    let act = DURUM
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| {
+                            g.as_mut().map(|st| {
+                                let res = st.state.activate_focused_interactive();
+                                if res == ClickAction::Redraw {
+                                    pencereyi_yenile(hwnd, st);
+                                }
+                                res
+                            })
+                        })
+                        .unwrap_or(ClickAction::None);
+                    if act != ClickAction::None {
+                        win32_sayfa_eylemi_uygula(hwnd, act);
                         continue;
                     }
                 } else if input_focused
