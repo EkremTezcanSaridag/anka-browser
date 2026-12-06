@@ -25,6 +25,8 @@ pub enum JsValue {
         status_text: String,
         ok: bool,
     },
+    /// `fetch(...)` veya `Promise.resolve(...)` / `Promise.all(...)` sonucu oluşan asenkron söz nesnesi!
+    Promise(u64),
     Undefined,
 }
 
@@ -50,6 +52,7 @@ impl JsValue {
             JsValue::Object(_) => "[object Object]".to_string(),
             JsValue::ElementRef(id) => format!("[Element #{id}]"),
             JsValue::FetchResponse { body, .. } => body.clone(),
+            JsValue::Promise(_) => "[object Promise]".to_string(),
             JsValue::Undefined => "undefined".to_string(),
         }
     }
@@ -63,7 +66,8 @@ impl JsValue {
             JsValue::Array(_)
             | JsValue::Object(_)
             | JsValue::ElementRef(_)
-            | JsValue::FetchResponse { .. } => true,
+            | JsValue::FetchResponse { .. }
+            | JsValue::Promise(_) => true,
             JsValue::Null | JsValue::Undefined => false,
         }
     }
@@ -81,6 +85,7 @@ impl JsValue {
             JsValue::Array(_)
             | JsValue::Object(_)
             | JsValue::ElementRef(_)
+            | JsValue::Promise(_)
             | JsValue::Null
             | JsValue::Undefined => 0.0,
         }
@@ -96,6 +101,9 @@ enum Token {
     Function,
     If,
     Else,
+    Switch,
+    Case,
+    Default,
     While,
     For,
     Break,
@@ -118,6 +126,7 @@ enum Token {
     PlusPlus,
     MinusMinus,
     Eq,
+    Arrow,
     EqEq,
     NotEq,
     Bang,
@@ -263,6 +272,9 @@ fn tokenize(src: &str) -> Vec<Token> {
                 "function" => Token::Function,
                 "if" => Token::If,
                 "else" => Token::Else,
+                "switch" => Token::Switch,
+                "case" => Token::Case,
+                "default" => Token::Default,
                 "while" => Token::While,
                 "for" => Token::For,
                 "break" => Token::Break,
@@ -315,6 +327,9 @@ fn tokenize(src: &str) -> Vec<Token> {
                     i += 3;
                 } else if i + 1 < len && chars[i + 1] == '=' {
                     tokens.push(Token::EqEq);
+                    i += 2;
+                } else if i + 1 < len && chars[i + 1] == '>' {
+                    tokens.push(Token::Arrow);
                     i += 2;
                 } else {
                     tokens.push(Token::Eq);
@@ -429,11 +444,25 @@ pub struct JsTimer {
 /// `fetch(url).then(callback)` ile kuyruğa alınan asenkron ağ görevi:
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsFetchTask {
+    pub promise_id: u64,
     pub url: String,
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
     pub callback: String,
+}
+
+#[derive(Debug, Clone)]
+struct JsThenLink {
+    callback: String,
+    next_promise_id: u64,
+}
+
+#[derive(Debug, Clone)]
+struct JsPromiseAllWaiter {
+    target_promise_id: u64,
+    slots: Vec<Option<JsValue>>,
+    member_ids: Vec<Option<u64>>,
 }
 
 /// Her bir tarayıcı sekmesine ait canlı JavaScript çalışma ortamı (Runtime):
@@ -453,6 +482,11 @@ pub struct JsRuntime {
     next_timer_id: u64,
     /// `fetch(...)` ile bekleyen ağ istekleri
     pub pending_fetches: Vec<JsFetchTask>,
+    next_promise_id: u64,
+    resolved_promises: HashMap<u64, JsValue>,
+    promise_then_links: HashMap<u64, Vec<JsThenLink>>,
+    promise_bridge_targets: HashMap<u64, Vec<u64>>,
+    promise_all_waiters: Vec<JsPromiseAllWaiter>,
     /// Origin'e özel kalıcı istemci deposu (`localStorage`)
     pub local_storage: BTreeMap<String, String>,
     /// Sekme ömrüne özel oturum deposu (`sessionStorage`)
@@ -477,6 +511,115 @@ impl JsRuntime {
     /// Bekleyen `setTimeout` veya `fetch` görevi varsa `true` döner (GUI timer döngüsü için).
     pub fn has_pending_async(&self) -> bool {
         !self.pending_timers.is_empty() || !self.pending_fetches.is_empty()
+    }
+
+    fn alloc_promise(&mut self) -> u64 {
+        self.next_promise_id += 1;
+        self.next_promise_id
+    }
+
+    fn attach_promise_then(
+        &mut self,
+        pid: u64,
+        cb_code: String,
+        dom: &mut DomNode,
+    ) -> u64 {
+        let next_pid = self.alloc_promise();
+        let clean_cb = cb_code.trim().to_string();
+        if let Some(resolved_val) = self.resolved_promises.get(&pid).cloned() {
+            let ret = if clean_cb.is_empty() {
+                resolved_val
+            } else {
+                self.invoke_callback(&clean_cb, vec![resolved_val], dom)
+            };
+            self.resolve_promise(next_pid, ret, dom);
+            return next_pid;
+        }
+        if let Some(task) = self
+            .pending_fetches
+            .iter_mut()
+            .find(|t| t.promise_id == pid && t.callback.is_empty())
+        {
+            task.callback = clean_cb.clone();
+        }
+        self.promise_then_links
+            .entry(pid)
+            .or_default()
+            .push(JsThenLink {
+                callback: clean_cb,
+                next_promise_id: next_pid,
+            });
+        next_pid
+    }
+
+    /// Bekleyen bir Promise'i değerle çözer; bağlı `.then(...)` zincirlerini ve `Promise.all` gruplarını tetikler.
+    pub fn resolve_promise(&mut self, pid: u64, value: JsValue, dom: &mut DomNode) {
+        if let JsValue::Promise(inner_pid) = value {
+            if inner_pid != pid {
+                if let Some(inner_val) = self.resolved_promises.get(&inner_pid).cloned() {
+                    self.resolve_promise(pid, inner_val, dom);
+                } else {
+                    self.promise_bridge_targets
+                        .entry(inner_pid)
+                        .or_default()
+                        .push(pid);
+                }
+                return;
+            }
+            return;
+        }
+
+        self.resolved_promises.insert(pid, value.clone());
+
+        if let Some(bridges) = self.promise_bridge_targets.remove(&pid) {
+            for target_pid in bridges {
+                self.resolve_promise(target_pid, value.clone(), dom);
+            }
+        }
+
+        if let Some(links) = self.promise_then_links.remove(&pid) {
+            for link in links {
+                let next_val = if link.callback.is_empty() {
+                    value.clone()
+                } else {
+                    self.invoke_callback(&link.callback, vec![value.clone()], dom)
+                };
+                self.resolve_promise(link.next_promise_id, next_val, dom);
+            }
+        }
+
+        let mut completed_groups: Vec<(u64, Vec<JsValue>)> = Vec::new();
+        let mut idx = 0usize;
+        while idx < self.promise_all_waiters.len() {
+            let mut matched = false;
+            let waiter = &mut self.promise_all_waiters[idx];
+            for (slot_i, mid_opt) in waiter.member_ids.iter().enumerate() {
+                if *mid_opt == Some(pid) && waiter.slots[slot_i].is_none() {
+                    waiter.slots[slot_i] = Some(value.clone());
+                    matched = true;
+                }
+            }
+            if matched && waiter.slots.iter().all(Option::is_some) {
+                let done = self.promise_all_waiters.remove(idx);
+                let arr = done.slots.into_iter().flatten().collect();
+                completed_groups.push((done.target_promise_id, arr));
+            } else {
+                idx += 1;
+            }
+        }
+        for (group_pid, arr) in completed_groups {
+            self.resolve_promise(group_pid, JsValue::Array(arr), dom);
+        }
+    }
+
+    /// `fetch(...)` ağ yanıtı geldiğinde tekli veya zincirli `.then(...)` / `Promise.all(...)` akışını tamamlar.
+    pub fn complete_fetch_task(&mut self, task: &JsFetchTask, resp: JsValue, dom: &mut DomNode) {
+        if self.promise_then_links.contains_key(&task.promise_id) || task.callback.trim().is_empty() {
+            self.resolve_promise(task.promise_id, resp, dom);
+        } else {
+            let ret = self.invoke_callback(&task.callback, vec![resp], dom);
+            self.resolve_promise(task.promise_id, ret, dom);
+        }
     }
 
     /// Tanımlı fonksiyonu (`name`) verilen argümanlarla çalıştırır (parametreleri geçici bağlayarak).
@@ -1052,6 +1195,59 @@ impl JsRuntime {
 
                 Token::Continue => {
                     return LoopFlow::Continue;
+                }
+
+                // 3.9. `switch (ifade) { case x: ... break; default: ... }`
+                Token::Switch => {
+                    pos += 1;
+                    let disc_tokens = extract_paren_block(tokens, &mut pos);
+                    let mut dpos = 0usize;
+                    let disc_val = if disc_tokens.is_empty() {
+                        JsValue::Undefined
+                    } else {
+                        self.eval_expr(&disc_tokens, &mut dpos, dom, steps)
+                    };
+                    if let Some(err) = self.pending_throw.take() {
+                        return LoopFlow::Throw(err);
+                    }
+                    let body = extract_brace_block(tokens, &mut pos);
+                    let clauses = split_switch_clauses(&body);
+
+                    let mut matched_idx: Option<usize> = None;
+                    let mut default_idx: Option<usize> = None;
+                    for (ci, (expr_opt, _)) in clauses.iter().enumerate() {
+                        match expr_opt {
+                            Some(ctoks) if matched_idx.is_none() => {
+                                let mut cpos = 0usize;
+                                let cval = self.eval_expr(ctoks, &mut cpos, dom, steps);
+                                if let Some(err) = self.pending_throw.take() {
+                                    return LoopFlow::Throw(err);
+                                }
+                                if js_values_equal(&disc_val, &cval) {
+                                    matched_idx = Some(ci);
+                                }
+                            }
+                            None if default_idx.is_none() => {
+                                default_idx = Some(ci);
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if let Some(start_ci) = matched_idx.or(default_idx) {
+                        for (_, clause_body) in &clauses[start_ci..] {
+                            if clause_body.is_empty() {
+                                continue;
+                            }
+                            match self.exec_block_flow(clause_body, dom, steps) {
+                                LoopFlow::Normal(v) => last_val = v,
+                                LoopFlow::Break => break,
+                                other @ (LoopFlow::Return(_)
+                                | LoopFlow::Continue
+                                | LoopFlow::Throw(_)) => return other,
+                            }
+                        }
+                    }
                 }
 
                 // 4. `return ifade;`
@@ -1648,6 +1844,135 @@ impl JsRuntime {
                         val = JsValue::Undefined;
                         continue;
                     }
+                    JsValue::Array(items) if prop == "map" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let cb_code = args.first().map_or_else(String::new, JsValue::to_js_string);
+                        let items_owned = items.clone();
+                        let mut mapped = Vec::with_capacity(items_owned.len());
+                        for (idx, item) in items_owned.into_iter().enumerate() {
+                            let res = if cb_code.trim().is_empty() {
+                                JsValue::Undefined
+                            } else {
+                                self.invoke_callback(
+                                    &cb_code,
+                                    vec![item, JsValue::Number(idx as f64)],
+                                    dom,
+                                )
+                            };
+                            mapped.push(res);
+                        }
+                        val = JsValue::Array(mapped);
+                        continue;
+                    }
+                    JsValue::Array(items) if prop == "filter" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let cb_code = args.first().map_or_else(String::new, JsValue::to_js_string);
+                        let items_owned = items.clone();
+                        let mut kept = Vec::new();
+                        for (idx, item) in items_owned.into_iter().enumerate() {
+                            let ok = !cb_code.trim().is_empty()
+                                && self
+                                    .invoke_callback(
+                                        &cb_code,
+                                        vec![item.clone(), JsValue::Number(idx as f64)],
+                                        dom,
+                                    )
+                                    .is_truthy();
+                            if ok {
+                                kept.push(item);
+                            }
+                        }
+                        val = JsValue::Array(kept);
+                        continue;
+                    }
+                    JsValue::Array(items) if prop == "find" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let cb_code = args.first().map_or_else(String::new, JsValue::to_js_string);
+                        let items_owned = items.clone();
+                        let mut found = JsValue::Undefined;
+                        for (idx, item) in items_owned.into_iter().enumerate() {
+                            if !cb_code.trim().is_empty()
+                                && self
+                                    .invoke_callback(
+                                        &cb_code,
+                                        vec![item.clone(), JsValue::Number(idx as f64)],
+                                        dom,
+                                    )
+                                    .is_truthy()
+                            {
+                                found = item;
+                                break;
+                            }
+                        }
+                        val = found;
+                        continue;
+                    }
+                    JsValue::Array(items) if prop == "some" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let cb_code = args.first().map_or_else(String::new, JsValue::to_js_string);
+                        let items_owned = items.clone();
+                        let mut any_ok = false;
+                        for (idx, item) in items_owned.into_iter().enumerate() {
+                            if !cb_code.trim().is_empty()
+                                && self
+                                    .invoke_callback(
+                                        &cb_code,
+                                        vec![item, JsValue::Number(idx as f64)],
+                                        dom,
+                                    )
+                                    .is_truthy()
+                            {
+                                any_ok = true;
+                                break;
+                            }
+                        }
+                        val = JsValue::Bool(any_ok);
+                        continue;
+                    }
+                    JsValue::Array(items) if prop == "every" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let cb_code = args.first().map_or_else(String::new, JsValue::to_js_string);
+                        let items_owned = items.clone();
+                        let mut all_ok = true;
+                        for (idx, item) in items_owned.into_iter().enumerate() {
+                            if cb_code.trim().is_empty()
+                                || !self
+                                    .invoke_callback(
+                                        &cb_code,
+                                        vec![item, JsValue::Number(idx as f64)],
+                                        dom,
+                                    )
+                                    .is_truthy()
+                            {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        val = JsValue::Bool(all_ok);
+                        continue;
+                    }
+                    JsValue::Array(items) if prop == "includes" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let needle = args.first().cloned().unwrap_or(JsValue::Undefined);
+                        let has = items.iter().any(|it| js_values_equal(it, &needle));
+                        val = JsValue::Bool(has);
+                        continue;
+                    }
+                    JsValue::Promise(pid) if prop == "then" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        let promise_id = *pid;
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let cb_code = args.first().map_or_else(String::new, JsValue::to_js_string);
+                        let next_pid = self.attach_promise_then(promise_id, cb_code, dom);
+                        val = JsValue::Promise(next_pid);
+                        continue;
+                    }
                     JsValue::Str(s) if prop == "length" && !matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
                         *pos += 2;
                         val = JsValue::Number(s.chars().count() as f64);
@@ -1772,6 +2097,11 @@ impl JsRuntime {
                 JsValue::Number(-v.to_number())
             }
             Token::LParen => {
+                if let Some((params, after_arrow)) = try_parse_arrow_params_after_lparen(tokens, *pos)
+                {
+                    *pos = after_arrow;
+                    return self.register_arrow_fn(params, tokens, pos);
+                }
                 *pos += 1;
                 let v = self.eval_expr(tokens, pos, dom, steps);
                 if matches!(tokens.get(*pos), Some(Token::RParen)) {
@@ -1850,6 +2180,12 @@ impl JsRuntime {
             }
             Token::Ident(name) => {
                 *pos += 1;
+
+                // -1. Tek parametreli ok fonksiyonu: `x => x * 2` veya `x => { return x * 2; }`
+                if matches!(tokens.get(*pos), Some(Token::Arrow)) {
+                    *pos += 1;
+                    return self.register_arrow_fn(vec![name], tokens, pos);
+                }
 
                 // 0. `new Error("...")` ve `Error("...")` oluşturucuları
                 if name == "new" {
@@ -2014,7 +2350,63 @@ impl JsRuntime {
                     return JsValue::Undefined;
                 }
 
-                // 2.6. `fetch(url, { method, headers, body }).then(cb)` veya `fetch(url, cb)`
+                // 2.6. `Promise.resolve(v)`, `Promise.all([...])` ve `fetch(url, { method, headers, body })`
+                if name == "Promise"
+                    && matches!(tokens.get(*pos), Some(Token::Dot))
+                    && let Some(Token::Ident(m)) = tokens.get(*pos + 1).cloned()
+                    && matches!(tokens.get(*pos + 2), Some(Token::LParen))
+                {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    if m == "resolve" {
+                        let v = args.first().cloned().unwrap_or(JsValue::Undefined);
+                        if let JsValue::Promise(inner) = v {
+                            return JsValue::Promise(inner);
+                        }
+                        let pid = self.alloc_promise();
+                        self.resolved_promises.insert(pid, v);
+                        return JsValue::Promise(pid);
+                    }
+                    if m == "all" {
+                        let all_pid = self.alloc_promise();
+                        let items = match args.first() {
+                            Some(JsValue::Array(list)) => list.clone(),
+                            _ => Vec::new(),
+                        };
+                        if items.is_empty() {
+                            self.resolved_promises
+                                .insert(all_pid, JsValue::Array(Vec::new()));
+                            return JsValue::Promise(all_pid);
+                        }
+                        let mut slots = vec![None; items.len()];
+                        let mut member_ids = vec![None; items.len()];
+                        for (i, item) in items.into_iter().enumerate() {
+                            if let JsValue::Promise(cpid) = item {
+                                if let Some(val) = self.resolved_promises.get(&cpid).cloned() {
+                                    slots[i] = Some(val);
+                                } else {
+                                    member_ids[i] = Some(cpid);
+                                }
+                            } else {
+                                slots[i] = Some(item);
+                            }
+                        }
+                        if slots.iter().all(Option::is_some) {
+                            let collected = slots.into_iter().flatten().collect();
+                            self.resolved_promises
+                                .insert(all_pid, JsValue::Array(collected));
+                        } else {
+                            self.promise_all_waiters.push(JsPromiseAllWaiter {
+                                target_promise_id: all_pid,
+                                slots,
+                                member_ids,
+                            });
+                        }
+                        return JsValue::Promise(all_pid);
+                    }
+                    return JsValue::Undefined;
+                }
+
                 if name == "fetch" && matches!(tokens.get(*pos), Some(Token::LParen)) {
                     *pos += 1;
                     let args = self.parse_call_args(tokens, pos, dom, steps);
@@ -2045,26 +2437,21 @@ impl JsRuntime {
                         Some(other) => callback = other.to_js_string(),
                         None => {}
                     }
-                    if matches!(tokens.get(*pos), Some(Token::Dot))
-                        && matches!(tokens.get(*pos + 1), Some(Token::Ident(m)) if m == "then")
-                        && matches!(tokens.get(*pos + 2), Some(Token::LParen))
-                    {
-                        *pos += 3;
-                        let then_args = self.parse_call_args(tokens, pos, dom, steps);
-                        if let Some(cb_val) = then_args.first() {
-                            callback = cb_val.to_js_string();
-                        }
-                    }
+                    let promise_id = self.alloc_promise();
                     if !url.trim().is_empty() {
                         self.pending_fetches.push(JsFetchTask {
+                            promise_id,
                             url: url.trim().to_string(),
                             method,
                             headers,
                             body,
                             callback: callback.trim().to_string(),
                         });
+                    } else {
+                        self.resolved_promises
+                            .insert(promise_id, JsValue::Undefined);
                     }
-                    return JsValue::Undefined;
+                    return JsValue::Promise(promise_id);
                 }
 
                 // 2.7. `localStorage` / `sessionStorage` API (`setItem`, `getItem`, `removeItem`, `clear`, `key`, `length`)
@@ -2211,6 +2598,41 @@ impl JsRuntime {
                         })
                         .unwrap_or(false);
                     return Some(JsValue::Bool(has));
+                }
+                "matches" => {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let sel = args.first().map_or_else(String::new, JsValue::to_js_string);
+                    let matched = if let Some(uid) = target_id.strip_prefix("created:") {
+                        if let Some(created) = self.created_nodes.get(uid) {
+                            created.matches_selector(&sel)
+                        } else {
+                            dom.node_matches_selector(target_id, &sel)
+                        }
+                    } else {
+                        dom.node_matches_selector(target_id, &sel)
+                    };
+                    return Some(JsValue::Bool(matched));
+                }
+                "closest" => {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let sel = args.first().map_or_else(String::new, JsValue::to_js_string);
+                    if let Some(uid) = target_id.strip_prefix("created:")
+                        && let Some(created) = self.created_nodes.get(uid)
+                    {
+                        return Some(if created.matches_selector(&sel) {
+                            JsValue::ElementRef(target_id.to_string())
+                        } else {
+                            JsValue::Null
+                        });
+                    }
+                    let found_ref = dom.find_closest_selector_ref(
+                        target_id,
+                        &sel,
+                        &mut self.next_created_id,
+                    );
+                    return Some(found_ref.map_or(JsValue::Null, JsValue::ElementRef));
                 }
                 "setAttribute" => {
                     *pos += 3;
@@ -2591,6 +3013,165 @@ impl JsRuntime {
             _ => JsValue::Undefined,
         }
     }
+
+    fn register_arrow_fn(
+        &mut self,
+        params: Vec<String>,
+        tokens: &[Token],
+        pos: &mut usize,
+    ) -> JsValue {
+        let body = if matches!(tokens.get(*pos), Some(Token::LBrace)) {
+            extract_brace_block(tokens, pos)
+        } else {
+            let mut expr_toks = Vec::new();
+            let mut paren = 0usize;
+            let mut bracket = 0usize;
+            let mut brace = 0usize;
+            while *pos < tokens.len() {
+                let tok = &tokens[*pos];
+                if paren == 0
+                    && bracket == 0
+                    && brace == 0
+                    && matches!(
+                        tok,
+                        Token::Comma | Token::RParen | Token::RBracket | Token::Semicolon
+                    )
+                {
+                    break;
+                }
+                match tok {
+                    Token::LParen => paren += 1,
+                    Token::RParen => paren = paren.saturating_sub(1),
+                    Token::LBracket => bracket += 1,
+                    Token::RBracket => bracket = bracket.saturating_sub(1),
+                    Token::LBrace => brace += 1,
+                    Token::RBrace => brace = brace.saturating_sub(1),
+                    _ => {}
+                }
+                expr_toks.push(tok.clone());
+                *pos += 1;
+            }
+            let mut wrapped = Vec::with_capacity(expr_toks.len() + 1);
+            wrapped.push(Token::Return);
+            wrapped.extend(expr_toks);
+            wrapped
+        };
+        let anon_name = format!("__anka_cb_{}", self.functions.len());
+        self.functions
+            .insert(anon_name.clone(), JsFunction { params, body });
+        JsValue::Str(format!("{anon_name}()"))
+    }
+}
+
+fn try_parse_arrow_params_after_lparen(
+    tokens: &[Token],
+    lparen_pos: usize,
+) -> Option<(Vec<String>, usize)> {
+    let mut i = lparen_pos + 1;
+    let mut params = Vec::new();
+    while i < tokens.len() {
+        match &tokens[i] {
+            Token::RParen => {
+                if matches!(tokens.get(i + 1), Some(Token::Arrow)) {
+                    return Some((params, i + 2));
+                }
+                return None;
+            }
+            Token::Ident(p) => {
+                params.push(p.clone());
+                i += 1;
+                if matches!(tokens.get(i), Some(Token::Comma)) {
+                    i += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn js_values_equal(a: &JsValue, b: &JsValue) -> bool {
+    match (a, b) {
+        (JsValue::Number(x), JsValue::Number(y)) => (x - y).abs() < 1e-12,
+        (JsValue::Str(x), JsValue::Str(y)) => x == y,
+        (JsValue::Bool(x), JsValue::Bool(y)) => x == y,
+        (JsValue::Null, JsValue::Null) | (JsValue::Undefined, JsValue::Undefined) => true,
+        (JsValue::ElementRef(x), JsValue::ElementRef(y)) => x == y,
+        (JsValue::Promise(x), JsValue::Promise(y)) => x == y,
+        (JsValue::Number(_), JsValue::Str(_)) | (JsValue::Str(_), JsValue::Number(_)) => {
+            a.to_js_string() == b.to_js_string()
+        }
+        _ => false,
+    }
+}
+
+fn split_switch_clauses(tokens: &[Token]) -> Vec<(Option<Vec<Token>>, Vec<Token>)> {
+    let mut clauses: Vec<(Option<Vec<Token>>, Vec<Token>)> = Vec::new();
+    let mut current_label: Option<Option<Vec<Token>>> = None;
+    let mut current_body: Vec<Token> = Vec::new();
+
+    let mut i = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+
+    while i < tokens.len() {
+        let top = paren == 0 && bracket == 0 && brace == 0;
+        if top && matches!(tokens[i], Token::Case | Token::Default) {
+            if let Some(lbl) = current_label.take() {
+                clauses.push((lbl, std::mem::take(&mut current_body)));
+            } else {
+                current_body.clear();
+            }
+            let is_default = matches!(tokens[i], Token::Default);
+            i += 1;
+            if is_default {
+                if matches!(tokens.get(i), Some(Token::Colon)) {
+                    i += 1;
+                }
+                current_label = Some(None);
+            } else {
+                let mut expr = Vec::new();
+                let mut ep = 0usize;
+                let mut eb = 0usize;
+                let mut ebr = 0usize;
+                while i < tokens.len() {
+                    if ep == 0 && eb == 0 && ebr == 0 && matches!(tokens[i], Token::Colon) {
+                        i += 1;
+                        break;
+                    }
+                    match tokens[i] {
+                        Token::LParen => ep += 1,
+                        Token::RParen => ep = ep.saturating_sub(1),
+                        Token::LBracket => eb += 1,
+                        Token::RBracket => eb = eb.saturating_sub(1),
+                        Token::LBrace => ebr += 1,
+                        Token::RBrace => ebr = ebr.saturating_sub(1),
+                        _ => {}
+                    }
+                    expr.push(tokens[i].clone());
+                    i += 1;
+                }
+                current_label = Some(Some(expr));
+            }
+            continue;
+        }
+        match tokens[i] {
+            Token::LParen => paren += 1,
+            Token::RParen => paren = paren.saturating_sub(1),
+            Token::LBracket => bracket += 1,
+            Token::RBracket => bracket = bracket.saturating_sub(1),
+            Token::LBrace => brace += 1,
+            Token::RBrace => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+        current_body.push(tokens[i].clone());
+        i += 1;
+    }
+    if let Some(lbl) = current_label.take() {
+        clauses.push((lbl, current_body));
+    }
+    clauses
 }
 
 /// `ElementRef` anahtarına göre (`qs:...` ise seçiciyle, değilse `id` ile) DOM düğümünü bulur.
@@ -2892,7 +3473,10 @@ pub fn stringify_js_value(val: &JsValue) -> String {
         JsValue::Str(s) => format!("\"{}\"", escape_json_str(s)),
         JsValue::FetchResponse { body, .. } => format!("\"{}\"", escape_json_str(body)),
         JsValue::Bool(b) => b.to_string(),
-        JsValue::Null | JsValue::Undefined | JsValue::ElementRef(_) => "null".to_string(),
+        JsValue::Null
+        | JsValue::Undefined
+        | JsValue::ElementRef(_)
+        | JsValue::Promise(_) => "null".to_string(),
         JsValue::Array(items) => {
             let parts: Vec<String> = items.iter().map(stringify_js_value).collect();
             format!("[{}]", parts.join(","))
@@ -3628,5 +4212,113 @@ mod tests {
         js.eval("throw \"AcikHata\";", &mut dom);
         assert_eq!(js.last_error.as_deref(), Some("AcikHata"));
         assert!(js.logs.iter().any(|l| l == "[Hata] AcikHata"));
+    }
+
+    #[test]
+    fn test_v048_switch_array_map_filter_promise_all_ve_closest() {
+        let mut dom = parse_html(
+            "<body>\
+             <section id=\"ana\" class=\"kart\" data-rol=\"vitrin\">\
+               <div class=\"govde\"><button id=\"dugme\" class=\"btn aktif\">Tikla</button></div>\
+             </section>\
+             <p id=\"sw\">-</p>\
+             <p id=\"arr\">-</p>\
+             <p id=\"prom\">-</p>\
+             <p id=\"dom_res\">-</p>\
+             </body>",
+        );
+        let mut js = JsRuntime::new();
+
+        js.eval(
+            r##"
+            function sinifla(k) {
+                let out = "";
+                switch (k) {
+                    case 1:
+                        out = out + "A";
+                    case 2:
+                        out = out + "B";
+                        break;
+                    case "uc":
+                        out = "C";
+                        break;
+                    default:
+                        out = "D";
+                }
+                return out;
+            }
+            document.getElementById("sw").innerText =
+                sinifla(1) + "|" + sinifla(2) + "|" + sinifla("uc") + "|" + sinifla(99);
+
+            let sayilar = [1, 2, 3, 4, 5];
+            let ciftKat = sayilar.filter(n => n > 2).map((n, i) => n * 10 + i);
+            let varMi = sayilar.includes(4);
+            let hepsi = sayilar.every(x => x > 0);
+            document.getElementById("arr").innerText =
+                ciftKat.join(",") + "|" + varMi + "|" + hepsi;
+
+            let btn = document.getElementById("dugme");
+            let kart = btn.closest(".kart[data-rol=\"vitrin\"]");
+            let yok = btn.closest("form.yok");
+            document.getElementById("dom_res").innerText =
+                btn.matches("button.btn.aktif") + "|" + kart.getAttribute("id") + "|" + (yok == null);
+
+            Promise.resolve(5)
+                .then(x => x * 3)
+                .then(x => { document.getElementById("prom").innerText = "S:" + x; });
+
+            Promise.all([
+                fetch("http://anka.local/p1"),
+                fetch("http://anka.local/p2").then(r => r.json())
+            ]).then(sonuclar => {
+                let d1 = sonuclar[0].text();
+                let d2 = sonuclar[1].ok;
+                document.getElementById("prom").innerText =
+                    document.getElementById("prom").innerText + "|" + d1 + ":" + d2;
+            });
+            "##,
+            &mut dom,
+        );
+
+        assert_eq!(dom.find_by_id_mut("sw").unwrap().get_text(), "AB|B|C|D");
+        assert_eq!(
+            dom.find_by_id_mut("arr").unwrap().get_text(),
+            "30,41,52|true|true"
+        );
+        assert_eq!(
+            dom.find_by_id_mut("dom_res").unwrap().get_text(),
+            "true|ana|true"
+        );
+        assert_eq!(dom.find_by_id_mut("prom").unwrap().get_text(), "S:15");
+
+        assert_eq!(js.pending_fetches.len(), 2);
+        let t1 = js.pending_fetches.remove(0);
+        let t2 = js.pending_fetches.remove(0);
+
+        js.complete_fetch_task(
+            &t1,
+            JsValue::FetchResponse {
+                body: "Bir".to_string(),
+                status: 200,
+                status_text: "OK".to_string(),
+                ok: true,
+            },
+            &mut dom,
+        );
+        js.complete_fetch_task(
+            &t2,
+            JsValue::FetchResponse {
+                body: "{\"ok\":\"Tamam2\"}".to_string(),
+                status: 200,
+                status_text: "OK".to_string(),
+                ok: true,
+            },
+            &mut dom,
+        );
+
+        assert_eq!(
+            dom.find_by_id_mut("prom").unwrap().get_text(),
+            "S:15|Bir:Tamam2"
+        );
     }
 }

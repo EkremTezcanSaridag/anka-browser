@@ -251,7 +251,7 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             ("0".to_string(), String::new())
         };
         out.push_str(&format!(
-            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             cmd.x,
             cmd.y,
             cmd.width,
@@ -299,6 +299,13 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             encode_opt_str_hex(cmd.scroll_key.as_deref()),
             cmd.scroll_max_y,
             cmd.scroll_offset_y,
+            cmd.sticky_bottom.map_or_else(|| "-".to_string(), |s| s.to_string()),
+            cmd.sticky_left.map_or_else(|| "-".to_string(), |s| s.to_string()),
+            cmd.sticky_right.map_or_else(|| "-".to_string(), |s| s.to_string()),
+            cmd.sticky_bounds.map_or_else(
+                || "-".to_string(),
+                |(x0, y0, x1, y1)| format!("{x0},{y0},{x1},{y1}")
+            ),
         ));
     }
     for cookie in &snap.set_cookies {
@@ -457,6 +464,22 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
             scroll_key: p.get(45).and_then(|s| decode_opt_str_hex(s)),
             scroll_max_y: p.get(46).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
             scroll_offset_y: p.get(47).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
+            sticky_bottom: p
+                .get(48)
+                .and_then(|s| (*s != "-").then(|| s.parse::<i32>().ok()).flatten()),
+            sticky_left: p
+                .get(49)
+                .and_then(|s| (*s != "-").then(|| s.parse::<i32>().ok()).flatten()),
+            sticky_right: p
+                .get(50)
+                .and_then(|s| (*s != "-").then(|| s.parse::<i32>().ok()).flatten()),
+            sticky_bounds: p.get(51).and_then(|s| {
+                if *s == "-" {
+                    return None;
+                }
+                let mut parts = s.split(',').filter_map(|v| v.parse::<i32>().ok());
+                Some((parts.next()?, parts.next()?, parts.next()?, parts.next()?))
+            }),
         });
     }
 
@@ -1475,7 +1498,7 @@ mod tests {
         let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
 
         assert!(dec.display_list.iter().any(|c| {
-            c.text.contains("Telek v0.4.7")
+            c.text.contains("Telek v0.4.8")
                 && c.text.contains("JS Dizi+Dongu+JSON")
                 && c.text.contains("CSS Tablo+SVG Path")
         }));
