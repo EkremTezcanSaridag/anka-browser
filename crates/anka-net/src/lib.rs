@@ -424,7 +424,7 @@ pub(crate) fn is_http_response_complete(raw: &[u8]) -> bool {
     }
 
     if is_chunked {
-        return body_bytes.ends_with(b"\r\n") && decode_chunked_bytes(body_bytes).is_ok();
+        return is_chunked_body_complete(body_bytes);
     }
     if let Some(len) = content_length {
         return body_bytes.len() >= len;
@@ -695,6 +695,37 @@ pub fn decode_chunked(raw_body: &str) -> Result<String, NetError> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// `Transfer-Encoding: chunked` gövdesinin tüm parçalarının ve son `0\r\n...\r\n` kapanışının
+/// sıfır bellek ayırmayla gelip gelmediğini kontrol eder.
+fn is_chunked_body_complete(raw_body: &[u8]) -> bool {
+    if !raw_body.ends_with(b"\r\n") {
+        return false;
+    }
+    let mut kalan = raw_body;
+    loop {
+        let Some(crlf_pos) = kalan.windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let line = &kalan[..crlf_pos];
+        let size_bytes = line.split(|&b| b == b';').next().unwrap_or(b"");
+        let Ok(size_str) = std::str::from_utf8(size_bytes) else {
+            return false;
+        };
+        let Ok(chunk_size) = usize::from_str_radix(size_str.trim(), 16) else {
+            return false;
+        };
+        let rest = &kalan[crlf_pos + 2..];
+        if chunk_size == 0 {
+            return rest.starts_with(b"\r\n")
+                || rest.windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        if rest.len() < chunk_size + 2 {
+            return false;
+        }
+        kalan = &rest[chunk_size + 2..];
+    }
+}
+
 /// `Transfer-Encoding: chunked` formatında gelen ham baytları (HTML veya ikili resim) birleştirir.
 pub fn decode_chunked_bytes(raw_body: &[u8]) -> Result<Vec<u8>, NetError> {
     let mut result = Vec::new();
@@ -762,6 +793,15 @@ mod tests {
         ));
         assert!(is_http_response_complete(
             b"HTTP/1.1 304 Not Modified\r\nETag: \"a\"\r\n\r\n"
+        ));
+        assert!(!is_http_response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nTest\r\n0\r\n"
+        ));
+        assert!(!is_http_response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nTe"
+        ));
+        assert!(is_http_response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nTest\r\n0\r\nX-Trailer: ok\r\n\r\n"
         ));
     }
 

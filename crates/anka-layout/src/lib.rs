@@ -6,9 +6,11 @@
 // - CSS Flexbox (`display: flex` ve `gap`): Çocuk kutuları (kartlar, sütunlar) yatayda eşit genişlikle yan yana dizer!
 // - Otomatik satır kaydırma (`wrap_text`), `<li>`, `<hr>`, `<img src alt width height>` ve inline `<a>`/`<span>`
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use anka_css::{CssRule, Declaration, parse_css};
+use anka_css::{CssRule, Declaration, parse_inline_declarations};
 use anka_html::{DomNode, NodeType};
 
 /// Ekrana çizilecek tek bir kutunun koordinatlarını, boyutunu ve stilini tutan paket:
@@ -459,7 +461,7 @@ struct ResolvedStyle {
     font_size: u32,
     text_decoration: u8,
     white_space: Option<String>,
-    css_vars: HashMap<String, String>,
+    css_vars: Rc<HashMap<String, String>>,
     hover_color: Option<String>,
     hover_bg_color: Option<String>,
     focus_border_color: Option<String>,
@@ -525,7 +527,7 @@ impl Default for ResolvedStyle {
             font_size: 16,
             text_decoration: 0,
             white_space: None,
-            css_vars: HashMap::new(),
+            css_vars: Rc::default(),
             hover_color: None,
             hover_bg_color: None,
             focus_border_color: None,
@@ -609,12 +611,12 @@ struct NodeContext {
     stack_local_z: i32,
     inherited_text_decoration: u8,
     inherited_white_space: Option<String>,
-    inherited_css_vars: HashMap<String, String>,
+    inherited_css_vars: Rc<HashMap<String, String>>,
     /// En yakın `position: relative` / `absolute` kapsayıcının `(x, y, width, height)` alanı
     containing_block: Option<(u32, u32, u32, u32)>,
     viewport_width: u32,
-    current_style: ResolvedStyle,
-    ancestors: Vec<AncestorInfo>,
+    current_style: Rc<ResolvedStyle>,
+    ancestors: Vec<Rc<AncestorInfo>>,
     /// Ebeveyn elementin doğrudan çocukları arasında 1-tabanlı öğe konumu ve toplam kardeş sayısı
     current_child_pos: usize,
     current_sibling_count: usize,
@@ -625,7 +627,7 @@ struct NodeContext {
     /// CSS `visibility: hidden | collapse` devralındıysa kutular yer kaplar ancak çizim dışı bırakılır
     visibility_hidden: bool,
     /// Sayfadaki `overflow: auto | scroll` iç kapsayıcılarının dikey kaydırma ofsetleri
-    scroll_offsets: HashMap<String, i32>,
+    scroll_offsets: Rc<HashMap<String, i32>>,
 }
 
 fn is_inline_html_tag(tag: &str) -> bool {
@@ -1045,7 +1047,7 @@ fn selector_part_matches_with_attrs(
     attrs: &[(String, String)],
     child_pos: usize,
     sibling_count: usize,
-    ancestors: &[AncestorInfo],
+    ancestors: &[Rc<AncestorInfo>],
     flags: PseudoFlags,
 ) -> bool {
     let tokens = split_combinator_tokens(part);
@@ -1121,7 +1123,7 @@ fn selector_matches_with_ancestors(
     tag: &str,
     id: Option<&str>,
     classes: &[String],
-    ancestors: &[AncestorInfo],
+    ancestors: &[Rc<AncestorInfo>],
 ) -> bool {
     split_top_level(selector, ',')
         .into_iter()
@@ -1140,6 +1142,541 @@ fn selector_matches_with_ancestors(
                 PseudoFlags::default(),
             )
         })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttrMatchOp {
+    Exists,
+    Equals,
+    StartsWith,
+    EndsWith,
+    Contains,
+}
+
+struct CompiledAttr {
+    key: String,
+    op: AttrMatchOp,
+    val: String,
+}
+
+impl CompiledAttr {
+    fn parse(clause: &str) -> Option<Self> {
+        let trimmed = clause.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        for (sep, op) in [
+            ("*=", AttrMatchOp::Contains),
+            ("^=", AttrMatchOp::StartsWith),
+            ("$=", AttrMatchOp::EndsWith),
+            ("=", AttrMatchOp::Equals),
+        ] {
+            if let Some((raw_key, raw_val)) = trimmed.split_once(sep) {
+                let key = raw_key.trim().to_lowercase();
+                let val = raw_val.trim().trim_matches('"').trim_matches('\'').to_string();
+                return Some(Self { key, op, val });
+            }
+        }
+        Some(Self {
+            key: trimmed.to_lowercase(),
+            op: AttrMatchOp::Exists,
+            val: String::new(),
+        })
+    }
+
+    fn matches(&self, attrs: &[(String, String)]) -> bool {
+        attrs.iter().any(|(k, v)| {
+            k == &self.key
+                && match self.op {
+                    AttrMatchOp::Exists => true,
+                    AttrMatchOp::Equals => v == &self.val,
+                    AttrMatchOp::StartsWith => v.starts_with(&self.val),
+                    AttrMatchOp::EndsWith => v.ends_with(&self.val),
+                    AttrMatchOp::Contains => v.contains(&self.val),
+                }
+        })
+    }
+}
+
+enum CompiledNth {
+    Odd,
+    Even,
+    Exact(usize),
+    Linear { a: i32, b: i32 },
+}
+
+impl CompiledNth {
+    fn parse(spec: &str) -> Option<Self> {
+        let s = spec.trim().to_lowercase();
+        if s == "odd" {
+            return Some(Self::Odd);
+        }
+        if s == "even" {
+            return Some(Self::Even);
+        }
+        if let Ok(exact) = s.parse::<usize>() {
+            return (exact > 0).then_some(Self::Exact(exact));
+        }
+        let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        let (a_str, b_str) = clean.split_once('n')?;
+        let a: i32 = match a_str {
+            "" | "+" => 1,
+            "-" => -1,
+            v => v.parse().ok()?,
+        };
+        let b: i32 = if b_str.is_empty() {
+            0
+        } else {
+            b_str.parse().ok()?
+        };
+        if a == 0 {
+            (b > 0).then_some(Self::Exact(b as usize))
+        } else {
+            Some(Self::Linear { a, b })
+        }
+    }
+
+    fn matches(&self, pos: usize) -> bool {
+        match *self {
+            Self::Odd => pos % 2 == 1,
+            Self::Even => pos.is_multiple_of(2),
+            Self::Exact(exact) => pos == exact,
+            Self::Linear { a, b } => {
+                let diff = pos as i32 - b;
+                diff % a == 0 && diff / a >= 0
+            }
+        }
+    }
+}
+
+enum CompiledPseudo {
+    Root,
+    LinkOrVisited,
+    Hover,
+    Focus,
+    FirstChild,
+    LastChild,
+    NthChild(CompiledNth),
+    Not(Vec<CompiledSimple>),
+}
+
+struct CompiledSimple {
+    tag: Option<String>,
+    ids: Vec<String>,
+    classes: Vec<String>,
+    attrs: Vec<CompiledAttr>,
+    pseudos: Vec<CompiledPseudo>,
+}
+
+impl CompiledSimple {
+    fn compile(token: &str, depth: u8) -> Option<Self> {
+        if depth > 4 || token == ">" {
+            return None;
+        }
+        let (base_buf, raw_attrs) = split_top_level_attr_clauses(token);
+        if token.contains('[') && raw_attrs.is_empty() && !base_buf.contains(':') {
+            return None;
+        }
+        let (base, raw_pseudos) = split_top_level_pseudos(&base_buf);
+        let mut pseudos = Vec::with_capacity(raw_pseudos.len());
+        for pseudo in raw_pseudos {
+            let compiled = match pseudo {
+                "root" => CompiledPseudo::Root,
+                "link" | "visited" => CompiledPseudo::LinkOrVisited,
+                "hover" => CompiledPseudo::Hover,
+                "focus" | "focus-visible" => CompiledPseudo::Focus,
+                "first-child" => CompiledPseudo::FirstChild,
+                "last-child" => CompiledPseudo::LastChild,
+                p if p.starts_with("nth-child(") && p.ends_with(')') => {
+                    CompiledPseudo::NthChild(CompiledNth::parse(&p["nth-child(".len()..p.len() - 1])?)
+                }
+                p if p.starts_with("not(") && p.ends_with(')') => {
+                    let inner_list = &p["not(".len()..p.len() - 1];
+                    let negs = split_top_level(inner_list, ',')
+                        .into_iter()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .filter_map(|neg| Self::compile(neg, depth + 1))
+                        .collect();
+                    CompiledPseudo::Not(negs)
+                }
+                _ => return None,
+            };
+            pseudos.push(compiled);
+        }
+
+        if base.is_empty() && raw_attrs.is_empty() && token.trim() == base_buf.trim() {
+            return None;
+        }
+
+        let (tag_opt, req_ids, req_classes) = parse_compound_base(base);
+        let mut attrs = Vec::with_capacity(raw_attrs.len());
+        for clause in raw_attrs {
+            attrs.push(CompiledAttr::parse(clause)?);
+        }
+        Some(Self {
+            tag: tag_opt.filter(|&t| t != "*").map(str::to_string),
+            ids: req_ids.into_iter().map(str::to_string).collect(),
+            classes: req_classes.into_iter().map(str::to_string).collect(),
+            attrs,
+            pseudos,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        tag: &str,
+        id: Option<&str>,
+        classes: &[String],
+        attrs: &[(String, String)],
+        child_pos: usize,
+        sibling_count: usize,
+        flags: PseudoFlags,
+    ) -> bool {
+        if let Some(t) = &self.tag
+            && t != tag
+        {
+            return false;
+        }
+        if !self.ids.is_empty() && self.ids.iter().any(|rid| id != Some(rid.as_str())) {
+            return false;
+        }
+        if !self.classes.is_empty()
+            && self
+                .classes
+                .iter()
+                .any(|rcls| !classes.iter().any(|c| c == rcls))
+        {
+            return false;
+        }
+        for pseudo in &self.pseudos {
+            let ok = match pseudo {
+                CompiledPseudo::Root => tag == "html",
+                CompiledPseudo::LinkOrVisited => true,
+                CompiledPseudo::Hover => flags.hover,
+                CompiledPseudo::Focus => flags.focus,
+                CompiledPseudo::FirstChild => child_pos == 1,
+                CompiledPseudo::LastChild => sibling_count > 0 && child_pos == sibling_count,
+                CompiledPseudo::NthChild(nth) => nth.matches(child_pos),
+                CompiledPseudo::Not(negs) => !negs.iter().any(|neg| {
+                    neg.matches(tag, id, classes, attrs, child_pos, sibling_count, flags)
+                }),
+            };
+            if !ok {
+                return false;
+            }
+        }
+        self.attrs.iter().all(|clause| clause.matches(attrs))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MatchKind {
+    Normal,
+    Hover,
+    Focus { also_hover: bool },
+}
+
+struct CompiledPart {
+    rule_idx: usize,
+    specificity: (u16, u16, u16),
+    kind: MatchKind,
+    subject: CompiledSimple,
+    steps: Vec<(bool, CompiledSimple)>,
+}
+
+impl CompiledPart {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        tag: &str,
+        id: Option<&str>,
+        classes: &[String],
+        attrs: &[(String, String)],
+        child_pos: usize,
+        sibling_count: usize,
+        ancestors: &[Rc<AncestorInfo>],
+    ) -> bool {
+        let flags = match self.kind {
+            MatchKind::Normal => PseudoFlags::default(),
+            MatchKind::Hover => PseudoFlags {
+                hover: true,
+                focus: false,
+            },
+            MatchKind::Focus { also_hover } => PseudoFlags {
+                hover: also_hover,
+                focus: true,
+            },
+        };
+        if !self
+            .subject
+            .matches(tag, id, classes, attrs, child_pos, sibling_count, flags)
+        {
+            return false;
+        }
+        if self.steps.is_empty() {
+            return true;
+        }
+
+        let mut a_idx = ancestors.len();
+        for (is_child, anc_sel) in &self.steps {
+            if *is_child {
+                if a_idx == 0 {
+                    return false;
+                }
+                a_idx -= 1;
+                let parent = &ancestors[a_idx];
+                if !anc_sel.matches(
+                    &parent.tag,
+                    parent.id.as_deref(),
+                    &parent.classes,
+                    &parent.attrs,
+                    parent.child_pos,
+                    parent.sibling_count,
+                    flags,
+                ) {
+                    return false;
+                }
+            } else {
+                let mut matched = false;
+                while a_idx > 0 {
+                    a_idx -= 1;
+                    let anc = &ancestors[a_idx];
+                    if anc_sel.matches(
+                        &anc.tag,
+                        anc.id.as_deref(),
+                        &anc.classes,
+                        &anc.attrs,
+                        anc.child_pos,
+                        anc.sibling_count,
+                        flags,
+                    ) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+struct CompiledStyleSheet<'a> {
+    rules: &'a [CssRule],
+    parts: Vec<CompiledPart>,
+    by_id: HashMap<String, Vec<usize>>,
+    by_class: HashMap<String, Vec<usize>>,
+    by_tag: HashMap<String, Vec<usize>>,
+    universal: Vec<usize>,
+}
+
+impl<'a> CompiledStyleSheet<'a> {
+    fn compile(rules: &'a [CssRule], viewport_width: u32) -> Self {
+        let mut sheet = Self {
+            rules,
+            parts: Vec::with_capacity(rules.len()),
+            by_id: HashMap::new(),
+            by_class: HashMap::new(),
+            by_tag: HashMap::new(),
+            universal: Vec::new(),
+        };
+
+        for (rule_idx, rule) in rules.iter().enumerate() {
+            if rule.declarations.is_empty() || !rule.matches_viewport(viewport_width) {
+                continue;
+            }
+            for raw_part in split_top_level(&rule.selector, ',') {
+                let part = raw_part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                let kind = if part.contains(":focus") {
+                    MatchKind::Focus {
+                        also_hover: part.contains(":hover"),
+                    }
+                } else if part.contains(":hover") {
+                    MatchKind::Hover
+                } else {
+                    MatchKind::Normal
+                };
+                let tokens = split_combinator_tokens(part);
+                let Some(last_tok) = tokens.last() else {
+                    continue;
+                };
+                let Some(subject) = CompiledSimple::compile(last_tok, 0) else {
+                    continue;
+                };
+
+                let mut steps = Vec::new();
+                let mut t_idx = tokens.len() - 1;
+                let mut valid = true;
+                while t_idx > 0 {
+                    t_idx -= 1;
+                    let is_child = tokens[t_idx] == ">";
+                    if is_child {
+                        if t_idx == 0 {
+                            valid = false;
+                            break;
+                        }
+                        t_idx -= 1;
+                    }
+                    let Some(anc_sel) = CompiledSimple::compile(&tokens[t_idx], 0) else {
+                        valid = false;
+                        break;
+                    };
+                    steps.push((is_child, anc_sel));
+                }
+                if !valid {
+                    continue;
+                }
+
+                let specificity = selector_part_specificity(part);
+                let part_idx = sheet.parts.len();
+                if let Some(first_id) = subject.ids.first() {
+                    sheet.by_id.entry(first_id.clone()).or_default().push(part_idx);
+                } else if let Some(first_cls) = subject.classes.first() {
+                    sheet
+                        .by_class
+                        .entry(first_cls.clone())
+                        .or_default()
+                        .push(part_idx);
+                } else if let Some(ref tag_name) = subject.tag {
+                    sheet
+                        .by_tag
+                        .entry(tag_name.clone())
+                        .or_default()
+                        .push(part_idx);
+                } else {
+                    sheet.universal.push(part_idx);
+                }
+
+                sheet.parts.push(CompiledPart {
+                    rule_idx,
+                    specificity,
+                    kind,
+                    subject,
+                    steps,
+                });
+            }
+        }
+        sheet
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_element_style(
+        &self,
+        tag: &str,
+        id: Option<&str>,
+        classes: &[String],
+        attrs: &[(String, String)],
+        ancestors: &[Rc<AncestorInfo>],
+        inline_decls: &[Declaration],
+        viewport_width: u32,
+        parent_vars: &Rc<HashMap<String, String>>,
+    ) -> ResolvedStyle {
+        self.resolve_element_style_pos(
+            tag,
+            id,
+            classes,
+            attrs,
+            1,
+            1,
+            ancestors,
+            inline_decls,
+            viewport_width,
+            parent_vars,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_element_style_pos(
+        &self,
+        tag: &str,
+        id: Option<&str>,
+        classes: &[String],
+        attrs: &[(String, String)],
+        child_pos: usize,
+        sibling_count: usize,
+        ancestors: &[Rc<AncestorInfo>],
+        inline_decls: &[Declaration],
+        viewport_width: u32,
+        parent_vars: &Rc<HashMap<String, String>>,
+    ) -> ResolvedStyle {
+        let mut normal_raw: Vec<(usize, (u16, u16, u16))> = Vec::new();
+        let mut hover_raw: Vec<(usize, (u16, u16, u16))> = Vec::new();
+        let mut focus_raw: Vec<(usize, (u16, u16, u16))> = Vec::new();
+
+        let mut test_bucket = |bucket: &[usize]| {
+            for &p_idx in bucket {
+                let p = &self.parts[p_idx];
+                if p.matches(tag, id, classes, attrs, child_pos, sibling_count, ancestors) {
+                    match p.kind {
+                        MatchKind::Normal => normal_raw.push((p.rule_idx, p.specificity)),
+                        MatchKind::Hover => hover_raw.push((p.rule_idx, p.specificity)),
+                        MatchKind::Focus { .. } => focus_raw.push((p.rule_idx, p.specificity)),
+                    }
+                }
+            }
+        };
+
+        test_bucket(&self.universal);
+        if let Some(list) = self.by_tag.get(tag) {
+            test_bucket(list);
+        }
+        if let Some(id_val) = id
+            && let Some(list) = self.by_id.get(id_val)
+        {
+            test_bucket(list);
+        }
+        for (ci, cls) in classes.iter().enumerate() {
+            if !classes[..ci].iter().any(|prev| prev == cls)
+                && let Some(list) = self.by_class.get(cls)
+            {
+                test_bucket(list);
+            }
+        }
+
+        let normal_matches = coalesce_rule_matches(normal_raw, self.rules);
+        let hover_matches = coalesce_rule_matches(hover_raw, self.rules);
+        let focus_matches = coalesce_rule_matches(focus_raw, self.rules);
+
+        finish_resolved_style(
+            tag,
+            viewport_width,
+            parent_vars,
+            inline_decls,
+            normal_matches,
+            hover_matches,
+            focus_matches,
+        )
+    }
+}
+
+fn coalesce_rule_matches<'a>(
+    mut raw: Vec<(usize, (u16, u16, u16))>,
+    rules: &'a [CssRule],
+) -> Vec<((u16, u16, u16), usize, &'a CssRule)> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.sort_by_key(|&(idx, _)| idx);
+    let mut merged: Vec<((u16, u16, u16), usize, &'a CssRule)> = Vec::with_capacity(raw.len());
+    for (idx, spec) in raw {
+        if let Some(last) = merged.last_mut()
+            && last.1 == idx
+        {
+            if spec > last.0 {
+                last.0 = spec;
+            }
+        } else {
+            merged.push((spec, idx, &rules[idx]));
+        }
+    }
+    merged
 }
 
 /// Bir CSS seçicisinin (`h1`, `.kart`, `#baslik`, `div.kart`, `h1, h2`)
@@ -1183,9 +1720,9 @@ fn extract_border_color(val: &str) -> Option<String> {
 }
 
 /// CSS Özel Değişkenlerini (`var(--name, fallback)`) geçerli kapsama (`vars`) göre çözer.
-fn resolve_css_var_expr(raw: &str, vars: &HashMap<String, String>, depth: u8) -> String {
+fn resolve_css_var_expr<'a>(raw: &'a str, vars: &HashMap<String, String>, depth: u8) -> Cow<'a, str> {
     if depth > 8 || !raw.contains("var(") {
-        return raw.to_string();
+        return Cow::Borrowed(raw);
     }
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
@@ -1210,7 +1747,7 @@ fn resolve_css_var_expr(raw: &str, vars: &HashMap<String, String>, depth: u8) ->
         }
         let Some(end_idx) = close_pos else {
             out.push_str(&rest[vidx..]);
-            return out;
+            return Cow::Owned(out);
         };
 
         let inner = &after_start[..end_idx];
@@ -1222,19 +1759,19 @@ fn resolve_css_var_expr(raw: &str, vars: &HashMap<String, String>, depth: u8) ->
         let fallback_opt = (parts.len() > 1).then(|| parts.drain(1..).collect::<Vec<_>>().join(","));
 
         if let Some(val) = vars.get(&var_name).filter(|v| !v.trim().is_empty()) {
-            out.push_str(&resolve_css_var_expr(val.trim(), vars, depth + 1));
+            out.push_str(resolve_css_var_expr(val.trim(), vars, depth + 1).as_ref());
         } else if let Some(fb) = fallback_opt {
-            out.push_str(&resolve_css_var_expr(fb.trim(), vars, depth + 1));
+            out.push_str(resolve_css_var_expr(fb.trim(), vars, depth + 1).as_ref());
         } else {
             out.push_str(&rest[vidx..vidx + 4 + end_idx + 1]);
         }
         rest = &after_start[end_idx + 1..];
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
-fn extract_root_css_vars(rules: &[CssRule], viewport_width: u32) -> HashMap<String, String> {
+fn extract_root_css_vars(rules: &[CssRule], viewport_width: u32) -> Rc<HashMap<String, String>> {
     let mut vars = HashMap::new();
     for rule in rules {
         if !rule.matches_viewport(viewport_width) {
@@ -1258,7 +1795,7 @@ fn extract_root_css_vars(rules: &[CssRule], viewport_width: u32) -> HashMap<Stri
             }
         }
     }
-    vars
+    Rc::new(vars)
 }
 
 /// CSS piksel / uzunluk değerini (`"12px"`, `"16"`, `"calc(10px + 6px)"`, `"2em"`) bağlamla `u32` çözer.
@@ -1595,14 +2132,12 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             .strip_suffix("!important")
             .unwrap_or(decl.value.trim())
             .trim();
-        let resolved = resolve_css_var_expr(clean, &style.css_vars, 0);
-        style
-            .css_vars
-            .insert(decl.property.clone(), resolved.trim().to_string());
+        let resolved_val = resolve_css_var_expr(clean, &style.css_vars, 0).trim().to_string();
+        Rc::make_mut(&mut style.css_vars).insert(decl.property.clone(), resolved_val);
         return;
     }
     let resolved_buf = resolve_css_var_expr(&decl.value, &style.css_vars, 0);
-    let raw_val = resolved_buf.as_str();
+    let raw_val = resolved_buf.as_ref();
 
     match decl.property.as_str() {
         "color" => {
@@ -2245,11 +2780,11 @@ fn resolve_element_style(
     id: Option<&str>,
     classes: &[String],
     attrs: &[(String, String)],
-    ancestors: &[AncestorInfo],
+    ancestors: &[Rc<AncestorInfo>],
     inline_decls: &[Declaration],
     rules: &[CssRule],
     viewport_width: u32,
-    parent_vars: &HashMap<String, String>,
+    parent_vars: &Rc<HashMap<String, String>>,
 ) -> ResolvedStyle {
     resolve_element_style_pos(
         tag,
@@ -2274,32 +2809,12 @@ fn resolve_element_style_pos(
     attrs: &[(String, String)],
     child_pos: usize,
     sibling_count: usize,
-    ancestors: &[AncestorInfo],
+    ancestors: &[Rc<AncestorInfo>],
     inline_decls: &[Declaration],
     rules: &[CssRule],
     viewport_width: u32,
-    parent_vars: &HashMap<String, String>,
+    parent_vars: &Rc<HashMap<String, String>>,
 ) -> ResolvedStyle {
-    let mut style = ResolvedStyle {
-        font_size: match tag {
-            "h1" => 32,
-            "h2" => 24,
-            "h3" => 20,
-            "small" => 13,
-            _ => 16,
-        },
-        font_family: matches!(tag, "code" | "pre" | "kbd").then(|| "monospace".to_string()),
-        white_space: (tag == "pre").then(|| "pre".to_string()),
-        css_vars: parent_vars.clone(),
-        viewport_w: viewport_width,
-        display: if is_inline_html_tag(tag) {
-            "inline".to_string()
-        } else {
-            "block".to_string()
-        },
-        ..Default::default()
-    };
-
     let mut normal_matches: Vec<((u16, u16, u16), usize, &CssRule)> = Vec::new();
     let mut hover_matches: Vec<((u16, u16, u16), usize, &CssRule)> = Vec::new();
     let mut focus_matches: Vec<((u16, u16, u16), usize, &CssRule)> = Vec::new();
@@ -2380,6 +2895,46 @@ fn resolve_element_style_pos(
         }
     }
 
+    finish_resolved_style(
+        tag,
+        viewport_width,
+        parent_vars,
+        inline_decls,
+        normal_matches,
+        hover_matches,
+        focus_matches,
+    )
+}
+
+fn finish_resolved_style(
+    tag: &str,
+    viewport_width: u32,
+    parent_vars: &Rc<HashMap<String, String>>,
+    inline_decls: &[Declaration],
+    mut normal_matches: Vec<((u16, u16, u16), usize, &CssRule)>,
+    mut hover_matches: Vec<((u16, u16, u16), usize, &CssRule)>,
+    mut focus_matches: Vec<((u16, u16, u16), usize, &CssRule)>,
+) -> ResolvedStyle {
+    let mut style = ResolvedStyle {
+        font_size: match tag {
+            "h1" => 32,
+            "h2" => 24,
+            "h3" => 20,
+            "small" => 13,
+            _ => 16,
+        },
+        font_family: matches!(tag, "code" | "pre" | "kbd").then(|| "monospace".to_string()),
+        white_space: (tag == "pre").then(|| "pre".to_string()),
+        css_vars: Rc::clone(parent_vars),
+        viewport_w: viewport_width,
+        display: if is_inline_html_tag(tag) {
+            "inline".to_string()
+        } else {
+            "block".to_string()
+        },
+        ..Default::default()
+    };
+
     // CSS Kaskadı: Önce özel değişken (--*) kapsamını güncelle, sonra normal bildirileri uygula!
     normal_matches.sort_by_key(|&(spec, idx, _)| (spec, idx));
     for &(_, _, rule) in &normal_matches {
@@ -2431,7 +2986,7 @@ fn resolve_element_style_pos(
                 "border" | "border-color" | "outline-color" | "outline"
             ) {
                 let resolved_b = resolve_css_var_expr(&decl.value, &style.css_vars, 0);
-                if let Some(col) = extract_border_color(&resolved_b) {
+                if let Some(col) = extract_border_color(resolved_b.as_ref()) {
                     style.focus_border_color = Some(col);
                 }
             } else if matches!(decl.property.as_str(), "background-color" | "background") {
@@ -2473,15 +3028,19 @@ fn extract_own_attrs(node: &DomNode) -> OwnNodeAttrs {
     let attrs: Vec<(String, String)> = node
         .attributes
         .iter()
-        .map(|(k, v)| (k.to_lowercase(), v.clone()))
+        .map(|(k, v)| {
+            let key = if k.bytes().any(|b| b.is_ascii_uppercase()) {
+                k.to_lowercase()
+            } else {
+                k.clone()
+            };
+            (key, v.clone())
+        })
         .collect();
-    let mut inline_decls = Vec::new();
-    if let Some(style_val) = node.get_attribute("style") {
-        let parsed = parse_css(&format!("inline {{ {style_val} }}"));
-        if let Some(first_rule) = parsed.into_iter().next() {
-            inline_decls.extend(first_rule.declarations);
-        }
-    }
+    let inline_decls = node
+        .get_attribute("style")
+        .map(parse_inline_declarations)
+        .unwrap_or_default();
     OwnNodeAttrs {
         id,
         classes,
@@ -2536,14 +3095,14 @@ pub fn resolve_body_background_for_viewport(
     viewport_width: u32,
 ) -> Option<String> {
     let root_vars = extract_root_css_vars(rules, viewport_width);
-    let html_ancestors = vec![AncestorInfo {
+    let html_ancestors = vec![Rc::new(AncestorInfo {
         tag: "html".to_string(),
         id: None,
         classes: Vec::new(),
         attrs: Vec::new(),
         child_pos: 1,
         sibling_count: 1,
-    }];
+    })];
     if let Some(body) = find_body_node(root) {
         let own = extract_own_attrs(body);
         let style = resolve_element_style(
@@ -2629,18 +3188,19 @@ pub fn compute_layout_with_images_and_scrolls(
     let mut last_inline_height: u32 = 0;
 
     let root_vars = extract_root_css_vars(rules, viewport_width);
+    let sheet = CompiledStyleSheet::compile(rules, viewport_width);
     let initial_ctx = NodeContext {
         tag: "body".to_string(),
         viewport_width,
         inherited_css_vars: root_vars,
-        scroll_offsets: scroll_offsets.clone(),
+        scroll_offsets: Rc::new(scroll_offsets.clone()),
         ..Default::default()
     };
 
     layout_node(
         root,
         &initial_ctx,
-        rules,
+        &sheet,
         image_sizes,
         base_x,
         avail_width,
@@ -2681,7 +3241,7 @@ fn find_option_info(node: &DomNode, selected_only: bool) -> Option<(String, Stri
 fn layout_node(
     node: &DomNode,
     ctx: &NodeContext,
-    rules: &[CssRule],
+    sheet: &CompiledStyleSheet<'_>,
     image_sizes: &HashMap<String, (u32, u32)>,
     base_x: u32,
     avail_width: u32,
@@ -3110,7 +3670,7 @@ fn layout_node(
                     .filter(|n| !n.is_empty())
                     .or_else(|| Some("q".to_string()));
                 let ctrl_own = extract_own_attrs(node);
-                let ctrl_style = resolve_element_style_pos(
+                let ctrl_style = sheet.resolve_element_style_pos(
                     tag_name,
                     ctrl_own.id.as_deref(),
                     &ctrl_own.classes,
@@ -3119,7 +3679,6 @@ fn layout_node(
                     ctx.current_sibling_count.max(1),
                     &ctx.ancestors,
                     &ctrl_own.inline_decls,
-                    rules,
                     ctx.viewport_width,
                     &ctx.inherited_css_vars,
                 );
@@ -3287,7 +3846,7 @@ fn layout_node(
                 };
 
                 let ctrl_own = extract_own_attrs(node);
-                let ctrl_style = resolve_element_style_pos(
+                let ctrl_style = sheet.resolve_element_style_pos(
                     tag_name,
                     ctrl_own.id.as_deref(),
                     &ctrl_own.classes,
@@ -3296,7 +3855,6 @@ fn layout_node(
                     ctx.current_sibling_count.max(1),
                     &ctx.ancestors,
                     &ctrl_own.inline_decls,
-                    rules,
                     ctx.viewport_width,
                     &ctx.inherited_css_vars,
                 );
@@ -3375,7 +3933,7 @@ fn layout_node(
             let elem_pos = ctx.current_child_pos.max(1);
             let sib_count = ctx.current_sibling_count.max(1);
             let own = extract_own_attrs(node);
-            let mut own_style = resolve_element_style_pos(
+            let mut own_style = sheet.resolve_element_style_pos(
                 tag_name,
                 own.id.as_deref(),
                 &own.classes,
@@ -3384,7 +3942,6 @@ fn layout_node(
                 sib_count,
                 &ctx.ancestors,
                 &own.inline_decls,
-                rules,
                 ctx.viewport_width,
                 &ctx.inherited_css_vars,
             );
@@ -3437,14 +3994,14 @@ fn layout_node(
             let mut next_ctx = ctx.clone();
             next_ctx.visibility_hidden = eff_hidden;
             next_ctx.tag = tag_name.clone();
-            next_ctx.ancestors.push(AncestorInfo {
+            next_ctx.ancestors.push(Rc::new(AncestorInfo {
                 tag: tag_name.clone(),
                 id: own.id,
                 classes: own.classes,
                 attrs: own.attrs,
                 child_pos: elem_pos,
                 sibling_count: sib_count,
-            });
+            }));
             if let Some(href_val) = node.get_attribute("href") {
                 next_ctx.href = Some(href_val.to_string());
                 if own_style.color == "black" {
@@ -3629,7 +4186,7 @@ fn layout_node(
                             return false;
                         };
                         let co = extract_own_attrs(ch);
-                        let cs = resolve_element_style_pos(
+                        let cs = sheet.resolve_element_style_pos(
                             ctag,
                             co.id.as_deref(),
                             &co.classes,
@@ -3638,7 +4195,6 @@ fn layout_node(
                             raw_sibs,
                             &next_ctx.ancestors,
                             &co.inline_decls,
-                            rules,
                             ctx.viewport_width,
                             &next_ctx.inherited_css_vars,
                         );
@@ -3669,7 +4225,7 @@ fn layout_node(
                     node,
                     &own_style,
                     &next_ctx,
-                    rules,
+                    sheet,
                     image_sizes,
                     flow_base_x,
                     box_avail_w,
@@ -3697,7 +4253,7 @@ fn layout_node(
                     .iter()
                     .map(|item| {
                         let c_own = extract_own_attrs(item);
-                        let c_style = resolve_element_style(
+                        let c_style = sheet.resolve_element_style(
                             match &item.node_type {
                                 NodeType::Element(t) => t.as_str(),
                                 _ => "div",
@@ -3707,7 +4263,6 @@ fn layout_node(
                             &c_own.attrs,
                             &next_ctx.ancestors,
                             &c_own.inline_decls,
-                            rules,
                             ctx.viewport_width,
                             &next_ctx.inherited_css_vars,
                         );
@@ -3786,7 +4341,7 @@ fn layout_node(
                     None
                 };
 
-                next_ctx.current_style = own_style.clone();
+                next_ctx.current_style = Rc::new(own_style.clone());
                 let flex_sibs = flex_items.len().max(1);
                 let mut col_x = start_x + pad_l;
                 let inner_y = start_y + pad_t;
@@ -3806,7 +4361,7 @@ fn layout_node(
                     layout_node(
                         item,
                         &item_ctx,
-                        rules,
+                        sheet,
                         image_sizes,
                         col_x,
                         cw,
@@ -3929,7 +4484,7 @@ fn layout_node(
                 }
                 let grid_start_y = *flow_y + pad_t;
                 let grid_child_start = container_idx.map_or(elem_box_start, |(ci, _)| ci + 1);
-                next_ctx.current_style = own_style.clone();
+                next_ctx.current_style = Rc::new(own_style.clone());
 
                 struct GridPlacement<'a> {
                     item: &'a DomNode,
@@ -3968,14 +4523,13 @@ fn layout_node(
                         _ => "div".to_string(),
                     };
                     let i_own = extract_own_attrs(item);
-                    let i_style = resolve_element_style(
+                    let i_style = sheet.resolve_element_style(
                         &i_tag,
                         i_own.id.as_deref(),
                         &i_own.classes,
                         &i_own.attrs,
                         &next_ctx.ancestors,
                         &i_own.inline_decls,
-                        rules,
                         ctx.viewport_width,
                         &next_ctx.inherited_css_vars,
                     );
@@ -4073,7 +4627,7 @@ fn layout_node(
                     layout_node(
                         p.item,
                         &item_ctx,
-                        rules,
+                        sheet,
                         image_sizes,
                         col_x,
                         cw,
@@ -4255,14 +4809,13 @@ fn layout_node(
                             _ => "div".to_string(),
                         };
                         let c_own = extract_own_attrs(item);
-                        let c_style = resolve_element_style(
+                        let c_style = sheet.resolve_element_style(
                             &c_tag,
                             c_own.id.as_deref(),
                             &c_own.classes,
                             &c_own.attrs,
                             &next_ctx.ancestors,
                             &c_own.inline_decls,
-                            rules,
                             ctx.viewport_width,
                             &next_ctx.inherited_css_vars,
                         );
@@ -4306,7 +4859,7 @@ fn layout_node(
 
                 let start_y = *flow_y + pad_t;
                 let flex_child_start = container_idx.map_or(elem_box_start, |(ci, _)| ci + 1);
-                next_ctx.current_style = own_style.clone();
+                next_ctx.current_style = Rc::new(own_style.clone());
                 let flex_sibs = flex_items.len().max(1);
 
                 struct FlexPlaced {
@@ -4339,7 +4892,7 @@ fn layout_node(
                         layout_node(
                             item,
                             &item_ctx,
-                            rules,
+                            sheet,
                             image_sizes,
                             inner_x,
                             cw,
@@ -4561,7 +5114,7 @@ fn layout_node(
                             layout_node(
                                 flex_items[idx],
                                 &item_ctx,
-                                rules,
+                                sheet,
                                 image_sizes,
                                 inner_x,
                                 cw,
@@ -4741,7 +5294,7 @@ fn layout_node(
                 });
 
                 next_ctx.container_painted_bg = true;
-                next_ctx.current_style = own_style.clone();
+                next_ctx.current_style = Rc::new(own_style.clone());
                 *flow_y += pad_t;
                 let inner_x = flow_base_x + pad_l;
                 let inner_w = box_avail_w.saturating_sub(pad_l + pad_r).max(80);
@@ -4765,7 +5318,7 @@ fn layout_node(
                     layout_node(
                         child,
                         &child_ctx,
-                        rules,
+                        sheet,
                         image_sizes,
                         inner_x,
                         inner_w,
@@ -4813,7 +5366,7 @@ fn layout_node(
             } else {
                 // 3. Normal blok / inline element çocukları
                 let block_start_y = *flow_y;
-                next_ctx.current_style = own_style.clone();
+                next_ctx.current_style = Rc::new(own_style.clone());
                 let child_sibs = node
                     .children
                     .iter()
@@ -4831,7 +5384,7 @@ fn layout_node(
                     layout_node(
                         child,
                         &child_ctx,
-                        rules,
+                        sheet,
                         image_sizes,
                         flow_base_x,
                         box_avail_w,
@@ -4989,7 +5542,7 @@ fn layout_node(
 
         NodeType::Text(text) => {
             let current_tag = ctx.tag.as_str();
-            let mut style = ctx.current_style.clone();
+            let mut style = (*ctx.current_style).clone();
 
             if ctx.href.is_some() && style.color == "black" {
                 style.color = "#1d4ed8".to_string();
@@ -5596,7 +6149,7 @@ fn compute_table_column_widths(
     avail_w: u32,
     gap: u32,
     parent_ctx: &NodeContext,
-    rules: &[CssRule],
+    sheet: &CompiledStyleSheet<'_>,
 ) -> Vec<u32> {
     let total_gaps = gap.saturating_mul((col_count as u32).saturating_sub(1));
     let usable_w = avail_w.saturating_sub(total_gaps).max(col_count as u32 * 40);
@@ -5615,14 +6168,13 @@ fn compute_table_column_widths(
                     NodeType::Element(t) => t.as_str(),
                     _ => "td",
                 };
-                let c_style = resolve_element_style(
+                let c_style = sheet.resolve_element_style(
                     tag,
                     c_own.id.as_deref(),
                     &c_own.classes,
                     &c_own.attrs,
                     &parent_ctx.ancestors,
                     &c_own.inline_decls,
-                    rules,
                     parent_ctx.viewport_width,
                     &parent_ctx.inherited_css_vars,
                 );
@@ -5680,7 +6232,7 @@ fn layout_table_element(
     node: &DomNode,
     table_style: &ResolvedStyle,
     table_ctx: &NodeContext,
-    rules: &[CssRule],
+    sheet: &CompiledStyleSheet<'_>,
     image_sizes: &HashMap<String, (u32, u32)>,
     flow_base_x: u32,
     box_avail_w: u32,
@@ -5747,14 +6299,14 @@ fn layout_table_element(
     };
 
     let mut row_ctx = table_ctx.clone();
-    row_ctx.current_style = table_style.clone();
+    row_ctx.current_style = Rc::new(table_style.clone());
     let col_widths = compute_table_column_widths(
         &rows_cells,
         col_count,
         box_avail_w,
         gap,
         &row_ctx,
-        rules,
+        sheet,
     );
 
     let mut row_start_y = *flow_y;
@@ -5763,16 +6315,16 @@ fn layout_table_element(
         let tr_own = extract_own_attrs(tr_node);
         let mut tr_ancestors = row_ctx.ancestors.clone();
         if let Some(sec_tag) = section_opt {
-            tr_ancestors.push(AncestorInfo {
+            tr_ancestors.push(Rc::new(AncestorInfo {
                 tag: sec_tag.to_string(),
                 id: None,
                 classes: Vec::new(),
                 attrs: Vec::new(),
                 child_pos: 1,
                 sibling_count: 1,
-            });
+            }));
         }
-        let tr_style = resolve_element_style_pos(
+        let tr_style = sheet.resolve_element_style_pos(
             "tr",
             tr_own.id.as_deref(),
             &tr_own.classes,
@@ -5781,20 +6333,19 @@ fn layout_table_element(
             tr_sibs,
             &tr_ancestors,
             &tr_own.inline_decls,
-            rules,
             row_ctx.viewport_width,
             &row_ctx.inherited_css_vars,
         );
         let mut cell_parent_ctx = row_ctx.clone();
         cell_parent_ctx.ancestors = tr_ancestors;
-        cell_parent_ctx.ancestors.push(AncestorInfo {
+        cell_parent_ctx.ancestors.push(Rc::new(AncestorInfo {
             tag: "tr".to_string(),
             id: tr_own.id.clone(),
             classes: tr_own.classes.clone(),
             attrs: tr_own.attrs.clone(),
             child_pos: tr_pos,
             sibling_count: tr_sibs,
-        });
+        }));
 
         let mut col_idx = 0usize;
         let mut cell_x = flow_base_x;
@@ -5818,7 +6369,7 @@ fn layout_table_element(
                 _ => "td",
             };
             let cell_own = extract_own_attrs(cell);
-            let mut cell_style = resolve_element_style_pos(
+            let mut cell_style = sheet.resolve_element_style_pos(
                 cell_tag,
                 cell_own.id.as_deref(),
                 &cell_own.classes,
@@ -5827,7 +6378,6 @@ fn layout_table_element(
                 cell_sibs,
                 &cell_parent_ctx.ancestors,
                 &cell_own.inline_decls,
-                rules,
                 cell_parent_ctx.viewport_width,
                 &cell_parent_ctx.inherited_css_vars,
             );
@@ -5856,15 +6406,15 @@ fn layout_table_element(
             inner_ctx.visibility_hidden =
                 resolve_visibility_hidden(&cell_style, cell_parent_ctx.visibility_hidden);
             inner_ctx.tag = cell_tag.to_string();
-            inner_ctx.current_style = cell_style.clone();
-            inner_ctx.ancestors.push(AncestorInfo {
+            inner_ctx.current_style = Rc::new(cell_style.clone());
+            inner_ctx.ancestors.push(Rc::new(AncestorInfo {
                 tag: cell_tag.to_string(),
                 id: cell_own.id.clone(),
                 classes: cell_own.classes.clone(),
                 attrs: cell_own.attrs.clone(),
                 child_pos: cell_pos,
                 sibling_count: cell_sibs,
-            });
+            }));
 
             if has_cell_frame {
                 let pad_x = if cell_style.has_explicit_padding {
@@ -5972,7 +6522,7 @@ fn layout_table_element(
                 layout_node(
                     child,
                     &c_ctx,
-                    rules,
+                    sheet,
                     image_sizes,
                     inner_x,
                     inner_w,
@@ -7100,5 +7650,49 @@ mod tests {
         assert_eq!(sticky_a_box.sticky_top, None);
         assert_eq!(sticky_a_box.sticky_bottom, Some(10));
         assert!(sticky_a_box.sticky_bounds.is_some());
+    }
+
+    #[test]
+    fn test_compiled_stylesheet_large_dom_and_rules_fast() {
+        let mut css = String::from(":root { ");
+        for i in 0..250 {
+            css.push_str(&format!("--var-{i}: #123456; "));
+        }
+        css.push_str("--vurgulu-arka: #dbeafe; --vurgulu-yazi: #1e3a8a; }\n");
+        for i in 0..1200 {
+            css.push_str(&format!(
+                ".kural-{i}, .kural-{i}:hover, .baska-{i} > span:not(.pasif)::before {{ color: var(--var-0); margin-top: 2px; }}\n"
+            ));
+        }
+        css.push_str(
+            ".wiki-kart > .satir .etiket:not(.gizli) { color: var(--vurgulu-yazi); background-color: var(--vurgulu-arka); padding: 6px; }\n",
+        );
+
+        let mut html = String::from("<body><div class=\"wiki-kart\">");
+        for i in 0..500 {
+            html.push_str(&format!(
+                "<div class=\"satir kural-{}\"><span class=\"etiket\">Oge {i}</span><a href=\"/m/{i}\">Baglanti</a><small class=\"kural-{}\">Alt</small></div>",
+                i % 200,
+                i % 300
+            ));
+        }
+        html.push_str("</div></body>");
+
+        let start = std::time::Instant::now();
+        let dom = parse_html(&html);
+        let rules = parse_css(&css);
+        let boxes = compute_layout(&dom, &rules, 1280);
+        let elapsed = start.elapsed();
+
+        let matched = boxes
+            .iter()
+            .find(|b| b.text == "Oge 0")
+            .expect("Hedef etiket kutusu uretilmeli");
+        assert_eq!(matched.color, "#1e3a8a");
+        assert_eq!(matched.bg_color.as_deref(), Some("#dbeafe"));
+        assert!(
+            elapsed.as_secs_f32() < 3.0,
+            "Buyuk DOM/CSS yerlesimi beklenenden yavas: {elapsed:?}"
+        );
     }
 }

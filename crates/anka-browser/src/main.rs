@@ -145,6 +145,13 @@ impl LoadedPage {
             }
         }
 
+        self.display_list = cizim_listesi;
+        self.refresh_status_message();
+    }
+
+    /// Mevcut yüklenen sayfanın üst bilgi/önbellek/kalkan/JS durum satırını yeniden hesaplar
+    /// (yerleşimi tekrar çalıştırmadan `status_message` alanını günceller).
+    pub fn refresh_status_message(&mut self) {
         let protokol_etiketi = match self.parsed_url.as_ref().map(|u| u.scheme.as_str()) {
             Some("https") => "HTTPS/TLS",
             Some("file") => "FILE",
@@ -176,12 +183,11 @@ impl LoadedPage {
             protokol_etiketi,
             self.status_code,
             self.body_len,
-            cizim_listesi.len(),
+            self.display_list.len(),
             onbellek_notu,
             kalkan_notu,
             js_notu
         );
-        self.display_list = cizim_listesi;
     }
 
     /// Bekleyen vadesi dolan `setTimeout(...)` zamanlayıcılarını ve onların tetiklediği `fetch(...)`
@@ -1951,7 +1957,7 @@ pub fn motoru_calistir_onbellekli(
     page.from_cache = from_cache;
     page.cache_hits = http_cache.hits;
     if from_cache || page.cache_hits > 0 {
-        page.re_render(viewport_width);
+        page.refresh_status_message();
     }
     page
 }
