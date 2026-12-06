@@ -1185,6 +1185,8 @@ pub struct PaintCommand {
     pub scroll_offset_y: u32,
     pub object_fit: u8,
     pub progress_pct: Option<u8>,
+    pub clip_rect: Option<(i32, i32, i32, i32)>,
+    pub rotate_mdeg: i32,
 }
 
 /// CSS `object-fit: fill | contain | cover` için kaynak ve hedef piksel dikdörtgenleri.
@@ -1522,6 +1524,8 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             scroll_offset_y: b.scroll_offset_y,
             object_fit: b.object_fit,
             progress_pct: b.progress_pct,
+            clip_rect: b.clip_rect,
+            rotate_mdeg: b.rotate_mdeg,
         });
     }
 

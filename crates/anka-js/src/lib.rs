@@ -56,6 +56,10 @@ impl JsValue {
             JsValue::Object(map) => {
                 if let Some(JsValue::Number(ms)) = map.get("__date_ms") {
                     format_js_date_utc(*ms)
+                } else if let Some(JsValue::Str(href)) = map.get("__url_href") {
+                    href.clone()
+                } else if map.contains_key("__usp_pairs") {
+                    serialize_usp_pairs(map)
                 } else {
                     "[object Object]".to_string()
                 }
@@ -108,6 +112,8 @@ enum Token {
     Let,
     Const,
     Var,
+    Async,
+    Await,
     Function,
     If,
     Else,
@@ -194,6 +200,7 @@ fn wrap_error_object(val: JsValue) -> JsValue {
 struct JsFunction {
     params: Vec<String>,
     body: Vec<Token>,
+    is_async: bool,
 }
 
 /// Ham JavaScript kaynak kodunu token listesine dönüştüren Lexer (Sözcük Ayrıştırıcı):
@@ -279,6 +286,8 @@ fn tokenize(src: &str) -> Vec<Token> {
                 "let" => Token::Let,
                 "const" => Token::Const,
                 "var" => Token::Var,
+                "async" => Token::Async,
+                "await" => Token::Await,
                 "function" => Token::Function,
                 "if" => Token::If,
                 "else" => Token::Else,
@@ -483,6 +492,24 @@ struct JsPromiseAllWaiter {
     member_ids: Vec<Option<u64>>,
 }
 
+#[derive(Debug, Clone)]
+struct AsyncTryFrame {
+    catch_param: Option<String>,
+    catch_body: Vec<Token>,
+    finally_body: Vec<Token>,
+    after_tokens: Vec<Token>,
+}
+
+#[derive(Debug, Clone)]
+struct JsAsyncContinuation {
+    ret_pid: u64,
+    assign_var: Option<String>,
+    is_return_await: bool,
+    rest_tokens: Vec<Token>,
+    param_bindings: Vec<(String, JsValue)>,
+    catch_frames: Vec<AsyncTryFrame>,
+}
+
 /// Her bir tarayıcı sekmesine ait canlı JavaScript çalışma ortamı (Runtime):
 /// Değişkenleri (`let sayac = 0`), fonksiyonları (`function artir() { ... }`),
 /// `document.title` güncellemesini ve `console.log(...)` kayıtlarını saklar!
@@ -505,6 +532,9 @@ pub struct JsRuntime {
     promise_then_links: HashMap<u64, Vec<JsThenLink>>,
     promise_bridge_targets: HashMap<u64, Vec<u64>>,
     promise_all_waiters: Vec<JsPromiseAllWaiter>,
+    async_conts: HashMap<u64, JsAsyncContinuation>,
+    next_async_cont_id: u64,
+    next_async_tmp_id: u64,
     /// Origin'e özel kalıcı istemci deposu (`localStorage`)
     pub local_storage: BTreeMap<String, String>,
     /// Sekme ömrüne özel oturum deposu (`sessionStorage`)
@@ -748,6 +778,17 @@ impl JsRuntime {
         let Some(func) = self.functions.get(name).cloned() else {
             return JsValue::Undefined;
         };
+        if func.is_async {
+            let ret_pid = self.alloc_promise();
+            let param_bindings: Vec<(String, JsValue)> = func
+                .params
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| (p.clone(), args.get(idx).cloned().unwrap_or(JsValue::Undefined)))
+                .collect();
+            self.run_async_with_params(ret_pid, func.body, param_bindings, Vec::new(), dom, steps);
+            return JsValue::Promise(ret_pid);
+        }
         let mut saved = Vec::new();
         for (idx, param) in func.params.iter().enumerate() {
             saved.push((param.clone(), self.variables.get(param).cloned()));
@@ -775,6 +816,534 @@ impl JsRuntime {
         }
     }
 
+    fn run_async_with_params(
+        &mut self,
+        ret_pid: u64,
+        stream: Vec<Token>,
+        mut param_bindings: Vec<(String, JsValue)>,
+        catch_frames: Vec<AsyncTryFrame>,
+        dom: &mut DomNode,
+        steps: &mut usize,
+    ) {
+        let mut saved = Vec::with_capacity(param_bindings.len());
+        for (pname, pval) in &param_bindings {
+            saved.push((pname.clone(), self.variables.get(pname).cloned()));
+            self.variables.insert(pname.clone(), pval.clone());
+        }
+        let mut state_stream = stream;
+        let mut state_catch = catch_frames;
+        let mut pos = 0usize;
+
+        enum AsyncStepBreak {
+            Suspend(u64, Option<String>, bool, Vec<Token>, Vec<AsyncTryFrame>),
+            Fulfilled(JsValue),
+            Rejected(JsValue),
+        }
+
+        let outcome = loop {
+            if *steps >= 10_000 {
+                break AsyncStepBreak::Fulfilled(JsValue::Undefined);
+            }
+            *steps += 1;
+
+            while pos < state_stream.len() && matches!(state_stream[pos], Token::Semicolon) {
+                pos += 1;
+            }
+            if pos >= state_stream.len() {
+                if let Some(frame) = state_catch.pop() {
+                    if !frame.finally_body.is_empty() {
+                        let mut next = frame.finally_body;
+                        next.extend(frame.after_tokens);
+                        state_stream = next;
+                        pos = 0;
+                        continue;
+                    }
+                    state_stream = frame.after_tokens;
+                    pos = 0;
+                    continue;
+                }
+                break AsyncStepBreak::Fulfilled(JsValue::Undefined);
+            }
+
+            // Try bloğu `await` içeriyorsa coroutine catch yığınına it:
+            if matches!(state_stream.get(pos), Some(Token::Try)) {
+                let mut scan = pos + 1;
+                let try_body = extract_brace_block(&state_stream, &mut scan);
+                let mut catch_param: Option<String> = None;
+                let mut catch_body = Vec::new();
+                if matches!(state_stream.get(scan), Some(Token::Catch)) {
+                    scan += 1;
+                    if matches!(state_stream.get(scan), Some(Token::LParen)) {
+                        scan += 1;
+                        if let Some(Token::Ident(pname)) = state_stream.get(scan).cloned() {
+                            catch_param = Some(pname);
+                        }
+                        while scan < state_stream.len() && !matches!(state_stream[scan], Token::RParen) {
+                            scan += 1;
+                        }
+                        if matches!(state_stream.get(scan), Some(Token::RParen)) {
+                            scan += 1;
+                        }
+                    }
+                    if matches!(state_stream.get(scan), Some(Token::LBrace)) {
+                        catch_body = extract_brace_block(&state_stream, &mut scan);
+                    }
+                }
+                let finally_body = if matches!(state_stream.get(scan), Some(Token::Finally)) {
+                    scan += 1;
+                    if matches!(state_stream.get(scan), Some(Token::LBrace)) {
+                        extract_brace_block(&state_stream, &mut scan)
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                if tokens_contain_await_shallow(&try_body)
+                    || tokens_contain_await_shallow(&catch_body)
+                    || tokens_contain_await_shallow(&finally_body)
+                {
+                    let after_tokens = state_stream[scan..].to_vec();
+                    state_catch.push(AsyncTryFrame {
+                        catch_param,
+                        catch_body,
+                        finally_body,
+                        after_tokens,
+                    });
+                    state_stream = try_body;
+                    pos = 0;
+                    continue;
+                }
+            }
+
+            // `if (...) { ... } else { ... }` `await` içeriyorsa dallanıp sürdür:
+            if matches!(state_stream.get(pos), Some(Token::If)) {
+                let mut scan = pos + 1;
+                let cond_toks = extract_paren_block(&state_stream, &mut scan);
+                let then_blk = if matches!(state_stream.get(scan), Some(Token::LBrace)) {
+                    extract_brace_block(&state_stream, &mut scan)
+                } else {
+                    Vec::new()
+                };
+                let else_blk = if matches!(state_stream.get(scan), Some(Token::Else)) {
+                    scan += 1;
+                    if matches!(state_stream.get(scan), Some(Token::LBrace)) {
+                        extract_brace_block(&state_stream, &mut scan)
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                if tokens_contain_await_shallow(&cond_toks)
+                    || tokens_contain_await_shallow(&then_blk)
+                    || tokens_contain_await_shallow(&else_blk)
+                {
+                    if let Some((tmp_stmt, rewritten_cond)) =
+                        self.try_hoist_await_expr(&cond_toks)
+                    {
+                        let mut next = tmp_stmt;
+                        next.push(Token::If);
+                        next.push(Token::LParen);
+                        next.extend(rewritten_cond);
+                        next.push(Token::RParen);
+                        next.push(Token::LBrace);
+                        next.extend(then_blk);
+                        next.push(Token::RBrace);
+                        if !else_blk.is_empty() {
+                            next.push(Token::Else);
+                            next.push(Token::LBrace);
+                            next.extend(else_blk);
+                            next.push(Token::RBrace);
+                        }
+                        next.extend_from_slice(&state_stream[scan..]);
+                        state_stream = next;
+                        pos = 0;
+                        continue;
+                    }
+                    let mut cpos = 0;
+                    let cond_ok = self.eval_expr(&cond_toks, &mut cpos, dom, steps).is_truthy();
+                    if let Some(err) = self.pending_throw.take() {
+                        match self.handle_async_exception(err, &mut state_catch, &mut state_stream, &mut pos, &mut param_bindings, dom) {
+                            Ok(()) => continue,
+                            Err(fatal) => break AsyncStepBreak::Rejected(fatal),
+                        }
+                    }
+                    let chosen = if cond_ok { then_blk } else { else_blk };
+                    let mut next = chosen;
+                    next.extend_from_slice(&state_stream[scan..]);
+                    state_stream = next;
+                    pos = 0;
+                    continue;
+                }
+            }
+
+            // `while (...) { ... }` gövdesinde `await` varsa adım adım aç:
+            if matches!(state_stream.get(pos), Some(Token::While)) {
+                let mut scan = pos + 1;
+                let cond_toks = extract_paren_block(&state_stream, &mut scan);
+                let body_blk = if matches!(state_stream.get(scan), Some(Token::LBrace)) {
+                    extract_brace_block(&state_stream, &mut scan)
+                } else {
+                    Vec::new()
+                };
+                if tokens_contain_await_shallow(&body_blk) {
+                    let mut cpos = 0;
+                    let cond_ok = self.eval_expr(&cond_toks, &mut cpos, dom, steps).is_truthy();
+                    if let Some(err) = self.pending_throw.take() {
+                        match self.handle_async_exception(err, &mut state_catch, &mut state_stream, &mut pos, &mut param_bindings, dom) {
+                            Ok(()) => continue,
+                            Err(fatal) => break AsyncStepBreak::Rejected(fatal),
+                        }
+                    }
+                    if cond_ok {
+                        let mut next = body_blk;
+                        next.extend_from_slice(&state_stream[pos..]);
+                        state_stream = next;
+                        pos = 0;
+                        continue;
+                    } else {
+                        pos = scan;
+                        continue;
+                    }
+                }
+            }
+
+            let stmt_end = next_statement_end(&state_stream, pos);
+            let stmt = &state_stream[pos..stmt_end];
+
+            if tokens_contain_await_shallow(stmt) {
+                let stmt_trim_end = stmt
+                    .iter()
+                    .rposition(|t| !matches!(t, Token::Semicolon))
+                    .map_or(0, |i| i + 1);
+                let core = &stmt[..stmt_trim_end];
+
+                // Doğrudan formlar:
+                // 1) `return await expr;`
+                // 2) `let/const/var name = await expr;`
+                // 3) `name = await expr;`
+                // 4) `await expr;`
+                enum DirectAwaitKind<'a> {
+                    Return(&'a [Token]),
+                    VarDecl(String, &'a [Token]),
+                    Assign(String, &'a [Token]),
+                    Expr(&'a [Token]),
+                }
+                let direct_opt = match core {
+                    [Token::Return, Token::Await, rest @ ..]
+                        if !tokens_contain_await_shallow(rest) =>
+                    {
+                        Some(DirectAwaitKind::Return(rest))
+                    }
+                    [Token::Let | Token::Const | Token::Var, Token::Ident(vn), Token::Eq, Token::Await, rest @ ..]
+                        if !tokens_contain_await_shallow(rest) =>
+                    {
+                        Some(DirectAwaitKind::VarDecl(vn.clone(), rest))
+                    }
+                    [Token::Ident(vn), Token::Eq, Token::Await, rest @ ..]
+                        if !tokens_contain_await_shallow(rest) =>
+                    {
+                        Some(DirectAwaitKind::Assign(vn.clone(), rest))
+                    }
+                    [Token::Await, rest @ ..] if !tokens_contain_await_shallow(rest) => {
+                        Some(DirectAwaitKind::Expr(rest))
+                    }
+                    _ => None,
+                };
+
+                if let Some(kind) = direct_opt {
+                    let (is_ret, assign_var, rhs_toks) = match kind {
+                        DirectAwaitKind::Return(r) => (true, None, r),
+                        DirectAwaitKind::VarDecl(n, r) | DirectAwaitKind::Assign(n, r) => {
+                            (false, Some(n), r)
+                        }
+                        DirectAwaitKind::Expr(r) => (false, None, r),
+                    };
+                    let mut epos = 0;
+                    let awaited = self.eval_expr(rhs_toks, &mut epos, dom, steps);
+                    if let Some(err) = self.pending_throw.take() {
+                        match self.handle_async_exception(err, &mut state_catch, &mut state_stream, &mut pos, &mut param_bindings, dom) {
+                            Ok(()) => continue,
+                            Err(fatal) => break AsyncStepBreak::Rejected(fatal),
+                        }
+                    }
+                    match awaited {
+                        JsValue::Promise(wpid) => {
+                            if let Some(settled) = self.resolved_promises.get(&wpid).cloned() {
+                                match settled {
+                                    PromiseOutcome::Fulfilled(v) => {
+                                        if is_ret {
+                                            break AsyncStepBreak::Fulfilled(v);
+                                        }
+                                        if let Some(vn) = assign_var {
+                                            self.variables.insert(vn.clone(), v.clone());
+                                            if let Some((_, bv)) = param_bindings.iter_mut().find(|(p, _)| *p == vn) {
+                                                *bv = v;
+                                            }
+                                        }
+                                        pos = stmt_end;
+                                        continue;
+                                    }
+                                    PromiseOutcome::Rejected(err) => {
+                                        match self.handle_async_exception(err, &mut state_catch, &mut state_stream, &mut pos, &mut param_bindings, dom) {
+                                            Ok(()) => continue,
+                                            Err(fatal) => break AsyncStepBreak::Rejected(fatal),
+                                        }
+                                    }
+                                }
+                            } else {
+                                break AsyncStepBreak::Suspend(
+                                    wpid,
+                                    assign_var,
+                                    is_ret,
+                                    state_stream[stmt_end..].to_vec(),
+                                    state_catch,
+                                );
+                            }
+                        }
+                        other => {
+                            if is_ret {
+                                break AsyncStepBreak::Fulfilled(other);
+                            }
+                            if let Some(vn) = assign_var {
+                                self.variables.insert(vn.clone(), other.clone());
+                                if let Some((_, bv)) = param_bindings.iter_mut().find(|(p, _)| *p == vn) {
+                                    *bv = other;
+                                }
+                            }
+                            pos = stmt_end;
+                            continue;
+                        }
+                    }
+                } else if let Some((tmp_stmt, rewritten_stmt)) = self.try_hoist_await_expr(core) {
+                    let mut next = tmp_stmt;
+                    next.extend(rewritten_stmt);
+                    next.push(Token::Semicolon);
+                    next.extend_from_slice(&state_stream[stmt_end..]);
+                    state_stream = next;
+                    pos = 0;
+                    continue;
+                }
+            }
+
+            let stmt_owned = stmt.to_vec();
+            match self.exec_block_flow(&stmt_owned, dom, steps) {
+                LoopFlow::Normal(_) => {
+                    pos = stmt_end;
+                }
+                LoopFlow::Return(v) => break AsyncStepBreak::Fulfilled(v),
+                LoopFlow::Throw(err) => {
+                    match self.handle_async_exception(err, &mut state_catch, &mut state_stream, &mut pos, &mut param_bindings, dom) {
+                        Ok(()) => continue,
+                        Err(fatal) => break AsyncStepBreak::Rejected(fatal),
+                    }
+                }
+                LoopFlow::Break | LoopFlow::Continue => {
+                    pos = stmt_end;
+                }
+            }
+        };
+
+        for (pname, old_val) in saved {
+            match old_val {
+                Some(v) => {
+                    self.variables.insert(pname, v);
+                }
+                None => {
+                    self.variables.remove(&pname);
+                }
+            }
+        }
+
+        match outcome {
+            AsyncStepBreak::Fulfilled(v) => {
+                self.settle_promise(ret_pid, PromiseOutcome::Fulfilled(v), dom);
+            }
+            AsyncStepBreak::Rejected(err) => {
+                self.settle_promise(ret_pid, PromiseOutcome::Rejected(err), dom);
+            }
+            AsyncStepBreak::Suspend(wpid, assign_var, is_return_await, rest_tokens, catch_frames) => {
+                self.next_async_cont_id += 1;
+                let cid = self.next_async_cont_id;
+                self.async_conts.insert(
+                    cid,
+                    JsAsyncContinuation {
+                        ret_pid,
+                        assign_var,
+                        is_return_await,
+                        rest_tokens,
+                        param_bindings,
+                        catch_frames,
+                    },
+                );
+                self.attach_promise_link(
+                    wpid,
+                    Some(format!("__anka_async_ok_{cid}()")),
+                    Some(format!("__anka_async_err_{cid}()")),
+                    false,
+                    dom,
+                );
+            }
+        }
+    }
+
+    fn handle_async_exception(
+        &mut self,
+        err_val: JsValue,
+        catch_frames: &mut Vec<AsyncTryFrame>,
+        state_stream: &mut Vec<Token>,
+        pos: &mut usize,
+        param_bindings: &mut Vec<(String, JsValue)>,
+        dom: &mut DomNode,
+    ) -> Result<(), JsValue> {
+        while let Some(frame) = catch_frames.pop() {
+            if !frame.catch_body.is_empty() {
+                if let Some(ref cp) = frame.catch_param {
+                    let wrapped = wrap_error_object(err_val);
+                    self.variables.insert(cp.clone(), wrapped.clone());
+                    if let Some((_, bv)) = param_bindings.iter_mut().find(|(p, _)| p == cp) {
+                        *bv = wrapped;
+                    }
+                }
+                let mut next = frame.catch_body;
+                if !frame.finally_body.is_empty() {
+                    catch_frames.push(AsyncTryFrame {
+                        catch_param: None,
+                        catch_body: Vec::new(),
+                        finally_body: frame.finally_body,
+                        after_tokens: frame.after_tokens,
+                    });
+                } else {
+                    next.extend(frame.after_tokens);
+                }
+                *state_stream = next;
+                *pos = 0;
+                return Ok(());
+            }
+            if !frame.finally_body.is_empty() {
+                let mut fin_steps = 0usize;
+                let fin_res = self.exec_block_flow(&frame.finally_body, dom, &mut fin_steps);
+                if let LoopFlow::Throw(e2) = fin_res {
+                    return self.handle_async_exception(
+                        e2,
+                        catch_frames,
+                        state_stream,
+                        pos,
+                        param_bindings,
+                        dom,
+                    );
+                }
+            }
+        }
+        Err(err_val)
+    }
+
+    fn try_hoist_await_expr(&mut self, toks: &[Token]) -> Option<(Vec<Token>, Vec<Token>)> {
+        let mut inner_aw_idx: Option<usize> = None;
+        let mut inner_op_end = 0usize;
+        let mut fn_depth = 0usize;
+        let mut brace_fn = 0usize;
+        for (i, t) in toks.iter().enumerate() {
+            match t {
+                Token::Function => fn_depth = 1,
+                Token::LBrace if fn_depth == 1 => {
+                    fn_depth = 0;
+                    brace_fn += 1;
+                }
+                Token::RBrace if brace_fn > 0 => brace_fn -= 1,
+                Token::Await if brace_fn == 0 => {
+                    let op_end = await_operand_end(toks, i + 1);
+                    if !tokens_contain_await_shallow(&toks[i + 1..op_end]) {
+                        inner_aw_idx = Some(i);
+                        inner_op_end = op_end;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let aw_idx = inner_aw_idx?;
+        self.next_async_tmp_id += 1;
+        let tmp_name = format!("__anka_aw_tmp_{}", self.next_async_tmp_id);
+        let mut tmp_stmt = vec![
+            Token::Let,
+            Token::Ident(tmp_name.clone()),
+            Token::Eq,
+            Token::Await,
+        ];
+        tmp_stmt.extend_from_slice(&toks[aw_idx + 1..inner_op_end]);
+        tmp_stmt.push(Token::Semicolon);
+
+        let mut rewritten = Vec::with_capacity(toks.len());
+        rewritten.extend_from_slice(&toks[..aw_idx]);
+        rewritten.push(Token::Ident(tmp_name));
+        rewritten.extend_from_slice(&toks[inner_op_end..]);
+        Some((tmp_stmt, rewritten))
+    }
+
+    fn resume_async_cont(
+        &mut self,
+        cid: u64,
+        res: Result<JsValue, JsValue>,
+        dom: &mut DomNode,
+    ) -> JsValue {
+        let Some(mut cont) = self.async_conts.remove(&cid) else {
+            return JsValue::Undefined;
+        };
+        let mut steps = 0usize;
+        match res {
+            Ok(val) => {
+                if cont.is_return_await {
+                    self.settle_promise(cont.ret_pid, PromiseOutcome::Fulfilled(val), dom);
+                    return JsValue::Undefined;
+                }
+                if let Some(vn) = cont.assign_var {
+                    if let Some((_, bv)) = cont.param_bindings.iter_mut().find(|(p, _)| *p == vn) {
+                        *bv = val.clone();
+                    } else {
+                        self.variables.insert(vn, val);
+                    }
+                }
+                self.run_async_with_params(
+                    cont.ret_pid,
+                    cont.rest_tokens,
+                    cont.param_bindings,
+                    cont.catch_frames,
+                    dom,
+                    &mut steps,
+                );
+            }
+            Err(err_val) => {
+                let mut stream = Vec::new();
+                let mut pos = 0usize;
+                match self.handle_async_exception(
+                    err_val,
+                    &mut cont.catch_frames,
+                    &mut stream,
+                    &mut pos,
+                    &mut cont.param_bindings,
+                    dom,
+                ) {
+                    Ok(()) => {
+                        self.run_async_with_params(
+                            cont.ret_pid,
+                            stream,
+                            cont.param_bindings,
+                            cont.catch_frames,
+                            dom,
+                            &mut steps,
+                        );
+                    }
+                    Err(fatal) => {
+                        self.settle_promise(cont.ret_pid, PromiseOutcome::Rejected(fatal), dom);
+                    }
+                }
+            }
+        }
+        JsValue::Undefined
+    }
+
     /// `fetch(...).then(...)` veya zamanlayıcı dönüşünde geri çağrıyı argümanıyla yürütür.
     pub fn invoke_callback(
         &mut self,
@@ -784,6 +1353,18 @@ impl JsRuntime {
     ) -> JsValue {
         let trimmed = callback.trim();
         let bare = trimmed.strip_suffix("()").unwrap_or(trimmed);
+        if let Some(id_str) = bare.strip_prefix("__anka_async_ok_")
+            && let Ok(cid) = id_str.parse::<u64>()
+        {
+            let val = args.into_iter().next().unwrap_or(JsValue::Undefined);
+            return self.resume_async_cont(cid, Ok(val), dom);
+        }
+        if let Some(id_str) = bare.strip_prefix("__anka_async_err_")
+            && let Ok(cid) = id_str.parse::<u64>()
+        {
+            let err = args.into_iter().next().unwrap_or(JsValue::Undefined);
+            return self.resume_async_cont(cid, Err(err), dom);
+        }
         if self.functions.contains_key(bare) {
             let mut steps = 0usize;
             return self.call_function_by_name(bare, args, dom, &mut steps);
@@ -1091,7 +1672,37 @@ impl JsRuntime {
                     }
                 }
 
-                // 2. `function ad(p1, p2) { ... }`
+                // 2. `function ad(p1, p2) { ... }` veya `async function ad(p1, p2) { ... }`
+                Token::Async if matches!(tokens.get(pos + 1), Some(Token::Function)) => {
+                    pos += 2;
+                    if let Some(Token::Ident(fn_name)) = tokens.get(pos).cloned() {
+                        pos += 1;
+                        let mut params = Vec::new();
+                        if matches!(tokens.get(pos), Some(Token::LParen)) {
+                            pos += 1;
+                            while pos < tokens.len() && !matches!(tokens[pos], Token::RParen) {
+                                if let Token::Ident(p) = &tokens[pos] {
+                                    params.push(p.clone());
+                                }
+                                pos += 1;
+                            }
+                            if matches!(tokens.get(pos), Some(Token::RParen)) {
+                                pos += 1;
+                            }
+                        }
+                        if matches!(tokens.get(pos), Some(Token::LBrace)) {
+                            let body = extract_brace_block(tokens, &mut pos);
+                            self.functions.insert(
+                                fn_name,
+                                JsFunction {
+                                    params,
+                                    body,
+                                    is_async: true,
+                                },
+                            );
+                        }
+                    }
+                }
                 Token::Function => {
                     pos += 1;
                     if let Some(Token::Ident(fn_name)) = tokens.get(pos).cloned() {
@@ -1111,7 +1722,14 @@ impl JsRuntime {
                         }
                         if matches!(tokens.get(pos), Some(Token::LBrace)) {
                             let body = extract_brace_block(tokens, &mut pos);
-                            self.functions.insert(fn_name, JsFunction { params, body });
+                            self.functions.insert(
+                                fn_name,
+                                JsFunction {
+                                    params,
+                                    body,
+                                    is_async: false,
+                                },
+                            );
                         }
                     }
                 }
@@ -2080,6 +2698,139 @@ impl JsRuntime {
                         val = JsValue::Bool(has);
                         continue;
                     }
+                    JsValue::Array(items) if prop == "indexOf" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let needle = args.first().cloned().unwrap_or(JsValue::Undefined);
+                        let len = items.len() as isize;
+                        let mut from = args
+                            .get(1)
+                            .map_or(0isize, |v| v.to_number().trunc() as isize);
+                        if from < 0 {
+                            from = (len + from).max(0);
+                        }
+                        let found = (from as usize..items.len())
+                            .find(|&idx| js_values_equal(&items[idx], &needle))
+                            .map_or(-1.0, |idx| idx as f64);
+                        val = JsValue::Number(found);
+                        continue;
+                    }
+                    JsValue::Array(items) if prop == "lastIndexOf" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let needle = args.first().cloned().unwrap_or(JsValue::Undefined);
+                        let len = items.len();
+                        let found = if len == 0 {
+                            -1.0
+                        } else {
+                            let max_idx = match args.get(1) {
+                                Some(v) if !matches!(v, JsValue::Undefined) => {
+                                    let raw = v.to_number().trunc() as isize;
+                                    let norm = if raw < 0 {
+                                        (len as isize) + raw
+                                    } else {
+                                        raw.min((len as isize) - 1)
+                                    };
+                                    if norm < 0 { None } else { Some(norm as usize) }
+                                }
+                                _ => Some(len - 1),
+                            };
+                            match max_idx {
+                                Some(end_i) => (0..=end_i)
+                                    .rev()
+                                    .find(|&idx| js_values_equal(&items[idx], &needle))
+                                    .map_or(-1.0, |idx| idx as f64),
+                                None => -1.0,
+                            }
+                        };
+                        val = JsValue::Number(found);
+                        continue;
+                    }
+                    JsValue::Array(items) if prop == "reduce" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let cb_code = args.first().map_or_else(String::new, JsValue::to_js_string);
+                        let items_owned = items.clone();
+                        let (mut acc, start_idx) = if args.len() >= 2 {
+                            (args[1].clone(), 0usize)
+                        } else if !items_owned.is_empty() {
+                            (items_owned[0].clone(), 1usize)
+                        } else {
+                            (JsValue::Undefined, 0usize)
+                        };
+                        for (idx, item) in items_owned.iter().enumerate().skip(start_idx) {
+                            if !cb_code.trim().is_empty() {
+                                acc = self.invoke_callback(
+                                    &cb_code,
+                                    vec![
+                                        acc,
+                                        item.clone(),
+                                        JsValue::Number(idx as f64),
+                                        JsValue::Array(items_owned.clone()),
+                                    ],
+                                    dom,
+                                );
+                            }
+                        }
+                        val = acc;
+                        continue;
+                    }
+                    JsValue::Array(items) if prop == "slice" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let len = items.len() as isize;
+                        let start = args.first().map_or(0isize, |v| {
+                            if matches!(v, JsValue::Undefined) {
+                                0
+                            } else {
+                                let s = v.to_number().trunc() as isize;
+                                if s < 0 { (len + s).max(0) } else { s.min(len) }
+                            }
+                        }) as usize;
+                        let end = args.get(1).map_or(len, |v| {
+                            if matches!(v, JsValue::Undefined) {
+                                len
+                            } else {
+                                let e = v.to_number().trunc() as isize;
+                                if e < 0 { (len + e).max(0) } else { e.min(len) }
+                            }
+                        }) as usize;
+                        let sliced = if start < end {
+                            items[start..end].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        val = JsValue::Array(sliced);
+                        continue;
+                    }
+                    JsValue::Array(items) if prop == "concat" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let mut combined = items.clone();
+                        for a in args {
+                            match a {
+                                JsValue::Array(other) => combined.extend(other),
+                                single => combined.push(single),
+                            }
+                        }
+                        val = JsValue::Array(combined);
+                        continue;
+                    }
+                    JsValue::Array(items) if prop == "reverse" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let _ = self.parse_call_args(tokens, pos, dom, steps);
+                        let mut rev = items.clone();
+                        rev.reverse();
+                        val = JsValue::Array(rev);
+                        continue;
+                    }
+                    JsValue::Array(items) if prop == "splice" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let mut clone_vec = items.clone();
+                        val = JsValue::Array(apply_array_splice(&mut clone_vec, &args));
+                        continue;
+                    }
                     JsValue::Promise(pid) if prop == "then" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
                         let promise_id = *pid;
                         *pos += 3;
@@ -2198,6 +2949,42 @@ impl JsRuntime {
                         val = eval_date_method(ms, &prop);
                         continue;
                     }
+                    JsValue::Object(map) if map.contains_key("__url_href") => {
+                        let map_cloned = map.clone();
+                        if matches!(tokens.get(*pos + 2), Some(Token::LParen)) {
+                            *pos += 3;
+                            let _ = self.parse_call_args(tokens, pos, dom, steps);
+                            val = if prop == "toString" || prop == "toJSON" {
+                                map_cloned.get("__url_href").cloned().unwrap_or(JsValue::Undefined)
+                            } else {
+                                JsValue::Undefined
+                            };
+                            continue;
+                        }
+                        *pos += 2;
+                        val = eval_url_prop(&map_cloned, &prop);
+                        continue;
+                    }
+                    JsValue::Object(map) if map.contains_key("__usp_pairs") => {
+                        let mut map_cloned = map.clone();
+                        if matches!(tokens.get(*pos + 2), Some(Token::LParen)) {
+                            *pos += 3;
+                            let args = self.parse_call_args(tokens, pos, dom, steps);
+                            val = eval_usp_method(&mut map_cloned, &prop, &args);
+                            continue;
+                        }
+                        *pos += 2;
+                        if prop == "size" {
+                            let n = match map_cloned.get("__usp_pairs") {
+                                Some(JsValue::Array(items)) => items.len() as f64,
+                                _ => 0.0,
+                            };
+                            val = JsValue::Number(n);
+                        } else {
+                            val = map_cloned.get(&prop).cloned().unwrap_or(JsValue::Undefined);
+                        }
+                        continue;
+                    }
                     JsValue::Object(map) => {
                         *pos += 2;
                         val = map.get(&prop).cloned().unwrap_or(JsValue::Undefined);
@@ -2259,7 +3046,7 @@ impl JsRuntime {
                 if let Some((params, after_arrow)) = try_parse_arrow_params_after_lparen(tokens, *pos)
                 {
                     *pos = after_arrow;
-                    return self.register_arrow_fn(params, tokens, pos);
+                    return self.register_arrow_fn(params, tokens, pos, false);
                 }
                 *pos += 1;
                 let v = self.eval_expr(tokens, pos, dom, steps);
@@ -2267,6 +3054,65 @@ impl JsRuntime {
                     *pos += 1;
                 }
                 v
+            }
+            Token::Async => {
+                *pos += 1;
+                if matches!(tokens.get(*pos), Some(Token::Function)) {
+                    *pos += 1;
+                    let mut params = Vec::new();
+                    if matches!(tokens.get(*pos), Some(Token::LParen)) {
+                        *pos += 1;
+                        while *pos < tokens.len() && !matches!(tokens[*pos], Token::RParen) {
+                            if let Token::Ident(p) = &tokens[*pos] {
+                                params.push(p.clone());
+                            }
+                            *pos += 1;
+                        }
+                        if matches!(tokens.get(*pos), Some(Token::RParen)) {
+                            *pos += 1;
+                        }
+                    }
+                    let body = extract_brace_block(tokens, pos);
+                    let anon_name = format!("__anka_cb_{}", self.functions.len());
+                    self.functions.insert(
+                        anon_name.clone(),
+                        JsFunction {
+                            params,
+                            body,
+                            is_async: true,
+                        },
+                    );
+                    return JsValue::Str(format!("{anon_name}()"));
+                }
+                if matches!(tokens.get(*pos), Some(Token::LParen))
+                    && let Some((params, after_arrow)) =
+                        try_parse_arrow_params_after_lparen(tokens, *pos)
+                {
+                    *pos = after_arrow;
+                    return self.register_arrow_fn(params, tokens, pos, true);
+                }
+                if let Some(Token::Ident(p)) = tokens.get(*pos).cloned()
+                    && matches!(tokens.get(*pos + 1), Some(Token::Arrow))
+                {
+                    *pos += 2;
+                    return self.register_arrow_fn(vec![p], tokens, pos, true);
+                }
+                self.eval_primary(tokens, pos, dom, steps)
+            }
+            Token::Await => {
+                *pos += 1;
+                let v = self.eval_postfix(tokens, pos, dom, steps);
+                match v {
+                    JsValue::Promise(pid) => match self.resolved_promises.get(&pid).cloned() {
+                        Some(PromiseOutcome::Fulfilled(inner)) => inner,
+                        Some(PromiseOutcome::Rejected(err)) => {
+                            self.pending_throw = Some(err);
+                            JsValue::Undefined
+                        }
+                        None => JsValue::Promise(pid),
+                    },
+                    other => other,
+                }
             }
             Token::Function => {
                 // Anonim callback fonksiyonu: `function(veri) { ... }`
@@ -2288,7 +3134,11 @@ impl JsRuntime {
                 let anon_name = format!("__anka_cb_{}", self.functions.len());
                 self.functions.insert(
                     anon_name.clone(),
-                    JsFunction { params, body },
+                    JsFunction {
+                        params,
+                        body,
+                        is_async: false,
+                    },
                 );
                 JsValue::Str(format!("{anon_name}()"))
             }
@@ -2343,20 +3193,90 @@ impl JsRuntime {
                 // -1. Tek parametreli ok fonksiyonu: `x => x * 2` veya `x => { return x * 2; }`
                 if matches!(tokens.get(*pos), Some(Token::Arrow)) {
                     *pos += 1;
-                    return self.register_arrow_fn(vec![name], tokens, pos);
+                    return self.register_arrow_fn(vec![name], tokens, pos, false);
                 }
 
-                // 0. `new Error("...")`, `new Date(...)` ve `Error("...")` / `Date(...)` / `Math.*`
+                // 0. `new Error("...")`, `new Date(...)`, `new URL(...)`, `new URLSearchParams(...)`
                 if name == "new" {
                     if let Some(Token::Ident(ctor)) = tokens.get(*pos).cloned()
-                        && ctor == "Date"
                         && matches!(tokens.get(*pos + 1), Some(Token::LParen))
                     {
-                        *pos += 2;
-                        let args = self.parse_call_args(tokens, pos, dom, steps);
-                        return build_date_object(parse_date_args(&args));
+                        match ctor.as_str() {
+                            "Date" => {
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                return build_date_object(parse_date_args(&args));
+                            }
+                            "URL" => {
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                let raw =
+                                    args.first().map_or_else(String::new, JsValue::to_js_string);
+                                let base = args
+                                    .get(1)
+                                    .filter(|v| !matches!(v, JsValue::Undefined))
+                                    .map(JsValue::to_js_string);
+                                return build_url_object(&raw, base.as_deref());
+                            }
+                            "URLSearchParams" => {
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                return build_usp_object(args.first());
+                            }
+                            _ => {}
+                        }
                     }
                     return self.eval_primary(tokens, pos, dom, steps);
+                }
+                if name == "URL" && matches!(tokens.get(*pos), Some(Token::LParen)) {
+                    *pos += 1;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let raw = args.first().map_or_else(String::new, JsValue::to_js_string);
+                    let base = args
+                        .get(1)
+                        .filter(|v| !matches!(v, JsValue::Undefined))
+                        .map(JsValue::to_js_string);
+                    return build_url_object(&raw, base.as_deref());
+                }
+                if name == "URLSearchParams" && matches!(tokens.get(*pos), Some(Token::LParen)) {
+                    *pos += 1;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    return build_usp_object(args.first());
+                }
+                if name == "Object"
+                    && matches!(tokens.get(*pos), Some(Token::Dot))
+                    && let Some(Token::Ident(m)) = tokens.get(*pos + 1).cloned()
+                    && matches!(tokens.get(*pos + 2), Some(Token::LParen))
+                {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    return eval_object_static(&m, &args);
+                }
+                if name == "Array"
+                    && matches!(tokens.get(*pos), Some(Token::Dot))
+                    && let Some(Token::Ident(m)) = tokens.get(*pos + 1).cloned()
+                    && matches!(tokens.get(*pos + 2), Some(Token::LParen))
+                {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    return eval_array_static(&m, &args);
+                }
+                if matches!(
+                    name.as_str(),
+                    "parseInt"
+                        | "parseFloat"
+                        | "isNaN"
+                        | "isFinite"
+                        | "Number"
+                        | "String"
+                        | "Boolean"
+                        | "encodeURIComponent"
+                        | "decodeURIComponent"
+                ) && matches!(tokens.get(*pos), Some(Token::LParen))
+                {
+                    *pos += 1;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    return eval_global_builtin(&name, &args);
                 }
                 if name == "Error" && matches!(tokens.get(*pos), Some(Token::LParen)) {
                     *pos += 1;
@@ -2704,21 +3624,79 @@ impl JsRuntime {
                     return self.call_function_by_name(&name, args, dom, steps);
                 }
 
-                // 3.5. Dizi değişkeni üzerinde mutasyon metodları (`d.push(...)`, `d.pop()`)
+                // 3.5. Dizi / URLSearchParams / URL değişkeni üzerinde mutasyon metodları
                 if matches!(tokens.get(*pos), Some(Token::Dot))
                     && let Some(Token::Ident(method)) = tokens.get(*pos + 1).cloned()
-                    && matches!(method.as_str(), "push" | "pop")
-                    && matches!(tokens.get(*pos + 2), Some(Token::LParen))
-                    && matches!(self.variables.get(&name), Some(JsValue::Array(_)))
                 {
-                    *pos += 3;
-                    let args = self.parse_call_args(tokens, pos, dom, steps);
-                    if let Some(JsValue::Array(items)) = self.variables.get_mut(&name) {
-                        if method == "push" {
-                            items.extend(args);
-                            return JsValue::Number(items.len() as f64);
+                    if matches!(
+                        method.as_str(),
+                        "push" | "pop" | "shift" | "unshift" | "reverse" | "splice"
+                    ) && matches!(tokens.get(*pos + 2), Some(Token::LParen))
+                        && matches!(self.variables.get(&name), Some(JsValue::Array(_)))
+                    {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        if let Some(JsValue::Array(items)) = self.variables.get_mut(&name) {
+                            match method.as_str() {
+                                "push" => {
+                                    items.extend(args);
+                                    return JsValue::Number(items.len() as f64);
+                                }
+                                "pop" => {
+                                    return items.pop().unwrap_or(JsValue::Undefined);
+                                }
+                                "shift" => {
+                                    return if items.is_empty() {
+                                        JsValue::Undefined
+                                    } else {
+                                        items.remove(0)
+                                    };
+                                }
+                                "unshift" => {
+                                    for (i, a) in args.into_iter().enumerate() {
+                                        items.insert(i, a);
+                                    }
+                                    return JsValue::Number(items.len() as f64);
+                                }
+                                "reverse" => {
+                                    items.reverse();
+                                    return JsValue::Array(items.clone());
+                                }
+                                "splice" => {
+                                    return JsValue::Array(apply_array_splice(items, &args));
+                                }
+                                _ => {}
+                            }
                         }
-                        return items.pop().unwrap_or(JsValue::Undefined);
+                    }
+                    if matches!(method.as_str(), "set" | "append" | "delete")
+                        && matches!(tokens.get(*pos + 2), Some(Token::LParen))
+                        && matches!(self.variables.get(&name), Some(JsValue::Object(m)) if m.contains_key("__usp_pairs"))
+                    {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        if let Some(JsValue::Object(map)) = self.variables.get_mut(&name) {
+                            return eval_usp_method(map, &method, &args);
+                        }
+                    }
+                    if method == "searchParams"
+                        && matches!(tokens.get(*pos + 2), Some(Token::Dot))
+                        && let Some(Token::Ident(sub)) = tokens.get(*pos + 3).cloned()
+                        && matches!(sub.as_str(), "set" | "append" | "delete")
+                        && matches!(tokens.get(*pos + 4), Some(Token::LParen))
+                        && matches!(self.variables.get(&name), Some(JsValue::Object(m)) if m.contains_key("__url_href"))
+                    {
+                        *pos += 5;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        if let Some(JsValue::Object(url_map)) = self.variables.get_mut(&name) {
+                            let search_str = url_map
+                                .get("__url_search")
+                                .map_or_else(String::new, JsValue::to_js_string);
+                            let mut usp_map = build_usp_map_from_query(&search_str);
+                            let res = eval_usp_method(&mut usp_map, &sub, &args);
+                            url_sync_search(url_map, &usp_map);
+                            return res;
+                        }
                     }
                 }
 
@@ -3239,6 +4217,7 @@ impl JsRuntime {
         params: Vec<String>,
         tokens: &[Token],
         pos: &mut usize,
+        is_async: bool,
     ) -> JsValue {
         let body = if matches!(tokens.get(*pos), Some(Token::LBrace)) {
             extract_brace_block(tokens, pos)
@@ -3277,8 +4256,14 @@ impl JsRuntime {
             wrapped
         };
         let anon_name = format!("__anka_cb_{}", self.functions.len());
-        self.functions
-            .insert(anon_name.clone(), JsFunction { params, body });
+        self.functions.insert(
+            anon_name.clone(),
+            JsFunction {
+                params,
+                body,
+                is_async,
+            },
+        );
         JsValue::Str(format!("{anon_name}()"))
     }
 }
@@ -3705,14 +4690,21 @@ pub fn stringify_js_value(val: &JsValue) -> String {
             if let Some(JsValue::Number(ms)) = map.get("__date_ms") {
                 return format!("\"{}\"", escape_json_str(&format_iso_date_utc(*ms)));
             }
+            if let Some(JsValue::Str(href)) = map.get("__url_href") {
+                return format!("\"{}\"", escape_json_str(href));
+            }
             let parts: Vec<String> = map
                 .iter()
-                .filter(|(_, v)| !matches!(v, JsValue::Undefined))
+                .filter(|(k, v)| !is_internal_obj_key(k) && !matches!(v, JsValue::Undefined))
                 .map(|(k, v)| format!("\"{}\":{}", escape_json_str(k), stringify_js_value(v)))
                 .collect();
             format!("{{{}}}", parts.join(","))
         }
     }
+}
+
+fn is_internal_obj_key(k: &str) -> bool {
+    matches!(k, "__date_ms" | "__usp_pairs") || k.starts_with("__url_")
 }
 
 fn token_prop_name(tok: Option<&Token>) -> Option<String> {
@@ -3721,10 +4713,838 @@ fn token_prop_name(tok: Option<&Token>) -> Option<String> {
         Some(Token::Catch) => Some("catch".to_string()),
         Some(Token::Finally) => Some("finally".to_string()),
         Some(Token::Default) => Some("default".to_string()),
+        Some(Token::Async) => Some("async".to_string()),
+        Some(Token::Await) => Some("await".to_string()),
         Some(Token::Null) => Some("null".to_string()),
         Some(Token::True) => Some("true".to_string()),
         Some(Token::False) => Some("false".to_string()),
         _ => None,
+    }
+}
+
+fn tokens_contain_await_shallow(toks: &[Token]) -> bool {
+    let mut fn_head = false;
+    let mut fn_depth = 0usize;
+    for t in toks {
+        match t {
+            Token::Function => fn_head = true,
+            Token::LBrace if fn_head => {
+                fn_head = false;
+                fn_depth += 1;
+            }
+            Token::LBrace if fn_depth > 0 => fn_depth += 1,
+            Token::RBrace if fn_depth > 0 => fn_depth -= 1,
+            Token::Await if fn_depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn next_statement_end(tokens: &[Token], start: usize) -> usize {
+    if start >= tokens.len() {
+        return tokens.len();
+    }
+    match &tokens[start] {
+        Token::Semicolon => return start + 1,
+        Token::If | Token::While | Token::For | Token::Switch => {
+            let mut p = start + 1;
+            let _ = extract_paren_block(tokens, &mut p);
+            if matches!(tokens.get(p), Some(Token::LBrace)) {
+                let _ = extract_brace_block(tokens, &mut p);
+            }
+            if matches!(tokens.get(start), Some(Token::If))
+                && matches!(tokens.get(p), Some(Token::Else))
+            {
+                p += 1;
+                if matches!(tokens.get(p), Some(Token::LBrace)) {
+                    let _ = extract_brace_block(tokens, &mut p);
+                } else {
+                    p = next_statement_end(tokens, p);
+                }
+            }
+            return p;
+        }
+        Token::Try => {
+            let mut p = start + 1;
+            let _ = extract_brace_block(tokens, &mut p);
+            if matches!(tokens.get(p), Some(Token::Catch)) {
+                p += 1;
+                if matches!(tokens.get(p), Some(Token::LParen)) {
+                    let _ = extract_paren_block(tokens, &mut p);
+                }
+                if matches!(tokens.get(p), Some(Token::LBrace)) {
+                    let _ = extract_brace_block(tokens, &mut p);
+                }
+            }
+            if matches!(tokens.get(p), Some(Token::Finally)) {
+                p += 1;
+                if matches!(tokens.get(p), Some(Token::LBrace)) {
+                    let _ = extract_brace_block(tokens, &mut p);
+                }
+            }
+            return p;
+        }
+        Token::Async if matches!(tokens.get(start + 1), Some(Token::Function)) => {
+            let mut p = start + 2;
+            if matches!(tokens.get(p), Some(Token::Ident(_))) {
+                p += 1;
+            }
+            if matches!(tokens.get(p), Some(Token::LParen)) {
+                let _ = extract_paren_block(tokens, &mut p);
+            }
+            if matches!(tokens.get(p), Some(Token::LBrace)) {
+                let _ = extract_brace_block(tokens, &mut p);
+            }
+            return p;
+        }
+        Token::Function => {
+            let mut p = start + 1;
+            if matches!(tokens.get(p), Some(Token::Ident(_))) {
+                p += 1;
+            }
+            if matches!(tokens.get(p), Some(Token::LParen)) {
+                let _ = extract_paren_block(tokens, &mut p);
+            }
+            if matches!(tokens.get(p), Some(Token::LBrace)) {
+                let _ = extract_brace_block(tokens, &mut p);
+            }
+            return p;
+        }
+        _ => {}
+    }
+
+    let mut p = start;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    while p < tokens.len() {
+        let tok = &tokens[p];
+        if paren == 0 && bracket == 0 && brace == 0 {
+            if matches!(tok, Token::Semicolon) {
+                return p + 1;
+            }
+            if p > start
+                && matches!(
+                    tok,
+                    Token::Let
+                        | Token::Const
+                        | Token::Var
+                        | Token::If
+                        | Token::While
+                        | Token::For
+                        | Token::Try
+                        | Token::Switch
+                        | Token::Return
+                        | Token::Throw
+                        | Token::Break
+                        | Token::Continue
+                )
+            {
+                return p;
+            }
+        }
+        match tok {
+            Token::LParen => paren += 1,
+            Token::RParen => paren = paren.saturating_sub(1),
+            Token::LBracket => bracket += 1,
+            Token::RBracket => bracket = bracket.saturating_sub(1),
+            Token::LBrace => brace += 1,
+            Token::RBrace => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+        p += 1;
+    }
+    p
+}
+
+fn await_operand_end(tokens: &[Token], start: usize) -> usize {
+    let mut p = start;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    while p < tokens.len() {
+        let tok = &tokens[p];
+        if paren == 0
+            && bracket == 0
+            && brace == 0
+            && matches!(
+                tok,
+                Token::Semicolon
+                    | Token::Comma
+                    | Token::RParen
+                    | Token::RBracket
+                    | Token::RBrace
+                    | Token::Plus
+                    | Token::Minus
+                    | Token::Star
+                    | Token::Slash
+                    | Token::EqEq
+                    | Token::NotEq
+                    | Token::AndAnd
+                    | Token::OrOr
+                    | Token::Lt
+                    | Token::Le
+                    | Token::Gt
+                    | Token::Ge
+            )
+            && p > start
+        {
+            return p;
+        }
+        match tok {
+            Token::LParen => paren += 1,
+            Token::RParen => paren = paren.saturating_sub(1),
+            Token::LBracket => bracket += 1,
+            Token::RBracket => bracket = bracket.saturating_sub(1),
+            Token::LBrace => brace += 1,
+            Token::RBrace => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+        p += 1;
+    }
+    p
+}
+
+fn js_coerce_number(val: &JsValue) -> f64 {
+    match val {
+        JsValue::Number(n) => *n,
+        JsValue::Bool(true) => 1.0,
+        JsValue::Bool(false) | JsValue::Null => 0.0,
+        JsValue::Undefined => f64::NAN,
+        JsValue::Str(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                0.0
+            } else {
+                t.parse::<f64>().unwrap_or(f64::NAN)
+            }
+        }
+        JsValue::Array(items) if items.is_empty() => 0.0,
+        JsValue::Array(items) if items.len() == 1 => js_coerce_number(&items[0]),
+        _ => f64::NAN,
+    }
+}
+
+fn js_parse_int(raw: &str, radix_opt: Option<i64>) -> f64 {
+    let mut s = raw.trim_start();
+    if s.is_empty() {
+        return f64::NAN;
+    }
+    let mut neg = false;
+    if let Some(rest) = s.strip_prefix('-') {
+        neg = true;
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix('+') {
+        s = rest;
+    }
+    let radix = match radix_opt {
+        Some(0) | None => {
+            if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                s = rest;
+                16u32
+            } else {
+                10u32
+            }
+        }
+        Some(r) if (2..=36).contains(&r) => {
+            if r == 16 && (s.starts_with("0x") || s.starts_with("0X")) {
+                s = &s[2..];
+            }
+            r as u32
+        }
+        _ => return f64::NAN,
+    };
+    let mut digits = String::new();
+    for ch in s.chars() {
+        if ch.is_digit(radix) {
+            digits.push(ch);
+        } else {
+            break;
+        }
+    }
+    if digits.is_empty() {
+        return f64::NAN;
+    }
+    let mag = i128::from_str_radix(&digits, radix).unwrap_or(0) as f64;
+    if neg { -mag } else { mag }
+}
+
+fn js_parse_float(raw: &str) -> f64 {
+    let s = raw.trim_start();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut saw_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        saw_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            saw_digit = true;
+            i += 1;
+        }
+    }
+    if !saw_digit {
+        return f64::NAN;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let save = i;
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            i = save;
+        }
+    }
+    s[..i].parse::<f64>().unwrap_or(f64::NAN)
+}
+
+fn percent_encode_js(input: &str, plus_space: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b == b' ' && plus_space {
+            out.push('+');
+        } else if b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'*')
+            || (!plus_space && matches!(b, b'!' | b'~' | b'\'' | b'(' | b')'))
+        {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode_js(input: &str, plus_space: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'+' && plus_space {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                i += 3;
+            } else {
+                out.push(b'%');
+                i += 1;
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn eval_global_builtin(name: &str, args: &[JsValue]) -> JsValue {
+    match name {
+        "parseInt" => {
+            let raw = args.first().map_or_else(String::new, JsValue::to_js_string);
+            let radix = args
+                .get(1)
+                .filter(|v| !matches!(v, JsValue::Undefined))
+                .map(|v| v.to_number().trunc() as i64);
+            JsValue::Number(js_parse_int(&raw, radix))
+        }
+        "parseFloat" => {
+            let raw = args.first().map_or_else(String::new, JsValue::to_js_string);
+            JsValue::Number(js_parse_float(&raw))
+        }
+        "isNaN" => {
+            let n = args.first().map_or(f64::NAN, js_coerce_number);
+            JsValue::Bool(n.is_nan())
+        }
+        "isFinite" => {
+            let n = args.first().map_or(f64::NAN, js_coerce_number);
+            JsValue::Bool(n.is_finite())
+        }
+        "Number" => {
+            let n = args.first().map_or(0.0, js_coerce_number);
+            JsValue::Number(n)
+        }
+        "String" => {
+            let s = args.first().map_or_else(String::new, JsValue::to_js_string);
+            JsValue::Str(s)
+        }
+        "Boolean" => {
+            let b = args.first().is_some_and(JsValue::is_truthy);
+            JsValue::Bool(b)
+        }
+        "encodeURIComponent" => {
+            let raw = args.first().map_or_else(String::new, JsValue::to_js_string);
+            JsValue::Str(percent_encode_js(&raw, false))
+        }
+        "decodeURIComponent" => {
+            let raw = args.first().map_or_else(String::new, JsValue::to_js_string);
+            JsValue::Str(percent_decode_js(&raw, false))
+        }
+        _ => JsValue::Undefined,
+    }
+}
+
+fn eval_object_static(method: &str, args: &[JsValue]) -> JsValue {
+    match args.first() {
+        Some(JsValue::Object(map)) => match method {
+            "keys" => JsValue::Array(
+                map.keys()
+                    .filter(|k| !is_internal_obj_key(k))
+                    .map(|k| JsValue::Str(k.clone()))
+                    .collect(),
+            ),
+            "values" => JsValue::Array(
+                map.iter()
+                    .filter(|(k, _)| !is_internal_obj_key(k))
+                    .map(|(_, v)| v.clone())
+                    .collect(),
+            ),
+            "entries" => JsValue::Array(
+                map.iter()
+                    .filter(|(k, _)| !is_internal_obj_key(k))
+                    .map(|(k, v)| JsValue::Array(vec![JsValue::Str(k.clone()), v.clone()]))
+                    .collect(),
+            ),
+            _ => JsValue::Undefined,
+        },
+        Some(JsValue::Array(items)) => match method {
+            "keys" => JsValue::Array((0..items.len()).map(|i| JsValue::Str(i.to_string())).collect()),
+            "values" => JsValue::Array(items.clone()),
+            "entries" => JsValue::Array(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| JsValue::Array(vec![JsValue::Str(i.to_string()), v.clone()]))
+                    .collect(),
+            ),
+            _ => JsValue::Undefined,
+        },
+        _ => JsValue::Array(Vec::new()),
+    }
+}
+
+fn eval_array_static(method: &str, args: &[JsValue]) -> JsValue {
+    match method {
+        "isArray" => JsValue::Bool(matches!(args.first(), Some(JsValue::Array(_)))),
+        "from" => match args.first() {
+            Some(JsValue::Array(items)) => JsValue::Array(items.clone()),
+            Some(JsValue::Str(s)) => {
+                JsValue::Array(s.chars().map(|c| JsValue::Str(c.to_string())).collect())
+            }
+            _ => JsValue::Array(Vec::new()),
+        },
+        _ => JsValue::Undefined,
+    }
+}
+
+fn apply_array_splice(items: &mut Vec<JsValue>, args: &[JsValue]) -> Vec<JsValue> {
+    let len = items.len() as isize;
+    let raw_start = args.first().map_or(0isize, |v| v.to_number().trunc() as isize);
+    let start = if raw_start < 0 {
+        (len + raw_start).max(0) as usize
+    } else {
+        (raw_start.min(len)) as usize
+    };
+    let rem_len = items.len() - start;
+    let del_count = match args.get(1) {
+        Some(v) if !matches!(v, JsValue::Undefined) => {
+            (v.to_number().trunc() as isize).max(0).min(rem_len as isize) as usize
+        }
+        _ => rem_len,
+    };
+    let removed: Vec<JsValue> = items.drain(start..start + del_count).collect();
+    for (offset, item) in args.iter().skip(2).enumerate() {
+        items.insert(start + offset, item.clone());
+    }
+    removed
+}
+
+fn normalize_url_path(raw_path: &str) -> String {
+    let trailing_slash = raw_path.ends_with('/') && raw_path.len() > 1;
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in raw_path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    let mut out = format!("/{}", stack.join("/"));
+    if trailing_slash && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
+}
+
+fn resolve_url_raw_string(raw: &str, base_opt: Option<&str>) -> String {
+    let r = raw.trim();
+    if r.contains("://") {
+        return r.to_string();
+    }
+    let Some(base) = base_opt.map(str::trim).filter(|b| !b.is_empty()) else {
+        return r.to_string();
+    };
+    let (base_before_hash, _) = base.split_once('#').unwrap_or((base, ""));
+    let (base_no_q, _) = base_before_hash.split_once('?').unwrap_or((base_before_hash, ""));
+    let Some((scheme, rest)) = base_no_q.split_once("://") else {
+        return r.to_string();
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if r.starts_with("//") {
+        return format!("{scheme}:{r}");
+    }
+    if r.starts_with('/') {
+        return format!("{scheme}://{authority}{r}");
+    }
+    if r.starts_with('?') {
+        let base_path = rest.find('/').map_or("/", |idx| &rest[idx..]);
+        return format!("{scheme}://{authority}{base_path}{r}");
+    }
+    if r.starts_with('#') {
+        return format!("{base_before_hash}{r}");
+    }
+    let base_path = rest.find('/').map_or("/", |idx| &rest[idx..]);
+    let dir = match base_path.rfind('/') {
+        Some(idx) => &base_path[..=idx],
+        None => "/",
+    };
+    format!("{scheme}://{authority}{dir}{r}")
+}
+
+fn build_url_object(raw: &str, base_opt: Option<&str>) -> JsValue {
+    let full = resolve_url_raw_string(raw, base_opt);
+    let (before_hash, hash) = match full.split_once('#') {
+        Some((l, h)) if !h.is_empty() => (l, format!("#{h}")),
+        Some((l, _)) => (l, String::new()),
+        None => (full.as_str(), String::new()),
+    };
+    let (before_q, search) = match before_hash.split_once('?') {
+        Some((l, q)) if !q.is_empty() => (l, format!("?{q}")),
+        Some((l, _)) => (l, String::new()),
+        None => (before_hash, String::new()),
+    };
+    let (protocol, after_scheme) = match before_q.split_once("://") {
+        Some((s, rest)) => (format!("{}:", s.to_ascii_lowercase()), rest),
+        None => ("https:".to_string(), before_q),
+    };
+    let (raw_host, raw_path) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, "/"),
+    };
+    let host_no_auth = raw_host.rsplit_once('@').map_or(raw_host, |(_, h)| h);
+    let (hostname, raw_port) = if host_no_auth.starts_with('[') {
+        if let Some(end_b) = host_no_auth.find(']') {
+            let after_b = &host_no_auth[end_b + 1..];
+            (
+                &host_no_auth[..=end_b],
+                after_b.strip_prefix(':').unwrap_or(""),
+            )
+        } else {
+            (host_no_auth, "")
+        }
+    } else if let Some((h, p)) = host_no_auth.rsplit_once(':') {
+        (h, p)
+    } else {
+        (host_no_auth, "")
+    };
+    let hostname_lc = hostname.to_ascii_lowercase();
+    let eff_port = if (protocol == "http:" && raw_port == "80")
+        || (protocol == "https:" && raw_port == "443")
+    {
+        ""
+    } else {
+        raw_port
+    };
+    let host = if eff_port.is_empty() {
+        hostname_lc.clone()
+    } else {
+        format!("{hostname_lc}:{eff_port}")
+    };
+    let origin = if hostname_lc.is_empty() {
+        "null".to_string()
+    } else {
+        format!("{protocol}//{host}")
+    };
+    let pathname = normalize_url_path(raw_path);
+    let href = format!("{origin}{pathname}{search}{hash}");
+
+    let mut map = BTreeMap::new();
+    map.insert("__url_href".to_string(), JsValue::Str(href));
+    map.insert("__url_origin".to_string(), JsValue::Str(origin));
+    map.insert("__url_protocol".to_string(), JsValue::Str(protocol));
+    map.insert("__url_host".to_string(), JsValue::Str(host));
+    map.insert("__url_hostname".to_string(), JsValue::Str(hostname_lc));
+    map.insert("__url_port".to_string(), JsValue::Str(eff_port.to_string()));
+    map.insert("__url_pathname".to_string(), JsValue::Str(pathname));
+    map.insert("__url_search".to_string(), JsValue::Str(search));
+    map.insert("__url_hash".to_string(), JsValue::Str(hash));
+    JsValue::Object(map)
+}
+
+fn eval_url_prop(map: &BTreeMap<String, JsValue>, prop: &str) -> JsValue {
+    match prop {
+        "href" => map.get("__url_href").cloned().unwrap_or(JsValue::Undefined),
+        "origin" => map.get("__url_origin").cloned().unwrap_or(JsValue::Undefined),
+        "protocol" => map.get("__url_protocol").cloned().unwrap_or(JsValue::Undefined),
+        "host" => map.get("__url_host").cloned().unwrap_or(JsValue::Undefined),
+        "hostname" => map.get("__url_hostname").cloned().unwrap_or(JsValue::Undefined),
+        "port" => map.get("__url_port").cloned().unwrap_or(JsValue::Undefined),
+        "pathname" => map.get("__url_pathname").cloned().unwrap_or(JsValue::Undefined),
+        "search" => map.get("__url_search").cloned().unwrap_or(JsValue::Undefined),
+        "hash" => map.get("__url_hash").cloned().unwrap_or(JsValue::Undefined),
+        "searchParams" => {
+            let s = map
+                .get("__url_search")
+                .map_or_else(String::new, JsValue::to_js_string);
+            JsValue::Object(build_usp_map_from_query(&s))
+        }
+        _ => JsValue::Undefined,
+    }
+}
+
+fn url_sync_search(url_map: &mut BTreeMap<String, JsValue>, usp_map: &BTreeMap<String, JsValue>) {
+    let encoded = serialize_usp_pairs(usp_map);
+    let search = if encoded.is_empty() {
+        String::new()
+    } else {
+        format!("?{encoded}")
+    };
+    let origin = url_map
+        .get("__url_origin")
+        .map_or_else(String::new, JsValue::to_js_string);
+    let pathname = url_map
+        .get("__url_pathname")
+        .map_or_else(|| "/".to_string(), JsValue::to_js_string);
+    let hash = url_map
+        .get("__url_hash")
+        .map_or_else(String::new, JsValue::to_js_string);
+    let href = format!("{origin}{pathname}{search}{hash}");
+    url_map.insert("__url_search".to_string(), JsValue::Str(search));
+    url_map.insert("__url_href".to_string(), JsValue::Str(href));
+}
+
+fn build_usp_map_from_query(raw: &str) -> BTreeMap<String, JsValue> {
+    let trimmed = raw.strip_prefix('?').unwrap_or(raw);
+    let mut pairs: Vec<JsValue> = Vec::new();
+    if !trimmed.is_empty() {
+        for part in trimmed.split('&') {
+            if part.is_empty() {
+                continue;
+            }
+            let (rk, rv) = part.split_once('=').unwrap_or((part, ""));
+            pairs.push(JsValue::Array(vec![
+                JsValue::Str(percent_decode_js(rk, true)),
+                JsValue::Str(percent_decode_js(rv, true)),
+            ]));
+        }
+    }
+    let mut map = BTreeMap::new();
+    map.insert("__usp_pairs".to_string(), JsValue::Array(pairs));
+    map
+}
+
+fn build_usp_object(init: Option<&JsValue>) -> JsValue {
+    let map = match init {
+        None | Some(JsValue::Undefined) => build_usp_map_from_query(""),
+        Some(JsValue::Object(obj)) => {
+            if obj.contains_key("__usp_pairs") {
+                obj.clone()
+            } else {
+                let mut pairs = Vec::new();
+                for (k, v) in obj {
+                    if !is_internal_obj_key(k) {
+                        pairs.push(JsValue::Array(vec![
+                            JsValue::Str(k.clone()),
+                            JsValue::Str(v.to_js_string()),
+                        ]));
+                    }
+                }
+                let mut m = BTreeMap::new();
+                m.insert("__usp_pairs".to_string(), JsValue::Array(pairs));
+                m
+            }
+        }
+        Some(JsValue::Array(items)) => {
+            let mut pairs = Vec::new();
+            for it in items {
+                if let JsValue::Array(kv) = it
+                    && kv.len() >= 2
+                {
+                    pairs.push(JsValue::Array(vec![
+                        JsValue::Str(kv[0].to_js_string()),
+                        JsValue::Str(kv[1].to_js_string()),
+                    ]));
+                }
+            }
+            let mut m = BTreeMap::new();
+            m.insert("__usp_pairs".to_string(), JsValue::Array(pairs));
+            m
+        }
+        Some(other) => build_usp_map_from_query(&other.to_js_string()),
+    };
+    JsValue::Object(map)
+}
+
+fn serialize_usp_pairs(map: &BTreeMap<String, JsValue>) -> String {
+    let Some(JsValue::Array(pairs)) = map.get("__usp_pairs") else {
+        return String::new();
+    };
+    pairs
+        .iter()
+        .filter_map(|p| {
+            let JsValue::Array(kv) = p else {
+                return None;
+            };
+            let k = kv.first()?.to_js_string();
+            let v = kv.get(1).map_or_else(String::new, JsValue::to_js_string);
+            Some(format!(
+                "{}={}",
+                percent_encode_js(&k, true),
+                percent_encode_js(&v, true)
+            ))
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn eval_usp_method(map: &mut BTreeMap<String, JsValue>, prop: &str, args: &[JsValue]) -> JsValue {
+    let Some(JsValue::Array(pairs)) = map.get_mut("__usp_pairs") else {
+        return JsValue::Undefined;
+    };
+    match prop {
+        "get" => {
+            let needle = args.first().map_or_else(String::new, JsValue::to_js_string);
+            for p in pairs.iter() {
+                if let JsValue::Array(kv) = p
+                    && kv.first().is_some_and(|k| k.to_js_string() == needle)
+                {
+                    return kv.get(1).cloned().unwrap_or(JsValue::Str(String::new()));
+                }
+            }
+            JsValue::Null
+        }
+        "getAll" => {
+            let needle = args.first().map_or_else(String::new, JsValue::to_js_string);
+            let matched: Vec<JsValue> = pairs
+                .iter()
+                .filter_map(|p| {
+                    let JsValue::Array(kv) = p else {
+                        return None;
+                    };
+                    (kv.first()?.to_js_string() == needle)
+                        .then(|| kv.get(1).cloned().unwrap_or(JsValue::Str(String::new())))
+                })
+                .collect();
+            JsValue::Array(matched)
+        }
+        "has" => {
+            let needle = args.first().map_or_else(String::new, JsValue::to_js_string);
+            let val_opt = args
+                .get(1)
+                .filter(|v| !matches!(v, JsValue::Undefined))
+                .map(JsValue::to_js_string);
+            let ok = pairs.iter().any(|p| {
+                let JsValue::Array(kv) = p else {
+                    return false;
+                };
+                kv.first().is_some_and(|k| k.to_js_string() == needle)
+                    && val_opt
+                        .as_ref()
+                        .is_none_or(|exp| kv.get(1).map_or_else(String::new, JsValue::to_js_string) == *exp)
+            });
+            JsValue::Bool(ok)
+        }
+        "set" => {
+            let key = args.first().map_or_else(String::new, JsValue::to_js_string);
+            let val = args.get(1).map_or_else(String::new, JsValue::to_js_string);
+            let mut replaced = false;
+            pairs.retain_mut(|p| {
+                if let JsValue::Array(kv) = p
+                    && kv.first().is_some_and(|k| k.to_js_string() == key)
+                {
+                    if !replaced {
+                        *kv = vec![JsValue::Str(key.clone()), JsValue::Str(val.clone())];
+                        replaced = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                }
+            });
+            if !replaced {
+                pairs.push(JsValue::Array(vec![JsValue::Str(key), JsValue::Str(val)]));
+            }
+            JsValue::Undefined
+        }
+        "append" => {
+            let key = args.first().map_or_else(String::new, JsValue::to_js_string);
+            let val = args.get(1).map_or_else(String::new, JsValue::to_js_string);
+            pairs.push(JsValue::Array(vec![JsValue::Str(key), JsValue::Str(val)]));
+            JsValue::Undefined
+        }
+        "delete" => {
+            let key = args.first().map_or_else(String::new, JsValue::to_js_string);
+            let val_opt = args
+                .get(1)
+                .filter(|v| !matches!(v, JsValue::Undefined))
+                .map(JsValue::to_js_string);
+            pairs.retain(|p| {
+                let JsValue::Array(kv) = p else {
+                    return true;
+                };
+                if kv.first().is_none_or(|k| k.to_js_string() != key) {
+                    return true;
+                }
+                if let Some(ref exp) = val_opt {
+                    kv.get(1).map_or_else(String::new, JsValue::to_js_string) != *exp
+                } else {
+                    false
+                }
+            });
+            JsValue::Undefined
+        }
+        "keys" => JsValue::Array(
+            pairs
+                .iter()
+                .filter_map(|p| {
+                    let JsValue::Array(kv) = p else {
+                        return None;
+                    };
+                    Some(kv.first()?.clone())
+                })
+                .collect(),
+        ),
+        "values" => JsValue::Array(
+            pairs
+                .iter()
+                .filter_map(|p| {
+                    let JsValue::Array(kv) = p else {
+                        return None;
+                    };
+                    Some(kv.get(1).cloned().unwrap_or(JsValue::Str(String::new())))
+                })
+                .collect(),
+        ),
+        "entries" => JsValue::Array(pairs.clone()),
+        "toString" => JsValue::Str(serialize_usp_pairs(map)),
+        _ => JsValue::Undefined,
     }
 }
 
@@ -5195,5 +7015,115 @@ mod tests {
             "FNet:Baglanti yok"
         );
         assert_eq!(dom.find_by_id_mut("iz").unwrap().get_text(), "F1|F2|F3");
+    }
+
+    #[test]
+    fn test_v050_url_search_params_array_object_globals_ve_async_await() {
+        let mut dom = parse_html(
+            "<body><div id=\"glob\"></div><div id=\"arr\"></div><div id=\"obj\"></div><div id=\"url\"></div><div id=\"aw1\"></div><div id=\"aw2\"></div><div id=\"aw3\"></div></body>",
+        );
+        let mut js = JsRuntime::new();
+
+        js.eval(
+            r##"
+            let enc = encodeURIComponent("Anka Tarayıcı=0.5");
+            let globOk = parseInt("0xff") == 255
+                && parseInt("42px", 10) == 42
+                && parseFloat("3.25rem") == 3.25
+                && isNaN("abc")
+                && !isNaN("12")
+                && isFinite(100)
+                && Number("77") == 77
+                && String(123) == "123"
+                && !Boolean("")
+                && decodeURIComponent(enc) == "Anka Tarayıcı=0.5";
+            document.getElementById("glob").innerText = "" + globOk;
+
+            let d = [10, 20, 30, 40, 20];
+            let sum = d.reduce((acc, x) => acc + x, 0);
+            let sl = d.slice(1, -1).join(",");
+            let rem = d.splice(1, 2, 99);
+            d.reverse();
+            let arrOk = Array.isArray(d)
+                && Array.from("ok").join("-") == "o-k"
+                && sum == 120
+                && sl == "20,30,40"
+                && rem.join(",") == "20,30"
+                && d.indexOf(99) == 2
+                && [1, 2, 1].lastIndexOf(1) == 2
+                && [1].concat([2, 3], 4).join("-") == "1-2-3-4";
+            document.getElementById("arr").innerText = arrOk + "|" + d.join(",");
+
+            let cfg = { surum: "0.5", aktif: true };
+            let keys = Object.keys(cfg).join(",");
+            let vals = Object.values(cfg).join(",");
+            let ents = Object.entries(cfg).map(e => e[0] + "=" + e[1]).join(";");
+            document.getElementById("obj").innerText = keys + "|" + vals + "|" + ents;
+
+            let u = new URL("/ara?q=anka+v5&t=a&t=b#ust", "https://Ornek.COM:443/v1/x");
+            let q1 = u.searchParams.get("q");
+            let tall = u.searchParams.getAll("t").join(",");
+            let hasT = u.searchParams.has("t");
+            u.searchParams.set("sayfa", "2");
+            u.searchParams.delete("t");
+            let p2 = new URLSearchParams({ lang: "tr", mode: "oku" });
+            document.getElementById("url").innerText =
+                u.protocol + "|" + u.hostname + "|" + u.pathname + "|" + u.hash + "|" + q1 + "|" + tall + "|" + hasT + "|" + u.href + "|" + p2.toString();
+
+            async function hizliKat(n) {
+                let x = await Promise.resolve(n);
+                return x * 2;
+            }
+            hizliKat(21).then(v => { document.getElementById("aw1").innerText = "" + v; });
+
+            async function veriGetir(adres) {
+                try {
+                    let yanit = await (await fetch(adres)).json();
+                    return "OK:" + yanit.ad;
+                } catch (err) {
+                    return "ERR:" + err.message;
+                }
+            }
+            veriGetir("http://127.0.0.1:1/ok").then(v => { document.getElementById("aw2").innerText = v; });
+            veriGetir("http://127.0.0.1:1/fail").then(v => { document.getElementById("aw3").innerText = v; });
+            "##,
+            &mut dom,
+        );
+
+        assert_eq!(dom.find_by_id_mut("glob").unwrap().get_text(), "true");
+        assert_eq!(
+            dom.find_by_id_mut("arr").unwrap().get_text(),
+            "true|20,40,99,10"
+        );
+        assert_eq!(
+            dom.find_by_id_mut("obj").unwrap().get_text(),
+            "aktif,surum|true,0.5|aktif=true;surum=0.5"
+        );
+        assert_eq!(
+            dom.find_by_id_mut("url").unwrap().get_text(),
+            "https:|ornek.com|/ara|#ust|anka v5|a,b|true|https://ornek.com/ara?q=anka+v5&sayfa=2#ust|lang=tr&mode=oku"
+        );
+        assert_eq!(dom.find_by_id_mut("aw1").unwrap().get_text(), "42");
+
+        assert_eq!(js.pending_fetches.len(), 2);
+        let t_ok = js.pending_fetches.remove(0);
+        let t_fail = js.pending_fetches.remove(0);
+        js.resolve_promise(
+            t_ok.promise_id,
+            JsValue::FetchResponse {
+                body: "{\"ad\":\"AnkaV5\"}".to_string(),
+                status: 200,
+                status_text: "OK".to_string(),
+                ok: true,
+            },
+            &mut dom,
+        );
+        js.reject_fetch_task(&t_fail, JsValue::Str("Zaman asimi".to_string()), &mut dom);
+
+        assert_eq!(dom.find_by_id_mut("aw2").unwrap().get_text(), "OK:AnkaV5");
+        assert_eq!(
+            dom.find_by_id_mut("aw3").unwrap().get_text(),
+            "ERR:Zaman asimi"
+        );
     }
 }

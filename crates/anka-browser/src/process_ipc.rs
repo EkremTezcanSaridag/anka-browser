@@ -251,7 +251,7 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             ("0".to_string(), String::new())
         };
         out.push_str(&format!(
-            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             cmd.x,
             cmd.y,
             cmd.width,
@@ -309,6 +309,11 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             cmd.object_fit,
             cmd.progress_pct
                 .map_or_else(|| "-".to_string(), |v| v.to_string()),
+            cmd.clip_rect.map_or_else(
+                || "-".to_string(),
+                |(x0, y0, x1, y1)| format!("{x0},{y0},{x1},{y1}")
+            ),
+            cmd.rotate_mdeg,
         ));
     }
     for cookie in &snap.set_cookies {
@@ -487,6 +492,14 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
             progress_pct: p
                 .get(53)
                 .and_then(|s| (*s != "-").then(|| s.parse::<u8>().ok()).flatten()),
+            clip_rect: p.get(54).and_then(|s| {
+                if *s == "-" {
+                    return None;
+                }
+                let mut parts = s.split(',').filter_map(|v| v.parse::<i32>().ok());
+                Some((parts.next()?, parts.next()?, parts.next()?, parts.next()?))
+            }),
+            rotate_mdeg: p.get(55).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0),
         });
     }
 
@@ -1505,7 +1518,7 @@ mod tests {
         let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
 
         assert!(dec.display_list.iter().any(|c| {
-            c.text.contains("Telek v0.4.9")
+            c.text.contains("Telek v0.5.0")
                 && c.text.contains("JS Dizi+Dongu+JSON")
                 && c.text.contains("CSS Tablo+SVG Path")
         }));
@@ -1825,5 +1838,24 @@ mod tests {
         );
         let snap2 = worker.process_request_line(&ctl_req).unwrap();
         assert!(snap2.display_list.iter().any(|c| c.text == "Acilan Detay"));
+
+        let clip_html = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><head><style>.k{overflow:hidden;max-height:40px;}.rot{transform:rotate(-15deg);}</style></head><body><div class=\"k\"><p>KlipMetin</p></div><div class=\"rot\">Donen</div></body></html>";
+        let clip_req = format!(
+            "LOAD_HTML\t900\t1\t{}\t{}\n",
+            encode_hex(b"http://test.local/clip"),
+            encode_hex(clip_html.as_bytes()),
+        );
+        let snap3 = worker.process_request_line(&clip_req).unwrap();
+        let dec3 = deserialize_snapshot(&mut Cursor::new(serialize_snapshot(&snap3).into_bytes())).unwrap();
+        assert!(
+            dec3.display_list
+                .iter()
+                .any(|c| c.text == "KlipMetin" && c.clip_rect.is_some())
+        );
+        assert!(
+            dec3.display_list
+                .iter()
+                .any(|c| c.text == "Donen" && c.rotate_mdeg == -15_000)
+        );
     }
 }

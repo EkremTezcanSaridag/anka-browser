@@ -68,6 +68,7 @@ const GDK_KEY_END: u32 = 0xff57;
 const GDK_KEY_DELETE: u32 = 0xffff;
 const GDK_KEY_KP_ENTER: u32 = 0xff8d;
 const GDK_KEY_F5: u32 = 0xffc2;
+const GDK_KEY_F9: u32 = 0xffc6;
 const GDK_KEY_F12: u32 = 0xffc9;
 const GDK_KEY_KP_ADD: u32 = 0xffab;
 const GDK_KEY_KP_SUBTRACT: u32 = 0xffad;
@@ -186,6 +187,7 @@ struct GtkCairoApi {
     cairo_save: unsafe extern "C" fn(*mut CairoT),
     cairo_restore: unsafe extern "C" fn(*mut CairoT),
     cairo_translate: unsafe extern "C" fn(*mut CairoT, c_double, c_double),
+    cairo_rotate: unsafe extern "C" fn(*mut CairoT, c_double),
     cairo_scale: unsafe extern "C" fn(*mut CairoT, c_double, c_double),
     cairo_paint: unsafe extern "C" fn(*mut CairoT),
     pango: Option<PangoApi>,
@@ -374,6 +376,15 @@ const ANKA_CHROME_CSS_LIGHT: &str = r#"
     border: 1px solid #fecaca;
     border-radius: 999px;
     padding: 4px 12px;
+}
+#anka-toolbar button.anka-reader-on {
+    background-image: none;
+    background-color: #dbeafe;
+    color: #1d4ed8;
+    border: 1px solid #93c5fd;
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-weight: 700;
 }
 entry#anka-omnibox {
     background-image: none;
@@ -632,6 +643,15 @@ const ANKA_CHROME_CSS_DARK: &str = r#"
     border: 1px solid #dc2626;
     border-radius: 999px;
     padding: 4px 12px;
+}
+#anka-toolbar button.anka-reader-on {
+    background-image: none;
+    background-color: #172554;
+    color: #93c5fd;
+    border: 1px solid #2563eb;
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-weight: 700;
 }
 entry#anka-omnibox {
     background-image: none;
@@ -992,6 +1012,7 @@ fn gtk_api() -> Option<&'static GtkCairoApi> {
                 cairo_save: load_sym(cairo, c"cairo_save")?,
                 cairo_restore: load_sym(cairo, c"cairo_restore")?,
                 cairo_translate: load_sym(cairo, c"cairo_translate")?,
+                cairo_rotate: load_sym(cairo, c"cairo_rotate")?,
                 cairo_scale: load_sym(cairo, c"cairo_scale")?,
                 cairo_paint: load_sym(cairo, c"cairo_paint")?,
                 pango: load_pango_api(gobj),
@@ -1015,6 +1036,7 @@ struct LinuxGuiApp {
     site_info_label: usize,
     btn_reload: usize,
     btn_bookmark_toggle: usize,
+    btn_reader: usize,
     btn_shield: usize,
     btn_zoom_reset: usize,
     url_entry: usize,
@@ -1032,7 +1054,8 @@ struct LinuxGuiApp {
 }
 
 static LINUX_APP: Mutex<Option<LinuxGuiApp>> = Mutex::new(None);
-static CONTEXT_MENU_TARGET: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
+static CONTEXT_MENU_TARGET: Mutex<(Option<String>, Option<String>, Option<String>)> =
+    Mutex::new((None, None, None));
 static ACTIVE_SELECT_ORD: Mutex<Option<usize>> = Mutex::new(None);
 static RIGHT_CLICKED_TAB: Mutex<Option<usize>> = Mutex::new(None);
 static TAB_DRAG_PRESS: Mutex<Option<(usize, f64)>> = Mutex::new(None);
@@ -1210,6 +1233,12 @@ fn arayuzu_guncelle(api: &GtkCairoApi, app: &LinuxGuiApp) {
             app.btn_bookmark_toggle as *mut GtkWidget,
             "anka-bookmark-saved",
             bookmarked,
+        );
+        set_widget_class(
+            api,
+            app.btn_reader as *mut GtkWidget,
+            "anka-reader-on",
+            app.state.is_reader_mode(),
         );
         (api.gtk_button_set_label)(app.btn_shield as *mut GtkButton, shield_c.as_ptr());
         set_widget_class(
@@ -1831,6 +1860,16 @@ unsafe extern "C" fn on_home_clicked(_widget: *mut GtkWidget, _data: *mut c_void
     adres_yukle(&home, true);
 }
 
+unsafe extern "C" fn on_reader_toggle_clicked(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+        && app.state.toggle_reader_mode_async()
+    {
+        arayuzu_guncelle(api, app);
+    }
+}
+
 unsafe extern "C" fn on_chrome_menu_clicked(widget: *mut GtkWidget, _data: *mut c_void) {
     let Some(api) = gtk_api() else { return };
     unsafe {
@@ -1840,6 +1879,13 @@ unsafe extern "C" fn on_chrome_menu_clicked(widget: *mut GtkWidget, _data: *mut 
             menu,
             "Yeni Gizli Sekme (Ctrl+Shift+N)",
             on_new_incognito_tab_clicked as GCallback,
+            0,
+        );
+        append_context_item(
+            api,
+            menu,
+            "Okuma Modu (F9)",
+            on_reader_toggle_clicked as GCallback,
             0,
         );
         append_context_item(
@@ -2073,6 +2119,20 @@ unsafe extern "C" fn on_ctx_download_target(_widget: *mut GtkWidget, data: *mut 
     }
 }
 
+unsafe extern "C" fn on_ctx_copy_target(_widget: *mut GtkWidget, data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    let val = CONTEXT_MENU_TARGET.lock().ok().and_then(|g| match data as usize {
+        1 => g.1.clone(),
+        2 => g.2.clone(),
+        _ => g.0.clone(),
+    });
+    if let Some(txt) = val
+        && !txt.is_empty()
+    {
+        gtk_copy_to_clipboard(api, &txt);
+    }
+}
+
 unsafe extern "C" fn on_ctx_save_page(_widget: *mut GtkWidget, _data: *mut c_void) {
     let Some(api) = gtk_api() else { return };
     gui_save_page_with_dialog(api);
@@ -2124,11 +2184,13 @@ unsafe fn show_canvas_context_menu(
     event: *const GdkEvent,
     href: Option<String>,
     img: Option<String>,
+    text: Option<String>,
 ) {
     let has_href = href.is_some();
     let has_img = img.is_some();
+    let has_text = text.as_ref().is_some_and(|t| !t.trim().is_empty());
     if let Ok(mut slot) = CONTEXT_MENU_TARGET.lock() {
-        *slot = (href, img);
+        *slot = (href, img, text);
     }
     unsafe {
         let menu = (api.gtk_menu_new)();
@@ -2147,6 +2209,13 @@ unsafe fn show_canvas_context_menu(
                 on_ctx_download_target as GCallback,
                 0,
             );
+            append_context_item(
+                api,
+                menu,
+                "Baglanti Adresini Kopyala",
+                on_ctx_copy_target as GCallback,
+                0,
+            );
         }
         if has_img {
             append_context_item(
@@ -2156,7 +2225,30 @@ unsafe fn show_canvas_context_menu(
                 on_ctx_download_target as GCallback,
                 1,
             );
+            append_context_item(
+                api,
+                menu,
+                "Resim Adresini Kopyala",
+                on_ctx_copy_target as GCallback,
+                1,
+            );
         }
+        if has_text {
+            append_context_item(
+                api,
+                menu,
+                "Metni Kopyala",
+                on_ctx_copy_target as GCallback,
+                2,
+            );
+        }
+        append_context_item(
+            api,
+            menu,
+            "Okuma Modu (F9)",
+            on_reader_toggle_clicked as GCallback,
+            0,
+        );
         append_context_item(
             api,
             menu,
@@ -2397,13 +2489,13 @@ unsafe extern "C" fn on_canvas_button_press(
     let mut button: u32 = 1;
     let _ = unsafe { (api.gdk_event_get_button)(event, &mut button) };
     if button == 3 {
-        let target = LINUX_APP
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|app| app.state.inspect_at(x as i32, y as i32)));
-        if let Some((href, img)) = target {
+        let target = LINUX_APP.lock().ok().and_then(|g| {
+            g.as_ref()
+                .map(|app| app.state.inspect_rich_at(x as i32, y as i32))
+        });
+        if let Some((href, img, txt)) = target {
             unsafe {
-                show_canvas_context_menu(api, event, href, img);
+                show_canvas_context_menu(api, event, href, img, txt);
             }
             return 1;
         }
@@ -2416,12 +2508,16 @@ unsafe extern "C" fn on_canvas_button_press(
 
     if button == 1 {
         CANVAS_LMB_DOWN.store(true, Ordering::SeqCst);
+        let cw = unsafe { (api.gtk_widget_get_allocated_width)(widget) }.max(120);
+        let ch = unsafe { (api.gtk_widget_get_allocated_height)(widget) }.max(120);
         let started_scroll = LINUX_APP
             .lock()
             .ok()
             .and_then(|mut g| {
-                g.as_mut()
-                    .map(|app| app.state.try_start_scrollbar_drag(x as i32, y as i32))
+                g.as_mut().map(|app| {
+                    app.state.try_start_scrollbar_drag(x as i32, y as i32)
+                        || app.state.try_start_main_scrollbar_drag(x as i32, y as i32, cw, ch)
+                })
             })
             .unwrap_or(false);
         if started_scroll {
@@ -2908,6 +3004,18 @@ unsafe extern "C" fn on_window_key_press(
         return 1;
     }
 
+    if keyval == GDK_KEY_F9
+        || (ctrl && (mod_state & GDK_SHIFT_MASK) != 0 && matches!(keyval, 0x0072 | 0x0052))
+    {
+        if let Ok(mut guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_mut()
+            && app.state.toggle_reader_mode_async()
+        {
+            arayuzu_guncelle(api, app);
+        }
+        return 1;
+    }
+
     if keyval == GDK_KEY_F5 || (ctrl && matches!(keyval, 0x0072 | 0x0052)) {
         if let Ok(mut guard) = LINUX_APP.lock()
             && let Some(app) = guard.as_mut()
@@ -3209,6 +3317,35 @@ unsafe extern "C" fn on_canvas_draw(
 
                 if draw_y + box_h < 0.0 || draw_y > visible_h {
                     continue;
+                }
+
+                let has_cmd_clip = komut.clip_rect.is_some();
+                if let Some((cx0, cy0, cx1, cy1)) = komut.clip_rect {
+                    let clip_top = if komut.is_fixed {
+                        cy0 as c_double
+                    } else {
+                        (cy0 - scroll_y) as c_double
+                    };
+                    (api.cairo_save)(cr);
+                    (api.cairo_rectangle)(
+                        cr,
+                        (cx0 as c_double) + 4.0,
+                        clip_top - 2.0,
+                        ((cx1 - cx0).max(1)) as c_double,
+                        ((cy1 - cy0).max(1)) as c_double + 2.0,
+                    );
+                    (api.cairo_clip)(cr);
+                }
+
+                let has_cmd_rotate = komut.rotate_mdeg != 0;
+                if has_cmd_rotate {
+                    let cx = (draw_x - 4.0) + box_w * 0.5;
+                    let cy = (draw_y - 2.0) + box_h * 0.5;
+                    let rad = (komut.rotate_mdeg as c_double / 1000.0).to_radians();
+                    (api.cairo_save)(cr);
+                    (api.cairo_translate)(cr, cx, cy);
+                    (api.cairo_rotate)(cr, rad);
+                    (api.cairo_translate)(cr, -cx, -cy);
                 }
 
                 // 1.5. Kutunun CSS `box-shadow` gölgesi varsa çok katmanlı yumuşak gölge çiz
@@ -3693,9 +3830,15 @@ unsafe extern "C" fn on_canvas_draw(
                     komut.text.clone()
                 };
 
-                if !gorsel_cizildi && komut.progress_pct.is_none() && !render_text.is_empty() {
-                    let clip_text =
-                        komut.input_name.is_some() || komut.tag == "button" || komut.is_submit;
+                if (!gorsel_cizildi || komut.tag != "img")
+                    && komut.progress_pct.is_none()
+                    && !render_text.is_empty()
+                {
+                    let clip_text = komut.input_name.is_some()
+                        || komut.tag == "button"
+                        || komut.is_submit
+                        || komut.bg_color.is_some()
+                        || komut.border_color.is_some();
                     if clip_text {
                         (api.cairo_save)(cr);
                         (api.cairo_rectangle)(
@@ -3924,8 +4067,44 @@ unsafe extern "C" fn on_canvas_draw(
                     cairo_draw_box_path(api, cr, track_x, thumb_y, 5.0, thumb_h, 2);
                     (api.cairo_fill)(cr);
                 }
+                if has_cmd_rotate {
+                    (api.cairo_restore)(cr);
+                }
+                if has_cmd_clip {
+                    (api.cairo_restore)(cr);
+                }
             }
             (api.cairo_restore)(cr);
+            if let Some(sb) = app.state.main_scrollbar_geometry(width as i32, height as i32) {
+                (api.cairo_set_source_rgba)(cr, 0.58, 0.64, 0.72, 0.22);
+                cairo_draw_box_path(
+                    api,
+                    cr,
+                    sb.track_x as c_double,
+                    sb.track_top,
+                    sb.track_w as c_double,
+                    sb.track_h,
+                    5,
+                );
+                (api.cairo_fill)(cr);
+
+                let thumb_alpha = if app.state.is_dragging_scrollbar() {
+                    0.85
+                } else {
+                    0.62
+                };
+                (api.cairo_set_source_rgba)(cr, 0.35, 0.43, 0.54, thumb_alpha);
+                cairo_draw_box_path(
+                    api,
+                    cr,
+                    (sb.track_x + 1) as c_double,
+                    sb.thumb_y,
+                    (sb.track_w - 2).max(4) as c_double,
+                    sb.thumb_h,
+                    4,
+                );
+                (api.cairo_fill)(cr);
+            }
             if app.state.is_loading() {
                 let tick = app.state.loading_tick() as c_double;
                 (api.cairo_set_source_rgba)(cr, 37.0 / 255.0, 99.0 / 255.0, 235.0 / 255.0, 0.16);
@@ -4125,6 +4304,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         let url_entry = (api.gtk_entry_new)();
         let btn_go = (api.gtk_button_new_with_label)(to_cstr("→").as_ptr());
         let btn_bookmark_toggle = (api.gtk_button_new_with_label)(to_cstr("☆").as_ptr());
+        let btn_reader = (api.gtk_button_new_with_label)(to_cstr("Oku").as_ptr());
         let btn_shield =
             (api.gtk_button_new_with_label)(to_cstr(&state.shield_button_label()).as_ptr());
         let btn_zoom_out = (api.gtk_button_new_with_label)(to_cstr("-").as_ptr());
@@ -4157,6 +4337,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         }
         tag_chrome_widget(api, btn_go, None, Some("anka-nav"), Some("Adrese Git"));
         tag_chrome_widget(api, btn_bookmark_toggle, None, Some("anka-nav"), Some("Yer Imine Ekle / Kaldir"));
+        tag_chrome_widget(api, btn_reader, None, Some("anka-nav"), Some("Okuma Modu (F9)"));
         tag_chrome_widget(api, btn_shield, None, Some("anka-shield-on"), Some("Anka Kalkan Ac/Kapat"));
         tag_chrome_widget(api, btn_zoom_out, None, Some("anka-nav"), Some("Uzaklastir (Ctrl+-)"));
         tag_chrome_widget(api, btn_zoom_reset, None, Some("anka-nav"), Some("Yakinlastirmayi Sifirla (Ctrl+0)"));
@@ -4176,6 +4357,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         (api.gtk_box_pack_start)(toolbar as *mut GtkBox, url_entry, 1, 1, 2);
         (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_go, 0, 0, 0);
         (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_bookmark_toggle, 0, 0, 0);
+        (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_reader, 0, 0, 2);
         (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_shield, 0, 0, 4);
         (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_zoom_out, 0, 0, 0);
         (api.gtk_box_pack_start)(toolbar as *mut GtkBox, btn_zoom_reset, 0, 0, 0);
@@ -4218,6 +4400,12 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             btn_bookmark_toggle,
             "clicked",
             on_bookmark_toggle_clicked as GCallback,
+        );
+        connect_signal(
+            api,
+            btn_reader,
+            "clicked",
+            on_reader_toggle_clicked as GCallback,
         );
         connect_signal(
             api,
@@ -4421,6 +4609,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             site_info_label: site_info_label as usize,
             btn_reload: btn_reload as usize,
             btn_bookmark_toggle: btn_bookmark_toggle as usize,
+            btn_reader: btn_reader as usize,
             btn_shield: btn_shield as usize,
             btn_zoom_reset: btn_zoom_reset as usize,
             url_entry: url_entry as usize,

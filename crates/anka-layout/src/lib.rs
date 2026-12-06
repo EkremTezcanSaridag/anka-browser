@@ -99,6 +99,8 @@ pub struct LayoutBox {
     pub scroll_offset_y: u32,
     pub object_fit: u8,
     pub progress_pct: Option<u8>,
+    pub clip_rect: Option<(i32, i32, i32, i32)>,
+    pub rotate_mdeg: i32,
     #[doc(hidden)]
     pub hidden_by_visibility: bool,
     #[doc(hidden)]
@@ -511,10 +513,13 @@ struct ResolvedStyle {
     bottom: Option<i32>,
     z_index: i32,
     object_fit: u8,
+    bg_image: Option<String>,
+    bg_size: u8,
     transform_dx: Option<(f64, f64)>,
     transform_dy: Option<(f64, f64)>,
     transform_scale_x_milli: i32,
     transform_scale_y_milli: i32,
+    transform_rotate_mdeg: i32,
 }
 
 impl Default for ResolvedStyle {
@@ -582,10 +587,13 @@ impl Default for ResolvedStyle {
             bottom: None,
             z_index: 0,
             object_fit: 0,
+            bg_image: None,
+            bg_size: 0,
             transform_dx: None,
             transform_dy: None,
             transform_scale_x_milli: 1000,
             transform_scale_y_milli: 1000,
+            transform_rotate_mdeg: 0,
         }
     }
 }
@@ -2030,6 +2038,21 @@ fn parse_grid_column_widths(spec: Option<&str>, avail_w: u32, gap: u32) -> Vec<u
         .collect()
 }
 
+fn intersect_clip_rect(
+    existing: Option<(i32, i32, i32, i32)>,
+    bounds: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    match existing {
+        Some((ax0, ay0, ax1, ay1)) => (
+            ax0.max(bounds.0),
+            ay0.max(bounds.1),
+            ax1.min(bounds.2).max(ax0.max(bounds.0)),
+            ay1.min(bounds.3).max(ay0.max(bounds.1)),
+        ),
+        None => bounds,
+    }
+}
+
 /// `overflow: hidden | auto | scroll` kutusu içinde taşan ve/veya kaydırılan çocuk kutuları
 /// kapsayıcı sınırlarına göre kaydırıp kırpar.
 fn clip_overflow_rect(
@@ -2047,6 +2070,12 @@ fn clip_overflow_rect(
         return;
     }
 
+    let bounds = (
+        clip_x as i32,
+        clip_y as i32,
+        clip_right as i32,
+        clip_bottom as i32,
+    );
     let mut idx = child_start;
     while idx < boxes.len() {
         let b = &mut boxes[idx];
@@ -2062,6 +2091,7 @@ fn clip_overflow_rect(
         b.y = clamped_top;
         b.width = b.width.min(clip_right - b.x);
         b.height = clamped_bottom.saturating_sub(clamped_top);
+        b.clip_rect = Some(intersect_clip_rect(b.clip_rect, bounds));
         idx += 1;
     }
 }
@@ -2166,34 +2196,91 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             let clean = lower.strip_suffix("!important").unwrap_or(&lower).trim();
             if matches!(clean, "transparent" | "none" | "initial" | "unset") {
                 style.bg_color = None;
+                if decl.property == "background" {
+                    style.bg_image = None;
+                    style.bg_size = 0;
+                }
             } else if clean.contains("linear-gradient(") {
                 style.bg_color = Some(trimmed.to_string());
+                if decl.property == "background" {
+                    style.bg_image = None;
+                }
             } else {
-                let first_color = trimmed
-                    .split_whitespace()
-                    .find(|tok| {
-                        let t = tok.trim_end_matches(';');
-                        let tl = t.to_lowercase();
-                        !tl.starts_with("url(")
-                            && !matches!(
-                                tl.as_str(),
-                                "no-repeat"
-                                    | "repeat"
-                                    | "repeat-x"
-                                    | "repeat-y"
-                                    | "center"
-                                    | "top"
-                                    | "bottom"
-                                    | "left"
-                                    | "right"
-                                    | "cover"
-                                    | "contain"
-                                    | "fixed"
-                                    | "!important"
-                            )
-                    })
-                    .unwrap_or(trimmed);
-                style.bg_color = Some(first_color.to_string());
+                if decl.property == "background" {
+                    if let Some(bg_url) = extract_css_bg_url(trimmed) {
+                        style.bg_image = Some(bg_url);
+                    }
+                    if trimmed.split([' ', '\t', '/']).any(|t| t.eq_ignore_ascii_case("cover")) {
+                        style.bg_size = 2;
+                    } else if trimmed
+                        .split([' ', '\t', '/'])
+                        .any(|t| t.eq_ignore_ascii_case("contain"))
+                    {
+                        style.bg_size = 1;
+                    }
+                }
+                let first_color = trimmed.split_whitespace().find(|tok| {
+                    let t = tok.trim_end_matches(';');
+                    let tl = t.to_lowercase();
+                    !tl.starts_with("url(")
+                        && tl != "/"
+                        && !tl.ends_with("px")
+                        && !tl.ends_with('%')
+                        && !tl.chars().all(|c| c.is_ascii_digit() || c == '.')
+                        && !matches!(
+                            tl.as_str(),
+                            "no-repeat"
+                                | "repeat"
+                                | "repeat-x"
+                                | "repeat-y"
+                                | "center"
+                                | "top"
+                                | "bottom"
+                                | "left"
+                                | "right"
+                                | "cover"
+                                | "contain"
+                                | "auto"
+                                | "fixed"
+                                | "scroll"
+                                | "local"
+                                | "border-box"
+                                | "padding-box"
+                                | "content-box"
+                                | "!important"
+                        )
+                });
+                if let Some(c) = first_color {
+                    style.bg_color = Some(c.to_string());
+                }
+            }
+        }
+        "background-image" => {
+            let trimmed = raw_val.trim();
+            let lower = trimmed.to_lowercase();
+            let clean = lower.strip_suffix("!important").unwrap_or(&lower).trim();
+            if matches!(clean, "none" | "initial" | "unset") {
+                style.bg_image = None;
+            } else if clean.contains("linear-gradient(") {
+                style.bg_color = Some(trimmed.to_string());
+                style.bg_image = None;
+            } else if let Some(bg_url) = extract_css_bg_url(trimmed) {
+                style.bg_image = Some(bg_url);
+            }
+        }
+        "background-size" => {
+            let clean = raw_val
+                .trim()
+                .strip_suffix("!important")
+                .unwrap_or(raw_val.trim())
+                .trim()
+                .to_ascii_lowercase();
+            if clean.contains("cover") {
+                style.bg_size = 2;
+            } else if clean.contains("contain") {
+                style.bg_size = 1;
+            } else if matches!(clean.as_str(), "auto" | "initial" | "unset" | "100%" | "100% 100%") {
+                style.bg_size = 0;
             }
         }
         "border" | "border-color" => {
@@ -2659,14 +2746,68 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             };
         }
         "transform" => {
-            let (dx, dy, sx_m, sy_m) = parse_css_transform(raw_val, style.font_size, style.viewport_w);
+            let (dx, dy, sx_m, sy_m, rot_m) =
+                parse_css_transform(raw_val, style.font_size, style.viewport_w);
             style.transform_dx = dx;
             style.transform_dy = dy;
             style.transform_scale_x_milli = sx_m;
             style.transform_scale_y_milli = sy_m;
+            style.transform_rotate_mdeg = rot_m;
         }
         _ => {}
     }
+}
+
+fn extract_css_bg_url(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let idx = lower.find("url(")?;
+    let rest = &raw[idx + 4..];
+    let end = rest.find(')')?;
+    let inner = rest[..end].trim();
+    let cleaned = inner
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(inner)
+        .trim();
+    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+fn parse_css_angle_mdeg(raw: &str) -> Option<i32> {
+    let t = raw.trim().to_ascii_lowercase();
+    if let Some(v) = t.strip_suffix("deg") {
+        return v
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .map(|d| (d * 1000.0).round().clamp(-3_600_000.0, 3_600_000.0) as i32);
+    }
+    if let Some(v) = t.strip_suffix("turn") {
+        return v
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .map(|tr| (tr * 360_000.0).round().clamp(-3_600_000.0, 3_600_000.0) as i32);
+    }
+    if let Some(v) = t.strip_suffix("rad") {
+        return v.trim().parse::<f64>().ok().map(|r| {
+            ((r * 180.0 / std::f64::consts::PI) * 1000.0)
+                .round()
+                .clamp(-3_600_000.0, 3_600_000.0) as i32
+        });
+    }
+    if let Some(v) = t.strip_suffix("grad") {
+        return v
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .map(|g| (g * 900.0).round().clamp(-3_600_000.0, 3_600_000.0) as i32);
+    }
+    None
 }
 
 fn parse_scale_factor(raw: &str) -> Option<f64> {
@@ -2683,7 +2824,7 @@ fn parse_css_transform(
     raw_val: &str,
     font_size: u32,
     viewport_w: u32,
-) -> (Option<(f64, f64)>, Option<(f64, f64)>, i32, i32) {
+) -> (Option<(f64, f64)>, Option<(f64, f64)>, i32, i32, i32) {
     let clean = raw_val
         .trim()
         .strip_suffix("!important")
@@ -2691,13 +2832,14 @@ fn parse_css_transform(
         .trim();
     let lower = clean.to_ascii_lowercase();
     if lower.is_empty() || matches!(lower.as_str(), "none" | "initial" | "unset") {
-        return (None, None, 1000, 1000);
+        return (None, None, 1000, 1000, 0);
     }
 
     let mut dx: Option<(f64, f64)> = None;
     let mut dy: Option<(f64, f64)> = None;
     let mut sx_f = 1.0f64;
     let mut sy_f = 1.0f64;
+    let mut rot_mdeg = 0i32;
     let add_pair = |cur: &mut Option<(f64, f64)>, delta: (f64, f64)| {
         *cur = Some(match *cur {
             Some((p, x)) => (p + delta.0, x + delta.1),
@@ -2781,6 +2923,11 @@ fn parse_css_transform(
                     sy_f *= s0;
                 }
             }
+            "rotate" => {
+                if let Some(r_mdeg) = args.first().and_then(|s| parse_css_angle_mdeg(s)) {
+                    rot_mdeg = rot_mdeg.saturating_add(r_mdeg).clamp(-3_600_000, 3_600_000);
+                }
+            }
             _ => {}
         }
         rest = &after[end + 1..];
@@ -2791,6 +2938,7 @@ fn parse_css_transform(
         dy,
         (sx_f * 1000.0).round().clamp(100.0, 4000.0) as i32,
         (sy_f * 1000.0).round().clamp(100.0, 4000.0) as i32,
+        rot_mdeg,
     )
 }
 
@@ -2799,8 +2947,9 @@ fn apply_transform_to_boxes(boxes: &mut [LayoutBox], style: &ResolvedStyle) {
         return;
     }
     let has_scale = style.transform_scale_x_milli != 1000 || style.transform_scale_y_milli != 1000;
+    let has_rot = style.transform_rotate_mdeg != 0;
     let has_trans = style.transform_dx.is_some() || style.transform_dy.is_some();
-    if !has_scale && !has_trans {
+    if !has_scale && !has_rot && !has_trans {
         return;
     }
     let min_x = boxes.iter().map(|b| b.x).min().unwrap_or(0);
@@ -2823,6 +2972,28 @@ fn apply_transform_to_boxes(boxes: &mut [LayoutBox], style: &ResolvedStyle) {
             if (sy - 1.0).abs() > 1e-3 {
                 b.font_size = ((b.font_size as f64) * sy).round().clamp(8.0, 72.0) as u32;
             }
+        }
+    }
+
+    if has_rot {
+        let min_rx = boxes.iter().map(|b| b.x).min().unwrap_or(0);
+        let min_ry = boxes.iter().map(|b| b.y).min().unwrap_or(0);
+        let max_rr = boxes.iter().map(|b| b.x + b.width).max().unwrap_or(min_rx);
+        let max_rb = boxes.iter().map(|b| b.y + b.height).max().unwrap_or(min_ry);
+        let cx = min_rx as f64 + (max_rr.saturating_sub(min_rx) as f64) / 2.0;
+        let cy = min_ry as f64 + (max_rb.saturating_sub(min_ry) as f64) / 2.0;
+        let rad = (style.transform_rotate_mdeg as f64 / 1000.0).to_radians();
+        let (sin_a, cos_a) = rad.sin_cos();
+        for b in boxes.iter_mut() {
+            let bx_c = b.x as f64 + (b.width as f64) / 2.0;
+            let by_c = b.y as f64 + (b.height as f64) / 2.0;
+            let rel_x = bx_c - cx;
+            let rel_y = by_c - cy;
+            let new_bx_c = cx + rel_x * cos_a - rel_y * sin_a;
+            let new_by_c = cy + rel_x * sin_a + rel_y * cos_a;
+            b.x = (new_bx_c - (b.width as f64) / 2.0).round().max(0.0) as u32;
+            b.y = (new_by_c - (b.height as f64) / 2.0).round().max(0.0) as u32;
+            b.rotate_mdeg = b.rotate_mdeg.saturating_add(style.transform_rotate_mdeg);
         }
     }
 
@@ -3114,16 +3285,30 @@ fn finish_resolved_style(
     mut hover_matches: Vec<((u16, u16, u16), usize, &CssRule)>,
     mut focus_matches: Vec<((u16, u16, u16), usize, &CssRule)>,
 ) -> ResolvedStyle {
+    let is_fieldset = tag == "fieldset";
     let mut style = ResolvedStyle {
         font_size: match tag {
             "h1" => 32,
             "h2" => 24,
             "h3" => 20,
             "small" => 13,
+            "legend" => 14,
             _ => 16,
         },
         font_family: matches!(tag, "code" | "pre" | "kbd").then(|| "monospace".to_string()),
+        font_bold: (tag == "legend").then_some(true),
+        font_weight: (tag == "legend").then_some(700),
         white_space: (tag == "pre").then(|| "pre".to_string()),
+        border_color: is_fieldset.then(|| "#cbd5e1".to_string()),
+        border_sides: if is_fieldset { 15 } else { 0 },
+        border_radius: if is_fieldset { 8 } else { 0 },
+        padding_top: if is_fieldset { 16 } else { 0 },
+        padding_right: if is_fieldset { 14 } else { 0 },
+        padding_bottom: if is_fieldset { 12 } else { 0 },
+        padding_left: if is_fieldset { 14 } else { 0 },
+        has_explicit_padding: is_fieldset,
+        margin_top: if is_fieldset { 10 } else { 0 },
+        margin_bottom: if is_fieldset { 12 } else { 0 },
         css_vars: Rc::clone(parent_vars),
         viewport_w: viewport_width,
         display: if is_inline_html_tag(tag) {
@@ -3248,24 +3433,103 @@ fn extract_own_attrs(node: &DomNode) -> OwnNodeAttrs {
     }
 }
 
-/// Uzun bir metni kutu genişliğine (`max_width`) ve yazı boyutuna (`font_size`) göre
-/// kelimeleri bölmeden otomatik olarak alt satırlara (`Vec<String>`) kaydırır (Word Wrap).
-pub fn wrap_text(text: &str, max_width: u32, font_size: u32) -> Vec<String> {
-    let char_width = ((font_size * 58) / 100).max(7);
-    let max_chars = (max_width / char_width).max(12) as usize;
+/// Metnin yazı tipi, kalınlığı ve boyutuna göre tahmini ekran piksel genişliğini döndürür.
+pub fn measure_text_px(
+    text: &str,
+    font_size: u32,
+    font_family: Option<&str>,
+    font_weight: u16,
+    is_italic: bool,
+) -> u32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let fs = font_size.max(8) as f64;
+    let is_mono = font_family.is_some_and(|f| {
+        let low = f.to_ascii_lowercase();
+        low.contains("mono") || low.contains("courier") || low.contains("consolas")
+    });
+    let mut advance_em = 0.0f64;
+    if is_mono {
+        for ch in text.chars() {
+            if !ch.is_control() {
+                advance_em += 0.62;
+            }
+        }
+    } else {
+        for ch in text.chars() {
+            let ratio = match ch {
+                ' ' => 0.28,
+                'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' | 'ı'
+                | 'í' | 'ì' | 'î' | 'ï' => 0.29,
+                'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '{' | '}' | '/' | '\\'
+                | '-' | '"' => 0.39,
+                'M' | 'W' | 'm' | 'w' | '@' | '%' | '—' | '–' | '•' | '✔' | '✓' | '⚠'
+                | '🔒' | '🕵' | '📖' => 0.86,
+                '0'..='9' | '+' | '=' | '<' | '>' | '#' | '&' | '$' | '~' | '_' | '*' => 0.57,
+                c if c.is_ascii_uppercase()
+                    || matches!(c, 'Ğ' | 'Ü' | 'Ş' | 'İ' | 'Ö' | 'Ç' | 'Â') =>
+                {
+                    0.69
+                }
+                c if c.is_control() => 0.0,
+                _ => 0.54,
+            };
+            advance_em += ratio;
+        }
+    }
+    let weight_mul = if font_weight >= 600 { 1.09 } else { 1.0 };
+    let italic_mul = if is_italic { 1.02 } else { 1.0 };
+    (advance_em * fs * weight_mul * italic_mul).ceil().max(1.0) as u32
+}
+
+/// Yazı tipi/kalınlık bilgisini kullanarak metni kutu genişliğine göre piksel hassasiyetle satırlara böler.
+pub fn wrap_text_styled(
+    text: &str,
+    max_width: u32,
+    font_size: u32,
+    font_family: Option<&str>,
+    font_weight: u16,
+    is_italic: bool,
+) -> Vec<String> {
+    let usable_w = max_width.saturating_sub(6).max(40);
+    let space_w = measure_text_px(" ", font_size, font_family, font_weight, is_italic).max(3);
 
     let mut lines = Vec::new();
     let mut current_line = String::new();
+    let mut current_w = 0u32;
 
     for word in text.split_whitespace() {
+        let word_w = measure_text_px(word, font_size, font_family, font_weight, is_italic);
         if current_line.is_empty() {
-            current_line.push_str(word);
-        } else if current_line.chars().count() + 1 + word.chars().count() <= max_chars {
+            if word_w <= usable_w || word.chars().count() < 24 {
+                current_line.push_str(word);
+                current_w = word_w;
+            } else {
+                // Yalnızca çok uzun (24+ karakter) bölünemez URL/kelimeleri kutu sınırına böl:
+                let mut part = String::new();
+                for ch in word.chars() {
+                    part.push(ch);
+                    if measure_text_px(&part, font_size, font_family, font_weight, is_italic)
+                        > usable_w
+                        && part.chars().count() > 1
+                    {
+                        let popped = part.pop();
+                        lines.push(part);
+                        part = popped.map_or_else(String::new, |c| c.to_string());
+                    }
+                }
+                current_w = measure_text_px(&part, font_size, font_family, font_weight, is_italic);
+                current_line = part;
+            }
+        } else if current_w + space_w + word_w <= usable_w {
             current_line.push(' ');
             current_line.push_str(word);
+            current_w += space_w + word_w;
         } else {
             lines.push(current_line);
             current_line = word.to_string();
+            current_w = word_w;
         }
     }
 
@@ -3278,6 +3542,12 @@ pub fn wrap_text(text: &str, max_width: u32, font_size: u32) -> Vec<String> {
     }
 
     lines
+}
+
+/// Uzun bir metni kutu genişliğine (`max_width`) ve yazı boyutuna (`font_size`) göre
+/// kelimeleri bölmeden otomatik olarak alt satırlara (`Vec<String>`) kaydırır (Word Wrap).
+pub fn wrap_text(text: &str, max_width: u32, font_size: u32) -> Vec<String> {
+    wrap_text_styled(text, max_width, font_size, None, 400, false)
 }
 
 /// Bir HTML sayfasının `<body>` etiketine uygulanan arka plan rengini (`background-color` / `background`)
@@ -4511,9 +4781,19 @@ fn layout_node(
             let is_box_container = (!is_inline_tag || is_inline_flex)
                 && matches!(
                     tag_name.as_str(),
-                    "div" | "section" | "article" | "header" | "footer" | "main" | "nav" | "span"
+                    "div"
+                        | "section"
+                        | "article"
+                        | "header"
+                        | "footer"
+                        | "main"
+                        | "nav"
+                        | "span"
+                        | "fieldset"
                 )
                 && (own_style.bg_color.is_some()
+                    || own_style.bg_image.is_some()
+                    || tag_name == "fieldset"
                     || (own_style.border_color.is_some() && own_style.border_sides != 0)
                     || own_style.shadow_layers > 0
                     || is_scroll_box
@@ -4694,7 +4974,7 @@ fn layout_node(
                         c_style
                             .width
                             .map(|w| w.resolve(box_avail_w))
-                            .unwrap_or_else(|| estimate_inline_flex_item_w(item, c_style.font_size))
+                            .unwrap_or_else(|| estimate_inline_flex_item_w(item, &c_style))
                             .clamp(24, box_avail_w.max(24))
                     })
                     .collect();
@@ -4727,7 +5007,8 @@ fn layout_node(
                         padding: pad_l.max(pad_t),
                         text_align: own_style.text_align.clone(),
                         href: None,
-                        image_src: None,
+                        image_src: own_style.bg_image.clone(),
+                        object_fit: own_style.bg_size,
                         onclick: None,
                         input_name: None,
                         form_action: None,
@@ -4851,7 +5132,8 @@ fn layout_node(
                         padding: pl.max(pt),
                         text_align: own_style.text_align.clone(),
                         href: None,
-                        image_src: None,
+                        image_src: own_style.bg_image.clone(),
+                        object_fit: own_style.bg_size,
                         onclick: None,
                         input_name: None,
                         form_action: None,
@@ -5153,7 +5435,8 @@ fn layout_node(
                         padding: pl.max(pt),
                         text_align: own_style.text_align.clone(),
                         href: None,
-                        image_src: None,
+                        image_src: own_style.bg_image.clone(),
+                        object_fit: own_style.bg_size,
                         onclick: None,
                         input_name: None,
                         form_action: None,
@@ -5259,7 +5542,7 @@ fn layout_node(
                             flex_count += 1;
                             None
                         };
-                        let intrinsic_w = (estimate_inline_flex_item_w(item, c_style.font_size) + pad_x)
+                        let intrinsic_w = (estimate_inline_flex_item_w(item, &c_style) + pad_x)
                             .clamp(24, inner_w.max(24));
                         let pad_v = c_style.padding_top + c_style.padding_bottom + 12;
                         let explicit_floor_h = c_style
@@ -5571,7 +5854,7 @@ fn layout_node(
                                     .map(|b| (b.x + b.width).saturating_sub(inner_x))
                                     .max()
                                     .unwrap_or(cw)
-                                    .clamp(24, cw)
+                                    .clamp(24, inner_w.max(24))
                             };
                             placed.push(FlexPlaced {
                                 start: before,
@@ -5684,7 +5967,7 @@ fn layout_node(
                     padding: pad_vis,
                     text_align: own_style.text_align.clone(),
                     href: None,
-                    image_src: None,
+                    image_src: own_style.bg_image.clone(),
                     onclick: None,
                     input_name: None,
                     form_action: None,
@@ -5714,6 +5997,7 @@ fn layout_node(
                     border_sides: own_style.border_sides,
                     has_onkey: false,
                     has_onsubmit: false,
+                    object_fit: own_style.bg_size,
                     hidden_by_visibility: eff_hidden,
                     ..Default::default()
                 });
@@ -5739,6 +6023,70 @@ fn layout_node(
                         child_pos += 1;
                         child_ctx.current_child_pos = child_pos;
                         child_ctx.current_sibling_count = child_sibs;
+                        if tag_name == "fieldset"
+                            && let NodeType::Element(ct) = &child.node_type
+                            && ct == "legend"
+                        {
+                            let mut raw_leg = String::new();
+                            collect_plain_text(child, &mut raw_leg);
+                            let leg_text = raw_leg.split_whitespace().collect::<Vec<_>>().join(" ");
+                            if !leg_text.is_empty() {
+                                let leg_own = extract_own_attrs(child);
+                                let leg_style = sheet.resolve_element_style_pos(
+                                    "legend",
+                                    leg_own.id.as_deref(),
+                                    &leg_own.classes,
+                                    &leg_own.attrs,
+                                    child_pos,
+                                    child_sibs,
+                                    &next_ctx.ancestors,
+                                    &leg_own.inline_decls,
+                                    ctx.viewport_width,
+                                    &next_ctx.inherited_css_vars,
+                                );
+                                let leg_fs = leg_style.font_size.clamp(12, 20);
+                                let leg_w = (measure_text_px(
+                                    &leg_text,
+                                    leg_fs,
+                                    leg_style.font_family.as_deref(),
+                                    leg_style.font_weight.unwrap_or(700),
+                                    leg_style.font_italic.unwrap_or(false),
+                                ) + 18)
+                                    .min(box_avail_w.saturating_sub(24).max(40));
+                                let leg_h = leg_fs + 10;
+                                boxes.push(LayoutBox {
+                                    tag: "legend".to_string(),
+                                    text: leg_text,
+                                    x: flow_base_x + 12,
+                                    y: box_start_y.saturating_sub(leg_h / 2),
+                                    width: leg_w,
+                                    height: leg_h,
+                                    color: if leg_style.color == "black" {
+                                        own_style.color.clone()
+                                    } else {
+                                        leg_style.color.clone()
+                                    },
+                                    bg_color: leg_style
+                                        .bg_color
+                                        .or_else(|| own_style.bg_color.clone())
+                                        .or_else(|| Some("#ffffff".to_string())),
+                                    border_color: leg_style.border_color,
+                                    font_size: leg_fs,
+                                    padding: 4,
+                                    text_align: "center".to_string(),
+                                    border_radius: leg_style.border_radius.max(4),
+                                    is_bold: true,
+                                    font_weight: leg_style.font_weight.unwrap_or(700),
+                                    font_family: leg_style.font_family.clone(),
+                                    z_index: eff_z,
+                                    opacity_pct: eff_opacity_pct,
+                                    border_sides: leg_style.border_sides,
+                                    hidden_by_visibility: eff_hidden,
+                                    ..Default::default()
+                                });
+                            }
+                            continue;
+                        }
                     }
                     layout_node(
                         child,
@@ -6014,8 +6362,6 @@ fn layout_node(
                 .line_height
                 .map_or(style.font_size + 10, |lh| lh.resolve(style.font_size));
             let line_height = base_line_h + pad_t + pad_b;
-            // Cairo ve Win32 orantılı font genişliği için güvenli karakter genişliği tahmini:
-            let char_w = ((style.font_size * 64) / 100).max(8);
 
             // GERÇEK SATIR İÇİ (INLINE) AKIŞ:
             // Uzun/kısa tüm inline öğeler (`a`, `span`, `b`, `em`, `code`, `button`, `inline-block`)
@@ -6038,7 +6384,14 @@ fn layout_node(
 
                 if is_nowrap && !words.is_empty() {
                     let single_line = words.join(" ");
-                    let single_w = ((single_line.chars().count() as u32 * char_w) + extra_w).max(40);
+                    let single_w = (measure_text_px(
+                        &single_line,
+                        style.font_size,
+                        style.font_family.as_deref(),
+                        text_font_weight,
+                        text_is_italic,
+                    ) + extra_w)
+                        .max(40);
                     if *inline_x + single_w > base_x + avail_width && *inline_x > base_x {
                         *current_y += (*last_inline_height).max(line_height) + 6;
                         *inline_x = base_x;
@@ -6059,7 +6412,8 @@ fn layout_node(
                         padding: pad,
                         text_align: style.text_align.clone(),
                         href: ctx.href.clone(),
-                        image_src: None,
+                        image_src: style.bg_image.clone(),
+                        object_fit: style.bg_size,
                         onclick: ctx.onclick.clone(),
                         input_name: None,
                         form_action: if current_tag == "button" {
@@ -6104,9 +6458,30 @@ fn layout_node(
                 }
 
                 let mut wi = 0usize;
+                if words.len() <= 3 && !words.is_empty() && *inline_x > base_x {
+                    let phrase = words.join(" ");
+                    let phrase_w = measure_text_px(
+                        &phrase,
+                        style.font_size,
+                        style.font_family.as_deref(),
+                        text_font_weight,
+                        text_is_italic,
+                    ) + extra_w;
+                    if phrase_w <= avail_width && *inline_x + phrase_w > base_x + avail_width {
+                        *current_y += (*last_inline_height).max(line_height) + 6;
+                        *inline_x = base_x;
+                        *last_inline_height = 0;
+                    }
+                }
 
                 while wi < words.len() {
-                    let first_word_w = (words[wi].chars().count() as u32 * char_w) + extra_w;
+                    let first_word_w = measure_text_px(
+                        words[wi],
+                        style.font_size,
+                        style.font_family.as_deref(),
+                        text_font_weight,
+                        text_is_italic,
+                    ) + extra_w;
                     if *inline_x + first_word_w > base_x + avail_width && *inline_x > base_x {
                         *current_y += (*last_inline_height).max(line_height) + 6;
                         *inline_x = base_x;
@@ -6116,18 +6491,30 @@ fn layout_node(
                     let mut seg = words[wi].to_string();
                     wi += 1;
                     while wi < words.len() {
-                        let cand_chars = seg.chars().count() + 1 + words[wi].chars().count();
-                        let cand_w = (cand_chars as u32 * char_w) + extra_w;
+                        let cand = format!("{seg} {}", words[wi]);
+                        let cand_w = measure_text_px(
+                            &cand,
+                            style.font_size,
+                            style.font_family.as_deref(),
+                            text_font_weight,
+                            text_is_italic,
+                        ) + extra_w;
                         if cand_w <= rem_w {
-                            seg.push(' ');
-                            seg.push_str(words[wi]);
+                            seg = cand;
                             wi += 1;
                         } else {
                             break;
                         }
                     }
 
-                    let item_w = ((seg.chars().count() as u32 * char_w) + extra_w).min(avail_width.max(40));
+                    let item_w = (measure_text_px(
+                        &seg,
+                        style.font_size,
+                        style.font_family.as_deref(),
+                        text_font_weight,
+                        text_is_italic,
+                    ) + extra_w)
+                        .min(avail_width.max(40));
                     boxes.push(LayoutBox {
                         tag: current_tag.to_string(),
                         text: seg,
@@ -6142,7 +6529,8 @@ fn layout_node(
                         padding: pad,
                         text_align: style.text_align.clone(),
                         href: ctx.href.clone(),
-                        image_src: None,
+                        image_src: style.bg_image.clone(),
+                        object_fit: style.bg_size,
                         onclick: ctx.onclick.clone(),
                         input_name: None,
                         form_action: if current_tag == "button" {
@@ -6223,13 +6611,21 @@ fn layout_node(
             } else if is_nowrap {
                 vec![formatted_text.split_whitespace().collect::<Vec<_>>().join(" ")]
             } else {
-                wrap_text(&formatted_text, inner_wrap_w, style.font_size)
+                wrap_text_styled(
+                    &formatted_text,
+                    inner_wrap_w,
+                    style.font_size,
+                    style.font_family.as_deref(),
+                    text_font_weight,
+                    text_is_italic,
+                )
             };
             let line_count = lines.len();
 
             // Eğer çok satırlı bir paragrafın kendi bg/border'ı varsa onu da tek bir arka plan kutusunda birleştir:
             let has_own_frame = line_count > 1
                 && (style.bg_color.is_some()
+                    || style.bg_image.is_some()
                     || (style.border_color.is_some() && style.border_sides != 0));
             if has_own_frame {
                 let total_frame_h =
@@ -6248,7 +6644,8 @@ fn layout_node(
                     padding: pad,
                     text_align: style.text_align.clone(),
                     href: None,
-                    image_src: None,
+                    image_src: style.bg_image.clone(),
+                    object_fit: style.bg_size,
                     onclick: None,
                     input_name: None,
                     form_action: None,
@@ -6288,7 +6685,15 @@ fn layout_node(
                 let y = *current_y;
                 let h = if has_own_frame { base_line_h } else { line_height };
                 let box_w = if is_nowrap {
-                    ((line.chars().count() as u32 * char_w) + pad * 2 + 16).max(width)
+                    (measure_text_px(
+                        &line,
+                        style.font_size,
+                        style.font_family.as_deref(),
+                        text_font_weight,
+                        text_is_italic,
+                    ) + pad * 2
+                        + 16)
+                        .max(width)
                 } else {
                     width
                 };
@@ -6318,7 +6723,12 @@ fn layout_node(
                     padding: if has_own_frame { 0 } else { pad },
                     text_align: style.text_align.clone(),
                     href: ctx.href.clone(),
-                    image_src: None,
+                    image_src: if has_own_frame {
+                        None
+                    } else {
+                        style.bg_image.clone()
+                    },
+                    object_fit: if has_own_frame { 0 } else { style.bg_size },
                     onclick: ctx.onclick.clone(),
                     input_name: None,
                     form_action: None,
@@ -6521,12 +6931,26 @@ fn build_svg_spec(node: &DomNode, avail_width: u32) -> (u32, u32, String) {
     (w, h, spec)
 }
 
-fn estimate_inline_flex_item_w(node: &DomNode, font_size: u32) -> u32 {
+fn estimate_inline_flex_item_w(node: &DomNode, style: &ResolvedStyle) -> u32 {
     let mut txt = String::new();
     collect_plain_text(node, &mut txt);
-    let char_px = ((font_size as f32) * 0.56).round().max(7.0) as u32;
-    let text_w = (txt.chars().count() as u32).saturating_mul(char_px);
-    text_w.saturating_add(20).max(28)
+    let compact: String = txt.split_whitespace().collect::<Vec<_>>().join(" ");
+    let default_w = match &node.node_type {
+        NodeType::Element(t) if matches!(t.as_str(), "b" | "strong" | "h1" | "h2" | "h3") => 700,
+        _ => 400,
+    };
+    let weight = style.font_weight.unwrap_or(default_w);
+    let is_italic = style
+        .font_italic
+        .unwrap_or(matches!(&node.node_type, NodeType::Element(t) if matches!(t.as_str(), "em" | "i")));
+    let text_w = measure_text_px(
+        &compact,
+        style.font_size,
+        style.font_family.as_deref(),
+        weight,
+        is_italic,
+    );
+    text_w.saturating_add(18).max(28)
 }
 
 fn collect_table_rows<'a>(
@@ -8166,5 +8590,92 @@ mod tests {
         assert!(summaries[0].text.contains("Baslik"));
         assert!(boxes.iter().all(|b| b.text != "Gizli Govde"));
         assert!(boxes.iter().any(|b| b.text == "Gorunur Govde"));
+    }
+
+    #[test]
+    fn test_v050_metin_olcumu_flex_cakismasiz_ve_clip_rect() {
+        assert!(
+            measure_text_px("MMMM", 14, None, 400, false)
+                > measure_text_px("iiii", 14, None, 400, false) * 2
+        );
+        assert!(
+            measure_text_px("Oturum", 13, None, 700, false)
+                > measure_text_px("Oturum", 13, None, 400, false)
+        );
+
+        let css = concat!(
+            ".row { display: flex; flex-wrap: wrap; gap: 6px; width: 420px; }",
+            ".pill { white-space: nowrap; font-weight: 600; font-size: 13px; padding: 6px 10px; border: 1px solid #cbd5e1; }",
+            ".kirp { overflow: hidden; max-height: 44px; width: 220px; }"
+        );
+        let html = concat!(
+            "<body>",
+            "<nav class=\"row\">",
+            "<a class=\"pill\" href=\"a\">Indirilenler (Ctrl+J)</a>",
+            "<a class=\"pill\" href=\"b\">Ayarlar</a>",
+            "<a class=\"pill\" href=\"c\">Oturum (POST/Cookie)</a>",
+            "<a class=\"pill\" href=\"d\">Not Formu</a>",
+            "</nav>",
+            "<div class=\"kirp\"><p>Satir 1</p><p>Satir 2</p><p>Satir 3</p></div>",
+            "</body>"
+        );
+        let dom = parse_html(html);
+        let rules = parse_css(css);
+        let boxes = compute_layout(&dom, &rules, 800);
+
+        let pills: Vec<&LayoutBox> = boxes.iter().filter(|b| b.tag == "a").collect();
+        assert_eq!(pills.len(), 4);
+        for pair in pills.windows(2) {
+            if pair[0].y == pair[1].y {
+                assert!(
+                    pair[0].x + pair[0].width <= pair[1].x,
+                    "Ayni satirdaki pill butonlar cakismamali: {:?} vs {:?}",
+                    (pair[0].text.as_str(), pair[0].x, pair[0].width),
+                    (pair[1].text.as_str(), pair[1].x, pair[1].width)
+                );
+            }
+        }
+
+        let s1 = boxes.iter().find(|b| b.text == "Satir 1").unwrap();
+        assert!(s1.clip_rect.is_some());
+    }
+
+    #[test]
+    fn test_v050_rotate_background_image_ve_fieldset_legend() {
+        let css = concat!(
+            ".card { width: 260px; background: url('/bg/hero.png') center / cover no-repeat; transform: rotate(45deg); padding: 14px; }",
+            ".contain-box { background-image: url(\"https://cdn.example/a.jpg\"); background-size: contain; height: 90px; }"
+        );
+        let html = concat!(
+            "<body>",
+            "<div class=\"card\"><p>Arka plan uzeri</p></div>",
+            "<div class=\"contain-box\"><p>Contain Kutu</p></div>",
+            "<fieldset><legend>Hesap Bilgileri</legend><p>Alan Icerigi</p></fieldset>",
+            "</body>"
+        );
+        let dom = parse_html(html);
+        let rules = parse_css(css);
+        let boxes = compute_layout(&dom, &rules, 800);
+
+        let card_bg = boxes
+            .iter()
+            .find(|b| b.tag == "div" && b.image_src.as_deref() == Some("/bg/hero.png"))
+            .unwrap();
+        assert_eq!(card_bg.object_fit, 2);
+        assert_eq!(card_bg.rotate_mdeg, 45_000);
+        assert!(card_bg.bg_color.is_none());
+
+        let contain_box = boxes
+            .iter()
+            .find(|b| b.image_src.as_deref() == Some("https://cdn.example/a.jpg"))
+            .unwrap();
+        assert_eq!(contain_box.object_fit, 1);
+
+        let fs = boxes.iter().find(|b| b.tag == "fieldset").unwrap();
+        let leg = boxes.iter().find(|b| b.tag == "legend").unwrap();
+        assert_eq!(leg.text, "Hesap Bilgileri");
+        assert!(leg.border_sides == 0 || fs.border_sides == 15);
+        assert_eq!(fs.border_sides, 15);
+        assert!(leg.y < fs.y, "legend y={:?} should notch above fieldset y={:?}", leg.y, fs.y);
     }
 }
