@@ -207,6 +207,15 @@ impl DecodedImage {
         }
     }
 
+    /// `data:image/svg+xml,...` veya `data:image/<png|jpeg|bmp|...>;base64,...` veri URI'sini doğrudan çözer.
+    pub fn from_data_uri(uri: &str) -> Option<Self> {
+        if let Some((_, _, spec)) = anka_layout::svg_data_uri_to_spec(uri, None, None) {
+            return Self::from_svg_spec(&spec);
+        }
+        let (_, bytes) = anka_layout::decode_data_uri_payload(uri)?;
+        Self::decode_bytes(&bytes)
+    }
+
     /// Satır içi `<svg>` (`svg://w=..&h=..&vb=..|R:...;C:...;L:...`) şablonunu
     /// temel şekilleriyle (`rect`, `circle`, `line`) saf Rust ile RGBA piksellerine rasterleştirir.
     pub fn from_svg_spec(spec: &str) -> Option<Self> {
@@ -1187,6 +1196,7 @@ pub struct PaintCommand {
     pub progress_pct: Option<u8>,
     pub clip_rect: Option<(i32, i32, i32, i32)>,
     pub rotate_mdeg: i32,
+    pub letter_spacing: i16,
 }
 
 /// CSS `object-fit: fill | contain | cover` için kaynak ve hedef piksel dikdörtgenleri.
@@ -1466,10 +1476,17 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             .as_deref()
             .and_then(RgbColor::try_from_css)
             .map(|c| blend_with_white(c, opacity));
-        let image = b
-            .image_src
-            .as_deref()
-            .and_then(DecodedImage::from_svg_spec);
+        let image = b.image_src.as_deref().and_then(|src| {
+            if let Some(svg_img) = DecodedImage::from_svg_spec(src) {
+                return Some(svg_img);
+            }
+            if let Some((_, _, spec)) =
+                anka_layout::svg_data_uri_to_spec(src, Some(b.width), Some(b.height))
+            {
+                return DecodedImage::from_svg_spec(&spec);
+            }
+            None
+        });
 
         commands.push(PaintCommand {
             tag: b.tag.clone(),
@@ -1526,6 +1543,7 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             progress_pct: b.progress_pct,
             clip_rect: b.clip_rect,
             rotate_mdeg: b.rotate_mdeg,
+            letter_spacing: b.letter_spacing,
         });
     }
 
@@ -2014,5 +2032,32 @@ mod tests {
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0].object_fit, 2);
         assert_eq!(cmds[0].progress_pct, Some(75));
+    }
+
+    #[test]
+    fn test_v051_data_uri_svg_ve_letter_spacing() {
+        let b64_svg = "data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMTYgMTYiPjxjaXJjbGUgY3g9IjgiIGN5PSI4IiByPSI2IiBmaWxsPSIjMTZhMzRhIi8+PC9zdmc+";
+        let img = DecodedImage::from_data_uri(b64_svg).unwrap();
+        assert!(img.width >= 16 && img.height >= 16);
+        assert!(
+            img.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[1] > 140 && px[3] == 255)
+        );
+
+        let b = LayoutBox {
+            tag: "div".to_string(),
+            text: "Aralik".to_string(),
+            width: 120,
+            height: 24,
+            image_src: Some(b64_svg.to_string()),
+            letter_spacing: 3,
+            ..LayoutBox::default()
+        };
+        let cmds = build_display_list(&[b]);
+        assert_eq!(cmds[0].letter_spacing, 3);
+        assert!(cmds[0].image.is_some());
     }
 }

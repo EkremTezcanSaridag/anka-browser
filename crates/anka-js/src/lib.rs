@@ -3,7 +3,7 @@
 // kendi Lexer (sözcük ayrıştırıcı), ifade değerlendirici (expression evaluator),
 // fonksiyon ortamı ve DOM köprümüzü saf Rust ile sıfırdan inşa ediyoruz!
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anka_html::{DomNode, NodeType};
 
@@ -114,6 +114,8 @@ enum Token {
     Var,
     Async,
     Await,
+    Class,
+    Extends,
     Function,
     If,
     Else,
@@ -203,6 +205,111 @@ struct JsFunction {
     is_async: bool,
 }
 
+#[derive(Debug, Clone)]
+struct JsClassDef {
+    parent: Option<String>,
+    constructor: Option<JsFunction>,
+    methods: HashMap<String, JsFunction>,
+}
+
+fn lex_template_literal(chars: &[char], i: &mut usize, tokens: &mut Vec<Token>) {
+    *i += 1; // açılış `` ` `` geç
+    let len = chars.len();
+    let mut parts: Vec<(String, Option<String>)> = Vec::new();
+    let mut cur = String::new();
+
+    while *i < len && chars[*i] != '`' {
+        if chars[*i] == '\\' && *i + 1 < len {
+            *i += 1;
+            match chars[*i] {
+                'n' => cur.push('\n'),
+                't' => cur.push('\t'),
+                'r' => cur.push('\r'),
+                other => cur.push(other),
+            }
+            *i += 1;
+            continue;
+        }
+        if chars[*i] == '$' && *i + 1 < len && chars[*i + 1] == '{' {
+            *i += 2;
+            let mut expr_src = String::new();
+            let mut brace_depth = 1usize;
+            while *i < len && brace_depth > 0 {
+                let c = chars[*i];
+                if c == '"' || c == '\'' || c == '`' {
+                    let q = c;
+                    expr_src.push(c);
+                    *i += 1;
+                    while *i < len && chars[*i] != q {
+                        if chars[*i] == '\\' && *i + 1 < len {
+                            expr_src.push(chars[*i]);
+                            expr_src.push(chars[*i + 1]);
+                            *i += 2;
+                        } else {
+                            expr_src.push(chars[*i]);
+                            *i += 1;
+                        }
+                    }
+                    if *i < len {
+                        expr_src.push(chars[*i]);
+                        *i += 1;
+                    }
+                    continue;
+                }
+                if c == '{' {
+                    brace_depth += 1;
+                    expr_src.push(c);
+                    *i += 1;
+                } else if c == '}' {
+                    brace_depth -= 1;
+                    if brace_depth == 0 {
+                        *i += 1;
+                        break;
+                    }
+                    expr_src.push(c);
+                    *i += 1;
+                } else {
+                    expr_src.push(c);
+                    *i += 1;
+                }
+            }
+            parts.push((std::mem::take(&mut cur), Some(expr_src)));
+            continue;
+        }
+        cur.push(chars[*i]);
+        *i += 1;
+    }
+    if *i < len && chars[*i] == '`' {
+        *i += 1;
+    }
+
+    if parts.is_empty() {
+        tokens.push(Token::Str(cur));
+        return;
+    }
+
+    tokens.push(Token::LParen);
+    for (idx, (lit, expr_opt)) in parts.into_iter().enumerate() {
+        if idx == 0 {
+            tokens.push(Token::Str(lit));
+        } else if !lit.is_empty() {
+            tokens.push(Token::Plus);
+            tokens.push(Token::Str(lit));
+        }
+        if let Some(expr_src) = expr_opt {
+            tokens.push(Token::Plus);
+            tokens.push(Token::LParen);
+            tokens.extend(tokenize(&expr_src));
+            tokens.push(Token::RParen);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(Token::Plus);
+        tokens.push(Token::Str(cur));
+    }
+    tokens.push(Token::RParen);
+}
+
 /// Ham JavaScript kaynak kodunu token listesine dönüştüren Lexer (Sözcük Ayrıştırıcı):
 fn tokenize(src: &str) -> Vec<Token> {
     let chars: Vec<char> = src.chars().collect();
@@ -238,7 +345,11 @@ fn tokenize(src: &str) -> Vec<Token> {
             continue;
         }
 
-        // 4. Metin sabitleri (`"..."` veya `'...'`)
+        // 4. Metin sabitleri (`"..."` veya `'...'`) ve Şablon Dizileri (`` `...${...}...` ``)
+        if ch == '`' {
+            lex_template_literal(&chars, &mut i, &mut tokens);
+            continue;
+        }
         if ch == '"' || ch == '\'' {
             let quote = ch;
             i += 1;
@@ -288,6 +399,8 @@ fn tokenize(src: &str) -> Vec<Token> {
                 "var" => Token::Var,
                 "async" => Token::Async,
                 "await" => Token::Await,
+                "class" => Token::Class,
+                "extends" => Token::Extends,
                 "function" => Token::Function,
                 "if" => Token::If,
                 "else" => Token::Else,
@@ -469,6 +582,7 @@ pub struct JsFetchTask {
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
     pub callback: String,
+    pub signal_id: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -517,6 +631,7 @@ struct JsAsyncContinuation {
 pub struct JsRuntime {
     pub variables: HashMap<String, JsValue>,
     functions: HashMap<String, JsFunction>,
+    classes: HashMap<String, JsClassDef>,
     pub document_title: Option<String>,
     pub logs: Vec<String>,
     /// `document.createElement(...)` ile üretilip henüz `appendChild` bekleyen DOM düğümleri
@@ -527,6 +642,9 @@ pub struct JsRuntime {
     next_timer_id: u64,
     /// `fetch(...)` ile bekleyen ağ istekleri
     pub pending_fetches: Vec<JsFetchTask>,
+    next_signal_id: u64,
+    aborted_signals: HashSet<u64>,
+    signal_reasons: HashMap<u64, JsValue>,
     next_promise_id: u64,
     resolved_promises: HashMap<u64, PromiseOutcome>,
     promise_then_links: HashMap<u64, Vec<JsThenLink>>,
@@ -765,6 +883,161 @@ impl JsRuntime {
     /// `fetch(...)` ağ/adres hatasıyla başarısız olduğunda Promise'i reddederek `.catch(...)`/`.finally(...)` akışını çalıştırır.
     pub fn reject_fetch_task(&mut self, task: &JsFetchTask, reason: JsValue, dom: &mut DomNode) {
         self.reject_promise(task.promise_id, reason, dom);
+    }
+
+    pub fn is_fetch_aborted(&self, task: &JsFetchTask) -> bool {
+        task.signal_id
+            .is_some_and(|sid| self.aborted_signals.contains(&sid))
+    }
+
+    pub fn abort_reason_for(&self, task: &JsFetchTask) -> JsValue {
+        if let Some(sid) = task.signal_id
+            && let Some(r) = self.signal_reasons.get(&sid)
+        {
+            return r.clone();
+        }
+        make_abort_error(None)
+    }
+
+    fn alloc_signal(&mut self) -> u64 {
+        self.next_signal_id += 1;
+        self.next_signal_id
+    }
+
+    fn trigger_abort(&mut self, signal_id: u64, reason: Option<JsValue>, dom: &mut DomNode) {
+        let abort_err = make_abort_error(reason);
+        self.aborted_signals.insert(signal_id);
+        self.signal_reasons.insert(signal_id, abort_err.clone());
+        let mut kept = Vec::with_capacity(self.pending_fetches.len());
+        let mut aborted = Vec::new();
+        for task in self.pending_fetches.drain(..) {
+            if task.signal_id == Some(signal_id) {
+                aborted.push(task);
+            } else {
+                kept.push(task);
+            }
+        }
+        self.pending_fetches = kept;
+        for task in aborted {
+            self.reject_fetch_task(&task, abort_err.clone(), dom);
+        }
+    }
+
+    fn resolve_class_method(
+        &self,
+        class_name: &str,
+        method_name: &str,
+    ) -> Option<(String, JsFunction)> {
+        let mut cur = Some(class_name.to_string());
+        for _ in 0..16 {
+            let name = cur?;
+            let cls = self.classes.get(&name)?;
+            if let Some(m) = cls.methods.get(method_name) {
+                return Some((name, m.clone()));
+            }
+            cur = cls.parent.clone();
+        }
+        None
+    }
+
+    fn call_method_with_this(
+        &mut self,
+        class_name: &str,
+        mut this_obj: JsValue,
+        func: &JsFunction,
+        args: Vec<JsValue>,
+        dom: &mut DomNode,
+        steps: &mut usize,
+    ) -> (JsValue, JsValue) {
+        if func.is_async {
+            let ret_pid = self.alloc_promise();
+            let mut param_bindings: Vec<(String, JsValue)> = func
+                .params
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| (p.clone(), args.get(idx).cloned().unwrap_or(JsValue::Undefined)))
+                .collect();
+            param_bindings.push(("this".to_string(), this_obj.clone()));
+            param_bindings.push(("__super_class".to_string(), JsValue::Str(class_name.to_string())));
+            self.run_async_with_params(ret_pid, func.body.clone(), param_bindings, Vec::new(), dom, steps);
+            return (JsValue::Promise(ret_pid), this_obj);
+        }
+
+        let prev_this = self.variables.insert("this".to_string(), this_obj.clone());
+        let prev_super = self
+            .variables
+            .insert("__super_class".to_string(), JsValue::Str(class_name.to_string()));
+        let mut saved = Vec::new();
+        for (idx, param) in func.params.iter().enumerate() {
+            saved.push((param.clone(), self.variables.get(param).cloned()));
+            let arg_val = args.get(idx).cloned().unwrap_or(JsValue::Undefined);
+            self.variables.insert(param.clone(), arg_val);
+        }
+
+        let mut body_flow = self.exec_block_flow(&func.body, dom, steps);
+        this_obj = self.variables.get("this").cloned().unwrap_or(this_obj);
+
+        for (param, old_val) in saved {
+            match old_val {
+                Some(v) => {
+                    self.variables.insert(param, v);
+                }
+                None => {
+                    self.variables.remove(&param);
+                }
+            }
+        }
+        match prev_this {
+            Some(v) => {
+                self.variables.insert("this".to_string(), v);
+            }
+            None => {
+                self.variables.remove("this");
+            }
+        }
+        match prev_super {
+            Some(v) => {
+                self.variables.insert("__super_class".to_string(), v);
+            }
+            None => {
+                self.variables.remove("__super_class");
+            }
+        }
+
+        let ret = match &mut body_flow {
+            LoopFlow::Throw(err) => {
+                self.pending_throw = Some(err.clone());
+                JsValue::Undefined
+            }
+            LoopFlow::Normal(v) | LoopFlow::Return(v) => v.clone(),
+            LoopFlow::Break | LoopFlow::Continue => JsValue::Undefined,
+        };
+        (ret, this_obj)
+    }
+
+    fn instantiate_class(
+        &mut self,
+        class_name: &str,
+        args: Vec<JsValue>,
+        dom: &mut DomNode,
+        steps: &mut usize,
+    ) -> JsValue {
+        let mut map = BTreeMap::new();
+        map.insert("__class".to_string(), JsValue::Str(class_name.to_string()));
+        let instance = JsValue::Object(map);
+        let ctor_opt = self
+            .classes
+            .get(class_name)
+            .and_then(|c| c.constructor.clone());
+        if let Some(ctor) = ctor_opt {
+            let (ret, updated) =
+                self.call_method_with_this(class_name, instance, &ctor, args, dom, steps);
+            if matches!(ret, JsValue::Object(_)) {
+                return ret;
+            }
+            return updated;
+        }
+        instance
     }
 
     /// Tanımlı fonksiyonu (`name`) verilen argümanlarla çalıştırır (parametreleri geçici bağlayarak).
@@ -1669,6 +1942,82 @@ impl JsRuntime {
                     }
                     if matches!(tokens.get(pos), Some(Token::Semicolon)) {
                         pos += 1;
+                    }
+                }
+
+                // 1.5. `class Ad [extends Ust] { constructor(...) { ... } metot(...) { ... } }`
+                Token::Class => {
+                    pos += 1;
+                    if let Some(Token::Ident(cls_name)) = tokens.get(pos).cloned() {
+                        pos += 1;
+                        let parent = if matches!(tokens.get(pos), Some(Token::Extends)) {
+                            pos += 1;
+                            if let Some(Token::Ident(p_name)) = tokens.get(pos).cloned() {
+                                pos += 1;
+                                Some(p_name)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let cls_body = extract_brace_block(tokens, &mut pos);
+                        let mut constructor: Option<JsFunction> = None;
+                        let mut methods: HashMap<String, JsFunction> = HashMap::new();
+                        let mut mpos = 0usize;
+                        while mpos < cls_body.len() {
+                            if matches!(cls_body[mpos], Token::Semicolon) {
+                                mpos += 1;
+                                continue;
+                            }
+                            let is_async = if matches!(cls_body[mpos], Token::Async) {
+                                mpos += 1;
+                                true
+                            } else {
+                                false
+                            };
+                            let Some(mname) = token_prop_name(cls_body.get(mpos)) else {
+                                mpos += 1;
+                                continue;
+                            };
+                            mpos += 1;
+                            let mut params = Vec::new();
+                            if matches!(cls_body.get(mpos), Some(Token::LParen)) {
+                                mpos += 1;
+                                while mpos < cls_body.len()
+                                    && !matches!(cls_body[mpos], Token::RParen)
+                                {
+                                    if let Token::Ident(p) = &cls_body[mpos] {
+                                        params.push(p.clone());
+                                    }
+                                    mpos += 1;
+                                }
+                                if matches!(cls_body.get(mpos), Some(Token::RParen)) {
+                                    mpos += 1;
+                                }
+                            }
+                            if matches!(cls_body.get(mpos), Some(Token::LBrace)) {
+                                let mbody = extract_brace_block(&cls_body, &mut mpos);
+                                let jfn = JsFunction {
+                                    params,
+                                    body: mbody,
+                                    is_async,
+                                };
+                                if mname == "constructor" {
+                                    constructor = Some(jfn);
+                                } else {
+                                    methods.insert(mname, jfn);
+                                }
+                            }
+                        }
+                        self.classes.insert(
+                            cls_name,
+                            JsClassDef {
+                                parent,
+                                constructor,
+                                methods,
+                            },
+                        );
                     }
                 }
 
@@ -2985,6 +3334,68 @@ impl JsRuntime {
                         }
                         continue;
                     }
+                    JsValue::Object(map)
+                        if map.contains_key("__abort_signal_id") =>
+                    {
+                        let sid = match map.get("__abort_signal_id") {
+                            Some(JsValue::Number(n)) => *n as u64,
+                            _ => 0,
+                        };
+                        *pos += 2;
+                        if prop == "aborted" {
+                            val = JsValue::Bool(self.aborted_signals.contains(&sid));
+                        } else if prop == "reason" {
+                            val = self
+                                .signal_reasons
+                                .get(&sid)
+                                .cloned()
+                                .unwrap_or(JsValue::Undefined);
+                        } else {
+                            val = map.get(&prop).cloned().unwrap_or(JsValue::Undefined);
+                        }
+                        continue;
+                    }
+                    JsValue::Object(map)
+                        if map.contains_key("__abort_ctrl_id")
+                            && prop == "abort"
+                            && matches!(tokens.get(*pos + 2), Some(Token::LParen)) =>
+                    {
+                        let sid = match map.get("__abort_ctrl_id") {
+                            Some(JsValue::Number(n)) => *n as u64,
+                            _ => 0,
+                        };
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        self.trigger_abort(sid, args.into_iter().next(), dom);
+                        val = JsValue::Undefined;
+                        continue;
+                    }
+                    JsValue::Object(map)
+                        if map.contains_key("__class")
+                            && matches!(tokens.get(*pos + 2), Some(Token::LParen)) =>
+                    {
+                        let cls_name = map
+                            .get("__class")
+                            .map_or_else(String::new, JsValue::to_js_string);
+                        let obj_clone = JsValue::Object(map.clone());
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        if let Some((owner_cls, func)) = self.resolve_class_method(&cls_name, &prop)
+                        {
+                            let (ret, _) = self.call_method_with_this(
+                                &owner_cls,
+                                obj_clone,
+                                &func,
+                                args,
+                                dom,
+                                steps,
+                            );
+                            val = ret;
+                        } else {
+                            val = JsValue::Undefined;
+                        }
+                        continue;
+                    }
                     JsValue::Object(map) => {
                         *pos += 2;
                         val = map.get(&prop).cloned().unwrap_or(JsValue::Undefined);
@@ -3196,7 +3607,7 @@ impl JsRuntime {
                     return self.register_arrow_fn(vec![name], tokens, pos, false);
                 }
 
-                // 0. `new Error("...")`, `new Date(...)`, `new URL(...)`, `new URLSearchParams(...)`
+                // 0. `new Error("...")`, `new Date(...)`, `new URL(...)`, `new AbortController()`, `new Sinif(...)`
                 if name == "new" {
                     if let Some(Token::Ident(ctor)) = tokens.get(*pos).cloned()
                         && matches!(tokens.get(*pos + 1), Some(Token::LParen))
@@ -3206,6 +3617,25 @@ impl JsRuntime {
                                 *pos += 2;
                                 let args = self.parse_call_args(tokens, pos, dom, steps);
                                 return build_date_object(parse_date_args(&args));
+                            }
+                            "Error" => {
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                let msg = args.first().map_or_else(String::new, JsValue::to_js_string);
+                                return wrap_error_object(JsValue::Str(msg));
+                            }
+                            "AbortController" => {
+                                *pos += 2;
+                                let _args = self.parse_call_args(tokens, pos, dom, steps);
+                                let sid = self.alloc_signal();
+                                let mut sig_map = BTreeMap::new();
+                                sig_map.insert("__abort_signal_id".to_string(), JsValue::Number(sid as f64));
+                                sig_map.insert("aborted".to_string(), JsValue::Bool(false));
+                                sig_map.insert("reason".to_string(), JsValue::Undefined);
+                                let mut ctrl_map = BTreeMap::new();
+                                ctrl_map.insert("__abort_ctrl_id".to_string(), JsValue::Number(sid as f64));
+                                ctrl_map.insert("signal".to_string(), JsValue::Object(sig_map));
+                                return JsValue::Object(ctrl_map);
                             }
                             "URL" => {
                                 *pos += 2;
@@ -3223,10 +3653,51 @@ impl JsRuntime {
                                 let args = self.parse_call_args(tokens, pos, dom, steps);
                                 return build_usp_object(args.first());
                             }
+                            _ if self.classes.contains_key(&ctor) => {
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                return self.instantiate_class(&ctor, args, dom, steps);
+                            }
                             _ => {}
                         }
                     }
                     return self.eval_primary(tokens, pos, dom, steps);
+                }
+                if name == "super" && matches!(tokens.get(*pos), Some(Token::LParen)) {
+                    *pos += 1;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let cur_cls = self
+                        .variables
+                        .get("__super_class")
+                        .map(JsValue::to_js_string);
+                    if let Some(cls_n) = cur_cls
+                        && let Some(parent_name) =
+                            self.classes.get(&cls_n).and_then(|c| c.parent.clone())
+                        && let Some(parent_ctor) = self
+                            .classes
+                            .get(&parent_name)
+                            .and_then(|c| c.constructor.clone())
+                    {
+                        let cur_this = self
+                            .variables
+                            .get("this")
+                            .cloned()
+                            .unwrap_or(JsValue::Undefined);
+                        let (_, updated) = self.call_method_with_this(
+                            &parent_name,
+                            cur_this,
+                            &parent_ctor,
+                            args,
+                            dom,
+                            steps,
+                        );
+                        self.variables.insert("this".to_string(), updated);
+                    }
+                    return self
+                        .variables
+                        .get("this")
+                        .cloned()
+                        .unwrap_or(JsValue::Undefined);
                 }
                 if name == "URL" && matches!(tokens.get(*pos), Some(Token::LParen)) {
                     *pos += 1;
@@ -3555,6 +4026,7 @@ impl JsRuntime {
                     let mut headers: Vec<(String, String)> = Vec::new();
                     let mut body: Option<String> = None;
                     let mut callback = String::new();
+                    let mut signal_id: Option<u64> = None;
                     match args.get(1) {
                         Some(JsValue::Object(opts)) => {
                             if let Some(m) = opts.get("method") {
@@ -3573,11 +4045,27 @@ impl JsRuntime {
                             {
                                 body = Some(bval.to_js_string());
                             }
+                            if let Some(JsValue::Object(sig_map)) = opts.get("signal")
+                                && let Some(JsValue::Number(sid)) = sig_map.get("__abort_signal_id")
+                            {
+                                signal_id = Some(*sid as u64);
+                            }
                         }
                         Some(other) => callback = other.to_js_string(),
                         None => {}
                     }
                     let promise_id = self.alloc_promise();
+                    if let Some(sid) = signal_id
+                        && self.aborted_signals.contains(&sid)
+                    {
+                        let err = self
+                            .signal_reasons
+                            .get(&sid)
+                            .cloned()
+                            .unwrap_or_else(|| make_abort_error(None));
+                        self.reject_promise(promise_id, err, dom);
+                        return JsValue::Promise(promise_id);
+                    }
                     if !url.trim().is_empty() {
                         self.pending_fetches.push(JsFetchTask {
                             promise_id,
@@ -3586,6 +4074,7 @@ impl JsRuntime {
                             headers,
                             body,
                             callback: callback.trim().to_string(),
+                            signal_id,
                         });
                     } else {
                         self.resolved_promises
@@ -3700,18 +4189,48 @@ impl JsRuntime {
                     }
                 }
 
-                // 4. Değişken veya fonksiyon referansı okuması (`event.preventDefault()`, DOM metod/özellikleri)
+                // 4. Değişken veya fonksiyon referansı okuması (`event.preventDefault()`, sınıf metotları, DOM metod/özellikleri)
                 if let Some(val) = self.variables.get(&name).cloned() {
-                    if matches!(val, JsValue::Object(_))
+                    if let JsValue::Object(ref map) = val
                         && matches!(tokens.get(*pos), Some(Token::Dot))
                         && let Some(Token::Ident(m)) = tokens.get(*pos + 1).cloned()
-                        && m == "preventDefault"
                         && matches!(tokens.get(*pos + 2), Some(Token::LParen))
                     {
-                        *pos += 3;
-                        let _ = self.parse_call_args(tokens, pos, dom, steps);
-                        self.event_default_prevented = true;
-                        return JsValue::Undefined;
+                        if m == "preventDefault" {
+                            *pos += 3;
+                            let _ = self.parse_call_args(tokens, pos, dom, steps);
+                            self.event_default_prevented = true;
+                            return JsValue::Undefined;
+                        }
+                        if map.contains_key("__abort_ctrl_id") && m == "abort" {
+                            let sid = match map.get("__abort_ctrl_id") {
+                                Some(JsValue::Number(n)) => *n as u64,
+                                _ => 0,
+                            };
+                            *pos += 3;
+                            let args = self.parse_call_args(tokens, pos, dom, steps);
+                            self.trigger_abort(sid, args.into_iter().next(), dom);
+                            return JsValue::Undefined;
+                        }
+                        if let Some(cls_val) = map.get("__class") {
+                            let cls_name = cls_val.to_js_string();
+                            if let Some((owner_cls, func)) =
+                                self.resolve_class_method(&cls_name, &m)
+                            {
+                                *pos += 3;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                let (ret, updated_this) = self.call_method_with_this(
+                                    &owner_cls,
+                                    val,
+                                    &func,
+                                    args,
+                                    dom,
+                                    steps,
+                                );
+                                self.variables.insert(name, updated_this);
+                                return ret;
+                            }
+                        }
                     }
                     if let JsValue::ElementRef(ref id) = val
                         && let Some(member_val) =
@@ -4703,8 +5222,26 @@ pub fn stringify_js_value(val: &JsValue) -> String {
     }
 }
 
+fn make_abort_error(reason: Option<JsValue>) -> JsValue {
+    if let Some(r) = reason
+        && !matches!(r, JsValue::Undefined | JsValue::Null)
+    {
+        return wrap_error_object(r);
+    }
+    let mut err_map = BTreeMap::new();
+    err_map.insert("name".to_string(), JsValue::Str("AbortError".to_string()));
+    err_map.insert(
+        "message".to_string(),
+        JsValue::Str("AbortError: The operation was aborted".to_string()),
+    );
+    JsValue::Object(err_map)
+}
+
 fn is_internal_obj_key(k: &str) -> bool {
-    matches!(k, "__date_ms" | "__usp_pairs") || k.starts_with("__url_")
+    matches!(
+        k,
+        "__date_ms" | "__usp_pairs" | "__class" | "__abort_ctrl_id" | "__abort_signal_id" | "__super_class"
+    ) || k.starts_with("__url_")
 }
 
 fn token_prop_name(tok: Option<&Token>) -> Option<String> {
@@ -4715,6 +5252,8 @@ fn token_prop_name(tok: Option<&Token>) -> Option<String> {
         Some(Token::Default) => Some("default".to_string()),
         Some(Token::Async) => Some("async".to_string()),
         Some(Token::Await) => Some("await".to_string()),
+        Some(Token::Class) => Some("class".to_string()),
+        Some(Token::Extends) => Some("extends".to_string()),
         Some(Token::Null) => Some("null".to_string()),
         Some(Token::True) => Some("true".to_string()),
         Some(Token::False) => Some("false".to_string()),
@@ -7125,5 +7664,76 @@ mod tests {
             dom.find_by_id_mut("aw3").unwrap().get_text(),
             "ERR:Zaman asimi"
         );
+    }
+
+    #[test]
+    fn test_v051_template_literals_class_new_this_ve_abort_controller() {
+        let mut dom = parse_html(
+            "<body><div id=\"tpl\"></div><div id=\"cls\"></div><div id=\"abt1\"></div><div id=\"abt2\"></div></body>",
+        );
+        let mut js = JsRuntime::new();
+
+        js.eval(
+            r##"
+            let isim = "Anka";
+            let ver = 5 + 1;
+            let mesaj = `Merhaba ${isim} v0.${ver} (${2 * 3})`;
+            let tek = `${10 + 20}`;
+            document.getElementById("tpl").innerText = mesaj + "|" + tek;
+
+            class Arac {
+                constructor(marka) {
+                    this.marka = marka;
+                }
+                kimlik() {
+                    return this.marka;
+                }
+            }
+            class Tarayici extends Arac {
+                constructor(marka, sayac) {
+                    super(marka);
+                    this.sayac = sayac;
+                }
+                artir(d) {
+                    this.sayac = this.sayac + d;
+                    return `${this.kimlik()}#${this.sayac}`;
+                }
+            }
+            let t = new Tarayici("Telek", 10);
+            let out1 = t.artir(5);
+            let out2 = t.artir(2);
+            document.getElementById("cls").innerText = out1 + "|" + out2 + "|" + t.marka + "|" + t.sayac;
+
+            let c1 = new AbortController();
+            let s1 = c1.signal;
+            fetch("http://127.0.0.1:1/iptal-edilecek", { signal: s1 })
+                .catch(e => { document.getElementById("abt1").innerText = e.name + ":" + s1.aborted; });
+            c1.abort();
+
+            let c2 = new AbortController();
+            c2.abort("OzelIptal");
+            fetch("http://127.0.0.1:1/zaten-iptal", { signal: c2.signal })
+                .catch(e => { document.getElementById("abt2").innerText = c2.signal.aborted + "|" + e.message; });
+            "##,
+            &mut dom,
+        );
+
+        assert_eq!(
+            dom.find_by_id_mut("tpl").unwrap().get_text(),
+            "Merhaba Anka v0.6 (6)|30"
+        );
+        assert_eq!(
+            dom.find_by_id_mut("cls").unwrap().get_text(),
+            "Telek#15|Telek#17|Telek|17"
+        );
+        assert_eq!(
+            dom.find_by_id_mut("abt1").unwrap().get_text(),
+            "AbortError:true"
+        );
+        assert_eq!(
+            dom.find_by_id_mut("abt2").unwrap().get_text(),
+            "true|OzelIptal"
+        );
+        assert!(js.pending_fetches.is_empty());
     }
 }

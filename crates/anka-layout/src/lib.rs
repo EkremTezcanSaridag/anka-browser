@@ -101,6 +101,7 @@ pub struct LayoutBox {
     pub progress_pct: Option<u8>,
     pub clip_rect: Option<(i32, i32, i32, i32)>,
     pub rotate_mdeg: i32,
+    pub letter_spacing: i16,
     #[doc(hidden)]
     pub hidden_by_visibility: bool,
     #[doc(hidden)]
@@ -448,6 +449,21 @@ enum OverflowMode {
     Scroll,
 }
 
+/// İşaretli CSS konum ofseti (`px`, `%` veya `calc(...)`):
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OffsetSpec {
+    pct_milli: i32,
+    px_milli: i32,
+}
+
+impl OffsetSpec {
+    fn resolve(self, basis: i32) -> i32 {
+        let pct_part = (basis as f64) * (self.pct_milli as f64 / 100_000.0);
+        let px_part = self.px_milli as f64 / 1000.0;
+        (pct_part + px_part).round() as i32
+    }
+}
+
 /// Bir HTML düğümüne uygulanmış CSS özelliklerinin çözümlenmiş paketi:
 #[derive(Clone)]
 struct ResolvedStyle {
@@ -464,6 +480,8 @@ struct ResolvedStyle {
     font_family: Option<String>,
     font_size: u32,
     text_decoration: u8,
+    text_transform: Option<u8>,
+    letter_spacing: Option<i16>,
     white_space: Option<String>,
     css_vars: Rc<HashMap<String, String>>,
     hover_color: Option<String>,
@@ -507,10 +525,10 @@ struct ResolvedStyle {
     opacity_pct: Option<u8>,
     text_align: String,
     position: String,
-    top: Option<i32>,
-    left: Option<i32>,
-    right: Option<i32>,
-    bottom: Option<i32>,
+    top: Option<OffsetSpec>,
+    left: Option<OffsetSpec>,
+    right: Option<OffsetSpec>,
+    bottom: Option<OffsetSpec>,
     z_index: i32,
     object_fit: u8,
     bg_image: Option<String>,
@@ -538,6 +556,8 @@ impl Default for ResolvedStyle {
             font_family: None,
             font_size: 16,
             text_decoration: 0,
+            text_transform: None,
+            letter_spacing: None,
             white_space: None,
             css_vars: Rc::default(),
             hover_color: None,
@@ -630,6 +650,8 @@ struct NodeContext {
     stack_root_z: Option<i32>,
     stack_local_z: i32,
     inherited_text_decoration: u8,
+    inherited_text_transform: Option<u8>,
+    inherited_letter_spacing: Option<i16>,
     inherited_white_space: Option<String>,
     inherited_css_vars: Rc<HashMap<String, String>>,
     /// En yakın `position: relative` / `absolute` kapsayıcının `(x, y, width, height)` alanı
@@ -1842,25 +1864,46 @@ fn parse_px_ctx(val: &str, font_size: u32, viewport_w: u32) -> Option<u32> {
     first.trim_end_matches("px").trim().parse::<u32>().ok()
 }
 
-/// İşaretli CSS piksel / uzunluk değerini (`"-8px"`, `"12px"`, `"calc(16px - 4px)"`) çözer (`top`, `left`, `right`, `bottom`).
-fn parse_signed_px_ctx(val: &str, font_size: u32, viewport_w: u32) -> Option<i32> {
+/// İşaretli CSS konum ofsetini (`"-8px"`, `"50%"`, `"calc(50% - 12px)"`) çözer (`top`, `left`, `right`, `bottom`).
+fn parse_offset_spec(val: &str, font_size: u32, viewport_w: u32) -> Option<OffsetSpec> {
     let clean = val
         .trim()
         .strip_suffix("!important")
         .unwrap_or(val.trim())
         .trim();
     let lower = clean.to_lowercase();
+    if lower == "auto" || lower.is_empty() {
+        return None;
+    }
     if lower.starts_with("calc(")
         || lower.contains("em")
         || lower.contains("vw")
         || lower.contains("vh")
     {
         let (pct, px) = eval_css_calc_expr(&lower, font_size, viewport_w, 600)?;
-        let resolved = (viewport_w as f64 * pct / 100.0) + px;
-        return Some(resolved.round() as i32);
+        return Some(OffsetSpec {
+            pct_milli: (pct * 1000.0).round() as i32,
+            px_milli: (px * 1000.0).round() as i32,
+        });
     }
     let first = clean.split_whitespace().next()?.trim();
-    first.trim_end_matches("px").trim().parse::<i32>().ok()
+    if let Some(pct_s) = first.strip_suffix('%') {
+        let pct = pct_s.trim().parse::<f64>().ok()?;
+        return Some(OffsetSpec {
+            pct_milli: (pct * 1000.0).round() as i32,
+            px_milli: 0,
+        });
+    }
+    let px = first.trim_end_matches("px").trim().parse::<f64>().ok()?;
+    Some(OffsetSpec {
+        pct_milli: 0,
+        px_milli: (px * 1000.0).round() as i32,
+    })
+}
+
+#[allow(dead_code)]
+fn parse_signed_px_ctx(val: &str, font_size: u32, viewport_w: u32) -> Option<i32> {
+    parse_offset_spec(val, font_size, viewport_w).map(|o| o.resolve(viewport_w as i32))
 }
 
 /// Üretilmiş kutular dilimini `(dx, dy)` piksel kaydırır (`position: relative` / `absolute`).
@@ -1911,16 +1954,16 @@ fn finalize_absolute_slice(boxes: &mut [LayoutBox], anchor: (u32, u32, u32, u32)
 
     let (ax, ay, aw, ah) = (anchor.0 as i32, anchor.1 as i32, anchor.2 as i32, anchor.3 as i32);
     let target_x = if let Some(l) = style.left {
-        (ax + l).max(0) as u32
+        (ax + l.resolve(aw)).max(0) as u32
     } else if let Some(r) = style.right {
-        (ax + aw - r - elem_w).max(0) as u32
+        (ax + aw - r.resolve(aw) - elem_w).max(0) as u32
     } else {
         min_x
     };
     let target_y = if let Some(t) = style.top {
-        (ay + t).max(0) as u32
+        (ay + t.resolve(ah)).max(0) as u32
     } else if let Some(b) = style.bottom {
-        (ay + ah - b - elem_h).max(0) as u32
+        (ay + ah - b.resolve(ah) - elem_h).max(0) as u32
     } else {
         min_y
     };
@@ -2367,10 +2410,10 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
                 style.position = clean.to_string();
             }
         }
-        "top" => style.top = parse_signed_px_ctx(raw_val, style.font_size, style.viewport_w),
-        "left" => style.left = parse_signed_px_ctx(raw_val, style.font_size, style.viewport_w),
-        "right" => style.right = parse_signed_px_ctx(raw_val, style.font_size, style.viewport_w),
-        "bottom" => style.bottom = parse_signed_px_ctx(raw_val, style.font_size, style.viewport_w),
+        "top" => style.top = parse_offset_spec(raw_val, style.font_size, style.viewport_w),
+        "left" => style.left = parse_offset_spec(raw_val, style.font_size, style.viewport_w),
+        "right" => style.right = parse_offset_spec(raw_val, style.font_size, style.viewport_w),
+        "bottom" => style.bottom = parse_offset_spec(raw_val, style.font_size, style.viewport_w),
         "z-index" => {
             let clean = raw_val
                 .trim()
@@ -2526,6 +2569,35 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
                 if mask != 0 {
                     style.text_decoration = mask;
                 }
+            }
+        }
+        "text-transform" => {
+            let clean = raw_val
+                .trim()
+                .strip_suffix("!important")
+                .unwrap_or(raw_val.trim())
+                .trim()
+                .to_lowercase();
+            match clean.as_str() {
+                "none" => style.text_transform = Some(0),
+                "uppercase" => style.text_transform = Some(1),
+                "lowercase" => style.text_transform = Some(2),
+                "capitalize" => style.text_transform = Some(3),
+                _ => {}
+            }
+        }
+        "letter-spacing" => {
+            let clean = raw_val
+                .trim()
+                .strip_suffix("!important")
+                .unwrap_or(raw_val.trim())
+                .trim()
+                .to_lowercase();
+            if clean == "normal" {
+                style.letter_spacing = Some(0);
+            } else if let Some(off) = parse_offset_spec(&clean, style.font_size, style.viewport_w) {
+                let px = off.resolve(style.font_size as i32);
+                style.letter_spacing = Some(px.clamp(-2, 24) as i16);
             }
         }
         "white-space" => {
@@ -2761,19 +2833,21 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
 fn extract_css_bg_url(raw: &str) -> Option<String> {
     let lower = raw.to_ascii_lowercase();
     let idx = lower.find("url(")?;
-    let rest = &raw[idx + 4..];
-    let end = rest.find(')')?;
-    let inner = rest[..end].trim();
-    let cleaned = inner
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .unwrap_or(inner)
-        .trim();
-    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("none") {
+    let rest = raw[idx + 4..].trim_start();
+    let inner = if let Some(after_q) = rest.strip_prefix('"') {
+        let q_end = after_q.find('"')?;
+        after_q[..q_end].trim()
+    } else if let Some(after_q) = rest.strip_prefix('\'') {
+        let q_end = after_q.find('\'')?;
+        after_q[..q_end].trim()
+    } else {
+        let end = rest.find(')')?;
+        rest[..end].trim()
+    };
+    if inner.is_empty() || inner.eq_ignore_ascii_case("none") {
         None
     } else {
-        Some(cleaned.to_string())
+        Some(inner.to_string())
     }
 }
 
@@ -3433,6 +3507,47 @@ fn extract_own_attrs(node: &DomNode) -> OwnNodeAttrs {
     }
 }
 
+pub fn apply_text_transform(text: &str, mode: u8) -> String {
+    match mode {
+        1 => text.to_uppercase(),
+        2 => text.to_lowercase(),
+        3 => {
+            let mut out = String::with_capacity(text.len());
+            let mut prev_alpha_num = false;
+            for ch in text.chars() {
+                if !prev_alpha_num && ch.is_alphabetic() {
+                    for uc in ch.to_uppercase() {
+                        out.push(uc);
+                    }
+                    prev_alpha_num = true;
+                } else {
+                    out.push(ch);
+                    prev_alpha_num = ch.is_alphanumeric();
+                }
+            }
+            out
+        }
+        _ => text.to_string(),
+    }
+}
+
+/// Harf aralığı (`letter_spacing`) dikkate alarak metnin piksel genişliğini ölçer.
+pub fn measure_text_px_with_spacing(
+    text: &str,
+    font_size: u32,
+    font_family: Option<&str>,
+    font_weight: u16,
+    is_italic: bool,
+    letter_spacing: i16,
+) -> u32 {
+    let base = measure_text_px(text, font_size, font_family, font_weight, is_italic);
+    if letter_spacing == 0 || text.is_empty() {
+        return base;
+    }
+    let gaps = text.chars().filter(|c| !c.is_control()).count().saturating_sub(1) as i32;
+    (base as i32 + gaps * (letter_spacing as i32)).max(1) as u32
+}
+
 /// Metnin yazı tipi, kalınlığı ve boyutuna göre tahmini ekran piksel genişliğini döndürür.
 pub fn measure_text_px(
     text: &str,
@@ -3492,15 +3607,36 @@ pub fn wrap_text_styled(
     font_weight: u16,
     is_italic: bool,
 ) -> Vec<String> {
+    wrap_text_styled_with_spacing(text, max_width, font_size, font_family, font_weight, is_italic, 0)
+}
+
+pub fn wrap_text_styled_with_spacing(
+    text: &str,
+    max_width: u32,
+    font_size: u32,
+    font_family: Option<&str>,
+    font_weight: u16,
+    is_italic: bool,
+    letter_spacing: i16,
+) -> Vec<String> {
     let usable_w = max_width.saturating_sub(6).max(40);
-    let space_w = measure_text_px(" ", font_size, font_family, font_weight, is_italic).max(3);
+    let space_w = (measure_text_px(" ", font_size, font_family, font_weight, is_italic) as i32
+        + letter_spacing as i32)
+        .max(3) as u32;
 
     let mut lines = Vec::new();
     let mut current_line = String::new();
     let mut current_w = 0u32;
 
     for word in text.split_whitespace() {
-        let word_w = measure_text_px(word, font_size, font_family, font_weight, is_italic);
+        let word_w = measure_text_px_with_spacing(
+            word,
+            font_size,
+            font_family,
+            font_weight,
+            is_italic,
+            letter_spacing,
+        );
         if current_line.is_empty() {
             if word_w <= usable_w || word.chars().count() < 24 {
                 current_line.push_str(word);
@@ -3510,8 +3646,14 @@ pub fn wrap_text_styled(
                 let mut part = String::new();
                 for ch in word.chars() {
                     part.push(ch);
-                    if measure_text_px(&part, font_size, font_family, font_weight, is_italic)
-                        > usable_w
+                    if measure_text_px_with_spacing(
+                        &part,
+                        font_size,
+                        font_family,
+                        font_weight,
+                        is_italic,
+                        letter_spacing,
+                    ) > usable_w
                         && part.chars().count() > 1
                     {
                         let popped = part.pop();
@@ -3519,7 +3661,14 @@ pub fn wrap_text_styled(
                         part = popped.map_or_else(String::new, |c| c.to_string());
                     }
                 }
-                current_w = measure_text_px(&part, font_size, font_family, font_weight, is_italic);
+                current_w = measure_text_px_with_spacing(
+                    &part,
+                    font_size,
+                    font_family,
+                    font_weight,
+                    is_italic,
+                    letter_spacing,
+                );
                 current_line = part;
             }
         } else if current_w + space_w + word_w <= usable_w {
@@ -4522,16 +4671,30 @@ fn layout_node(
 
             let is_fixed = own_style.position == "fixed";
             let is_sticky = own_style.position == "sticky";
-            let sticky_base_top = own_style.top.or_else(|| {
+            let sticky_base_top = own_style.top.map(|o| o.resolve(600)).or_else(|| {
                 (is_sticky
                     && own_style.bottom.is_none()
                     && own_style.left.is_none()
                     && own_style.right.is_none())
                 .then_some(0)
             });
-            let sticky_base_bottom = is_sticky.then_some(own_style.bottom).flatten();
-            let sticky_base_left = is_sticky.then_some(own_style.left).flatten();
-            let sticky_base_right = is_sticky.then_some(own_style.right).flatten();
+            let sticky_base_bottom = is_sticky
+                .then_some(own_style.bottom.map(|o| o.resolve(600)))
+                .flatten();
+            let sticky_base_left = is_sticky
+                .then_some(
+                    own_style
+                        .left
+                        .map(|o| o.resolve(ctx.viewport_width as i32)),
+                )
+                .flatten();
+            let sticky_base_right = is_sticky
+                .then_some(
+                    own_style
+                        .right
+                        .map(|o| o.resolve(ctx.viewport_width as i32)),
+                )
+                .flatten();
             let is_abs = own_style.position == "absolute" || is_fixed;
             let is_rel = own_style.position == "relative";
             let is_inline_tag = (is_inline_html_tag(tag_name) && own_style.display != "block")
@@ -4594,6 +4757,14 @@ fn layout_node(
                 own_style.text_decoration = ctx.inherited_text_decoration & 6;
             }
             next_ctx.inherited_text_decoration = own_style.text_decoration & 6;
+            if own_style.text_transform.is_none() {
+                own_style.text_transform = ctx.inherited_text_transform;
+            }
+            next_ctx.inherited_text_transform = own_style.text_transform;
+            if own_style.letter_spacing.is_none() {
+                own_style.letter_spacing = ctx.inherited_letter_spacing;
+            }
+            next_ctx.inherited_letter_spacing = own_style.letter_spacing;
             if own_style.white_space.is_none() {
                 own_style.white_space = if tag_name == "pre" {
                     Some("pre".to_string())
@@ -6194,11 +6365,13 @@ fn layout_node(
             if is_rel {
                 let dx = own_style
                     .left
-                    .or_else(|| own_style.right.map(|r| -r))
+                    .map(|o| o.resolve(anchor.2 as i32))
+                    .or_else(|| own_style.right.map(|r| -r.resolve(anchor.2 as i32)))
                     .unwrap_or(0);
                 let dy = own_style
                     .top
-                    .or_else(|| own_style.bottom.map(|b| -b))
+                    .map(|o| o.resolve(anchor.3 as i32))
+                    .or_else(|| own_style.bottom.map(|b| -b.resolve(anchor.3 as i32)))
                     .unwrap_or(0);
                 shift_boxes_slice(&mut boxes[elem_box_start..], dx, dy);
             } else if is_abs {
@@ -6317,6 +6490,16 @@ fn layout_node(
         NodeType::Text(text) => {
             let current_tag = ctx.tag.as_str();
             let mut style = (*ctx.current_style).clone();
+            let tf_mode = style
+                .text_transform
+                .or(ctx.inherited_text_transform)
+                .unwrap_or(0);
+            let ls = style
+                .letter_spacing
+                .or(ctx.inherited_letter_spacing)
+                .unwrap_or(0);
+            let text_owned = apply_text_transform(text, tf_mode);
+            let text = &text_owned;
 
             if ctx.href.is_some() && style.color == "black" {
                 style.color = "#1d4ed8".to_string();
@@ -6384,12 +6567,13 @@ fn layout_node(
 
                 if is_nowrap && !words.is_empty() {
                     let single_line = words.join(" ");
-                    let single_w = (measure_text_px(
+                    let single_w = (measure_text_px_with_spacing(
                         &single_line,
                         style.font_size,
                         style.font_family.as_deref(),
                         text_font_weight,
                         text_is_italic,
+                        ls,
                     ) + extra_w)
                         .max(40);
                     if *inline_x + single_w > base_x + avail_width && *inline_x > base_x {
@@ -6449,6 +6633,7 @@ fn layout_node(
                         border_sides: style.border_sides,
                         has_onkey: false,
                         has_onsubmit: current_tag == "button" && ctx.form_has_onsubmit,
+                        letter_spacing: ls,
                         hidden_by_visibility: ctx.visibility_hidden,
                         ..Default::default()
                     });
@@ -6460,12 +6645,13 @@ fn layout_node(
                 let mut wi = 0usize;
                 if words.len() <= 3 && !words.is_empty() && *inline_x > base_x {
                     let phrase = words.join(" ");
-                    let phrase_w = measure_text_px(
+                    let phrase_w = measure_text_px_with_spacing(
                         &phrase,
                         style.font_size,
                         style.font_family.as_deref(),
                         text_font_weight,
                         text_is_italic,
+                        ls,
                     ) + extra_w;
                     if phrase_w <= avail_width && *inline_x + phrase_w > base_x + avail_width {
                         *current_y += (*last_inline_height).max(line_height) + 6;
@@ -6475,12 +6661,13 @@ fn layout_node(
                 }
 
                 while wi < words.len() {
-                    let first_word_w = measure_text_px(
+                    let first_word_w = measure_text_px_with_spacing(
                         words[wi],
                         style.font_size,
                         style.font_family.as_deref(),
                         text_font_weight,
                         text_is_italic,
+                        ls,
                     ) + extra_w;
                     if *inline_x + first_word_w > base_x + avail_width && *inline_x > base_x {
                         *current_y += (*last_inline_height).max(line_height) + 6;
@@ -6492,12 +6679,13 @@ fn layout_node(
                     wi += 1;
                     while wi < words.len() {
                         let cand = format!("{seg} {}", words[wi]);
-                        let cand_w = measure_text_px(
+                        let cand_w = measure_text_px_with_spacing(
                             &cand,
                             style.font_size,
                             style.font_family.as_deref(),
                             text_font_weight,
                             text_is_italic,
+                            ls,
                         ) + extra_w;
                         if cand_w <= rem_w {
                             seg = cand;
@@ -6507,12 +6695,13 @@ fn layout_node(
                         }
                     }
 
-                    let item_w = (measure_text_px(
+                    let item_w = (measure_text_px_with_spacing(
                         &seg,
                         style.font_size,
                         style.font_family.as_deref(),
                         text_font_weight,
                         text_is_italic,
+                        ls,
                     ) + extra_w)
                         .min(avail_width.max(40));
                     boxes.push(LayoutBox {
@@ -6566,6 +6755,7 @@ fn layout_node(
                         border_sides: style.border_sides,
                         has_onkey: false,
                         has_onsubmit: current_tag == "button" && ctx.form_has_onsubmit,
+                        letter_spacing: ls,
                         hidden_by_visibility: ctx.visibility_hidden,
                         ..Default::default()
                     });
@@ -6611,13 +6801,14 @@ fn layout_node(
             } else if is_nowrap {
                 vec![formatted_text.split_whitespace().collect::<Vec<_>>().join(" ")]
             } else {
-                wrap_text_styled(
+                wrap_text_styled_with_spacing(
                     &formatted_text,
                     inner_wrap_w,
                     style.font_size,
                     style.font_family.as_deref(),
                     text_font_weight,
                     text_is_italic,
+                    ls,
                 )
             };
             let line_count = lines.len();
@@ -6685,12 +6876,13 @@ fn layout_node(
                 let y = *current_y;
                 let h = if has_own_frame { base_line_h } else { line_height };
                 let box_w = if is_nowrap {
-                    (measure_text_px(
+                    (measure_text_px_with_spacing(
                         &line,
                         style.font_size,
                         style.font_family.as_deref(),
                         text_font_weight,
                         text_is_italic,
+                        ls,
                     ) + pad * 2
                         + 16)
                         .max(width)
@@ -6766,6 +6958,7 @@ fn layout_node(
                     border_sides: if has_own_frame { 0 } else { style.border_sides },
                     has_onkey: false,
                     has_onsubmit: false,
+                    letter_spacing: ls,
                     hidden_by_visibility: ctx.visibility_hidden,
                     ..Default::default()
                 });
@@ -6888,8 +7081,155 @@ fn collect_svg_shapes(node: &DomNode, out: &mut Vec<String>) {
     }
 }
 
+/// Saf Rust ile Base64 (standart ve URL-güvenli) veriyi bayt dizisine çözer.
+pub fn decode_base64_bytes(raw: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            vals.push(255u8);
+            continue;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    if vals.is_empty() || vals.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
+    for chunk in vals.as_chunks::<4>().0 {
+        if chunk[0] == 255 || chunk[1] == 255 {
+            return None;
+        }
+        out.push((chunk[0] << 2) | (chunk[1] >> 4));
+        if chunk[2] != 255 {
+            out.push((chunk[1] << 4) | (chunk[2] >> 2));
+            if chunk[3] != 255 {
+                out.push((chunk[2] << 6) | chunk[3]);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// URL percent-encoding (`%3Csvg...%3E`) dizisini baytlara çözer (`data:` URI'ler için).
+pub fn decode_percent_bytes(raw: &str) -> Vec<u8> {
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// `data:<mime>[;base64],<payload>` URI'sinden `(mime_lower, raw_bytes)` ayırır.
+pub fn decode_data_uri_payload(uri: &str) -> Option<(String, Vec<u8>)> {
+    let clean = uri.trim();
+    let rest = if clean.len() >= 5 && clean[..5].eq_ignore_ascii_case("data:") {
+        &clean[5..]
+    } else {
+        return None;
+    };
+    let (meta, payload) = rest.split_once(',')?;
+    let mut is_base64 = false;
+    let mut mime = "text/plain";
+    for (idx, seg) in meta.split(';').enumerate() {
+        let t = seg.trim();
+        if idx == 0 && !t.is_empty() && !t.contains('=') {
+            mime = t;
+        } else if t.eq_ignore_ascii_case("base64") {
+            is_base64 = true;
+        }
+    }
+    let bytes = if is_base64 {
+        decode_base64_bytes(payload)?
+    } else {
+        decode_percent_bytes(payload)
+    };
+    Some((mime.to_ascii_lowercase(), bytes))
+}
+
+fn find_svg_node(node: &DomNode) -> Option<&DomNode> {
+    if matches!(&node.node_type, NodeType::Element(t) if t == "svg") {
+        return Some(node);
+    }
+    for ch in &node.children {
+        if let Some(found) = find_svg_node(ch) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Ham SVG XML metnini (`<svg ...>...</svg>`) `(w, h, "svg://...")` paketine çevirir.
+pub fn svg_xml_to_spec(
+    xml: &str,
+    hint_w: Option<u32>,
+    hint_h: Option<u32>,
+) -> Option<(u32, u32, String)> {
+    let dom = anka_html::parse_html(xml);
+    let svg_node = find_svg_node(&dom)?;
+    Some(build_svg_spec_with_hints(
+        svg_node,
+        hint_w.unwrap_or(1024),
+        hint_w,
+        hint_h,
+    ))
+}
+
+/// `data:image/svg+xml,...` URI'sini ağa çıkmadan doğrudan `svg://...` tanımına dönüştürür.
+pub fn svg_data_uri_to_spec(
+    uri: &str,
+    hint_w: Option<u32>,
+    hint_h: Option<u32>,
+) -> Option<(u32, u32, String)> {
+    let (mime, bytes) = decode_data_uri_payload(uri)?;
+    if !mime.contains("svg") {
+        return None;
+    }
+    let xml = String::from_utf8_lossy(&bytes);
+    svg_xml_to_spec(&xml, hint_w, hint_h)
+}
+
 /// Satır içi `<svg>` elementini `anka-paint` rasterleştiricisi için taşınabilir `svg://...` tanımına dönüştürür.
 fn build_svg_spec(node: &DomNode, avail_width: u32) -> (u32, u32, String) {
+    build_svg_spec_with_hints(node, avail_width, None, None)
+}
+
+fn build_svg_spec_with_hints(
+    node: &DomNode,
+    avail_width: u32,
+    hint_w: Option<u32>,
+    hint_h: Option<u32>,
+) -> (u32, u32, String) {
     let parse_dim = |attr: &str| -> Option<u32> {
         node.get_attribute(attr)
             .and_then(|s| s.trim().trim_end_matches("px").trim().parse::<f32>().ok())
@@ -6911,11 +7251,15 @@ fn build_svg_spec(node: &DomNode, avail_width: u32) -> (u32, u32, String) {
         (0.0, 0.0, None, None)
     };
 
-    let w = parse_dim("width")
+    let w = hint_w
+        .filter(|&v| v > 0)
+        .or_else(|| parse_dim("width"))
         .or_else(|| vw_opt.map(|v| v.round() as u32))
         .unwrap_or(64)
         .clamp(16, avail_width.max(40));
-    let h = parse_dim("height")
+    let h = hint_h
+        .filter(|&v| v > 0)
+        .or_else(|| parse_dim("height"))
         .or_else(|| vh_opt.map(|v| v.round() as u32))
         .unwrap_or(w)
         .clamp(16, 320);
@@ -6935,6 +7279,7 @@ fn estimate_inline_flex_item_w(node: &DomNode, style: &ResolvedStyle) -> u32 {
     let mut txt = String::new();
     collect_plain_text(node, &mut txt);
     let compact: String = txt.split_whitespace().collect::<Vec<_>>().join(" ");
+    let transformed = apply_text_transform(&compact, style.text_transform.unwrap_or(0));
     let default_w = match &node.node_type {
         NodeType::Element(t) if matches!(t.as_str(), "b" | "strong" | "h1" | "h2" | "h3") => 700,
         _ => 400,
@@ -6943,12 +7288,13 @@ fn estimate_inline_flex_item_w(node: &DomNode, style: &ResolvedStyle) -> u32 {
     let is_italic = style
         .font_italic
         .unwrap_or(matches!(&node.node_type, NodeType::Element(t) if matches!(t.as_str(), "em" | "i")));
-    let text_w = measure_text_px(
-        &compact,
+    let text_w = measure_text_px_with_spacing(
+        &transformed,
         style.font_size,
         style.font_family.as_deref(),
         weight,
         is_italic,
+        style.letter_spacing.unwrap_or(0),
     );
     text_w.saturating_add(18).max(28)
 }
@@ -8677,5 +9023,53 @@ mod tests {
         assert!(leg.border_sides == 0 || fs.border_sides == 15);
         assert_eq!(fs.border_sides, 15);
         assert!(leg.y < fs.y, "legend y={:?} should notch above fieldset y={:?}", leg.y, fs.y);
+    }
+
+    #[test]
+    fn test_v051_data_uri_svg_text_transform_letter_spacing_ve_yuzde_konum() {
+        let svg_xml = "<svg viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"9\" fill=\"#2563eb\"/></svg>";
+        let b64_uri = "data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjQgMjQiPjxjaXJjbGUgY3g9IjEyIiBjeT0iMTIiIHI9IjkiIGZpbGw9IiMyNTYzZWIiLz48L3N2Zz4=";
+        let (_, _, spec_b64) = svg_data_uri_to_spec(b64_uri, Some(32), Some(32)).unwrap();
+        assert!(spec_b64.starts_with("svg://w=32&h=32&vb=0,0,24,24|C:12^12^9^#2563eb"));
+
+        let pct_uri = "data:image/svg+xml,%3Csvg%20viewBox%3D%220%200%2020%2020%22%3E%3Crect%20x%3D%222%22%20y%3D%222%22%20width%3D%2216%22%20height%3D%2216%22%20fill%3D%22#ef4444%22/%3E%3C/svg%3E";
+        let (_, _, spec_pct) = svg_data_uri_to_spec(pct_uri, Some(20), Some(20)).unwrap();
+        assert!(spec_pct.contains("R:2^2^16^16"));
+        assert!(svg_xml.contains("24"));
+
+        let css = concat!(
+            ".up { text-transform: uppercase; letter-spacing: 3px; }",
+            ".cap { text-transform: capitalize; }",
+            ".box { position: relative; width: 400px; height: 200px; }",
+            ".pin { position: absolute; left: 50%; top: 50%; width: 60px; height: 20px; }",
+            ".bgsvg { width: 80px; height: 40px; background-image: url(\"data:image/svg+xml,%3Csvg%20viewBox%3D'0%200%2020%2020'%3E%3Ccircle%20cx%3D'10'%20cy%3D'10'%20r%3D'8'%20fill%3D'%2316a34a'/%3E%3C/svg%3E\"); }"
+        );
+        let html = concat!(
+            "<body>",
+            "<p class=\"up\">merhaba anka</p>",
+            "<p class=\"cap\">telek web motoru</p>",
+            "<div class=\"box\"><div class=\"pin\">Orta</div></div>",
+            "<div class=\"bgsvg\"><p>Ikon</p></div>",
+            "</body>"
+        );
+        let dom = parse_html(html);
+        let rules = parse_css(css);
+        let boxes = compute_layout(&dom, &rules, 800);
+
+        let up_box = boxes.iter().find(|b| b.text == "MERHABA ANKA").unwrap();
+        assert_eq!(up_box.letter_spacing, 3);
+        assert!(boxes.iter().any(|b| b.text == "Telek Web Motoru"));
+
+        let pin = boxes.iter().find(|b| b.text == "Orta").unwrap();
+        assert!(
+            pin.x >= 200 && pin.x <= 240,
+            "left: 50% in 400px box should place pin near x=200+, got x={}",
+            pin.x
+        );
+        assert!(
+            boxes
+                .iter()
+                .any(|b| b.image_src.as_deref().is_some_and(|s| s.starts_with("data:image/svg+xml")))
+        );
     }
 }

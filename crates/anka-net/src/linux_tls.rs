@@ -5,13 +5,17 @@
 
 #![cfg(not(windows))]
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
+use std::net::TcpStream;
 use std::os::fd::AsRawFd;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anka_url::Url;
 
-use crate::{HttpResponse, NetError, parse_http_response_bytes};
+use crate::{DownloadOutcome, HttpResponse, NetError, parse_http_response_bytes};
 
 // OpenSSL'in C dilindeki opak işaretçi tipleri:
 type SslMethod = c_void;
@@ -94,15 +98,20 @@ fn openssl_api() -> Option<&'static OpenSslApi> {
 }
 
 /// BELLEK GÜVENLİĞİ (RAII Guard):
-/// Fonksiyondan nerede çıkılırsa çıkılsın (hata durumunda bile), OpenSSL'in C belleğinde
-/// ayırdığı `SSL` ve `SSL_CTX` nesnelerini otomatik olarak temizleyen koruyucu yapı.
-struct TlsGuard {
+/// OpenSSL `SSL`, `SSL_CTX` ve bunlara bağlı `TcpStream`'i yaşam süresi boyunca güvenle tutar;
+/// `Connection: keep-alive` havuzunda da yeniden kullanılabilir.
+struct PooledTlsConn {
     api: &'static OpenSslApi,
+    stream: TcpStream,
     ssl: *mut Ssl,
     ctx: *mut SslCtx,
 }
 
-impl Drop for TlsGuard {
+// SAFETY: `PooledTlsConn` yalnızca tek bir iş parçacığının elinde veya `Mutex` altında taşınır;
+// OpenSSL `SSL` ve `SSL_CTX` asla eşzamanlı iki iş parçacığında kullanılmaz.
+unsafe impl Send for PooledTlsConn {}
+
+impl Drop for PooledTlsConn {
     fn drop(&mut self) {
         unsafe {
             if !self.ssl.is_null() {
@@ -114,6 +123,202 @@ impl Drop for TlsGuard {
             }
         }
     }
+}
+
+const TLS_POOL_TTL: Duration = Duration::from_secs(20);
+type TlsPoolMap = HashMap<(String, u16), Vec<(Instant, PooledTlsConn)>>;
+static TLS_POOL: OnceLock<Mutex<TlsPoolMap>> = OnceLock::new();
+
+fn take_pooled_tls(host: &str, port: u16) -> Option<PooledTlsConn> {
+    let pool = TLS_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = pool.lock().ok()?;
+    let now = Instant::now();
+    let list = guard.get_mut(&(host.to_string(), port))?;
+    while let Some((ts, conn)) = list.pop() {
+        if now.duration_since(ts) <= TLS_POOL_TTL && crate::is_tcp_alive(&conn.stream) {
+            return Some(conn);
+        }
+    }
+    None
+}
+
+fn put_pooled_tls(host: &str, port: u16, conn: PooledTlsConn) {
+    let pool = TLS_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = pool.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    guard.retain(|_, v| {
+        v.retain(|(ts, _)| now.duration_since(*ts) <= TLS_POOL_TTL);
+        !v.is_empty()
+    });
+    if guard.len() >= 16 {
+        return;
+    }
+    let list = guard.entry((host.to_string(), port)).or_default();
+    if list.len() < 4 {
+        list.push((now, conn));
+    }
+}
+
+fn open_fresh_tls(host: &str, port: u16) -> Result<PooledTlsConn, NetError> {
+    let api = openssl_api().ok_or(NetError::InvalidResponse)?;
+    let stream = crate::connect_tcp_with_timeout(host, port)?;
+    let c_host = CString::new(host).map_err(|_| NetError::InvalidResponse)?;
+
+    unsafe {
+        let tls_method = (api.tls_client_method)();
+        if tls_method.is_null() {
+            return Err(NetError::InvalidResponse);
+        }
+        let ctx = (api.ssl_ctx_new)(tls_method);
+        if ctx.is_null() {
+            return Err(NetError::InvalidResponse);
+        }
+        let ssl = (api.ssl_new)(ctx);
+        if ssl.is_null() {
+            (api.ssl_ctx_free)(ctx);
+            return Err(NetError::InvalidResponse);
+        }
+        let conn = PooledTlsConn {
+            api,
+            stream,
+            ssl,
+            ctx,
+        };
+        if (api.ssl_set_fd)(conn.ssl, conn.stream.as_raw_fd()) != 1 {
+            return Err(NetError::InvalidResponse);
+        }
+        let sni_ok = (api.ssl_ctrl)(
+            conn.ssl,
+            SSL_CTRL_SET_TLSEXT_HOSTNAME,
+            TLSEXT_NAMETYPE_HOST_NAME,
+            c_host.as_ptr() as *mut c_char as *mut c_void,
+        );
+        if sni_ok == 0 || (api.ssl_connect)(conn.ssl) != 1 {
+            return Err(NetError::InvalidResponse);
+        }
+        Ok(conn)
+    }
+}
+
+fn exchange_tls_once(
+    conn: &PooledTlsConn,
+    req_bytes: &[u8],
+    on_progress: Option<&dyn Fn(usize, Option<usize>)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<u8>, bool), NetError> {
+    if cancel.is_some() {
+        let _ = conn.stream.set_read_timeout(Some(Duration::from_millis(40)));
+    }
+    unsafe {
+        let mut total_written = 0;
+        while total_written < req_bytes.len() {
+            let remaining = &req_bytes[total_written..];
+            let written = (conn.api.ssl_write)(
+                conn.ssl,
+                remaining.as_ptr().cast::<c_void>(),
+                remaining.len() as c_int,
+            );
+            if written <= 0 {
+                return Err(NetError::InvalidResponse);
+            }
+            total_written += written as usize;
+        }
+
+        let mut raw_bytes = Vec::new();
+        let mut buf = [0u8; 8192];
+        let mut last_activity = Instant::now();
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Ok((raw_bytes, true));
+            }
+            let n = (conn.api.ssl_read)(
+                conn.ssl,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf.len() as c_int,
+            );
+            if n <= 0 {
+                if cancel.is_some()
+                    && matches!(
+                        std::io::Error::last_os_error().kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    )
+                    && last_activity.elapsed() < Duration::from_secs(12)
+                {
+                    continue;
+                }
+                break;
+            }
+            last_activity = Instant::now();
+            raw_bytes.extend_from_slice(&buf[..n as usize]);
+            if let Some(cb) = on_progress {
+                let (got, tot) = crate::extract_body_progress(&raw_bytes);
+                if got > 0 || tot.is_some() {
+                    cb(got, tot);
+                }
+            }
+            if crate::is_http_response_complete(&raw_bytes) {
+                break;
+            }
+        }
+        Ok((raw_bytes, false))
+    }
+}
+
+pub fn request_https_once_with_control(
+    url: &Url,
+    method: &str,
+    cookie_header: Option<&str>,
+    post_body: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    on_progress: Option<&dyn Fn(usize, Option<usize>)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<DownloadOutcome, NetError> {
+    let port = url.effective_port().ok_or(NetError::MissingPort)?;
+    let allow_keep_alive = method.eq_ignore_ascii_case("GET") && cancel.is_none();
+    let req = crate::build_http_request_with_conn(
+        method,
+        url,
+        cookie_header,
+        post_body,
+        true,
+        extra_headers,
+        allow_keep_alive,
+    );
+
+    if allow_keep_alive
+        && let Some(conn) = take_pooled_tls(url.host.as_str(), port)
+        && let Ok((raw_bytes, cancelled)) =
+            exchange_tls_once(&conn, req.as_bytes(), on_progress, cancel)
+    {
+        if cancelled {
+            return Ok(DownloadOutcome::Paused {
+                partial_body: crate::extract_partial_body(&raw_bytes),
+            });
+        }
+        if !raw_bytes.is_empty() && let Ok(resp) = parse_http_response_bytes(&raw_bytes) {
+            if crate::should_keep_alive(&raw_bytes) {
+                put_pooled_tls(url.host.as_str(), port, conn);
+            }
+            return Ok(DownloadOutcome::Complete(resp));
+        }
+    }
+
+    let conn = open_fresh_tls(url.host.as_str(), port)?;
+    let (raw_bytes, cancelled) = exchange_tls_once(&conn, req.as_bytes(), on_progress, cancel)?;
+    if cancelled {
+        return Ok(DownloadOutcome::Paused {
+            partial_body: crate::extract_partial_body(&raw_bytes),
+        });
+    }
+    let resp = parse_http_response_bytes(&raw_bytes)?;
+    if allow_keep_alive && crate::should_keep_alive(&raw_bytes) {
+        put_pooled_tls(url.host.as_str(), port, conn);
+    }
+    Ok(DownloadOutcome::Complete(resp))
 }
 
 /// Verilen `https://` adresine Linux'un yerleşik OpenSSL (`libssl.so`) motoru üzerinden
@@ -144,106 +349,16 @@ pub fn request_https_once_with_progress(
     extra_headers: &[(&str, &str)],
     on_progress: Option<&dyn Fn(usize, Option<usize>)>,
 ) -> Result<HttpResponse, NetError> {
-    let api = openssl_api().ok_or(NetError::InvalidResponse)?;
-
-    // 1. ADIM: Kapı numarasını (port) al (https için varsayılan: 443)
-    let port = url.effective_port().ok_or(NetError::MissingPort)?;
-
-    // 2. ADIM: İşletim sisteminden IPv4 öncelikli, zaman aşımlı TCP soketini aç
-    let stream = crate::connect_tcp_with_timeout(url.host.as_str(), port)?;
-    let c_host = CString::new(url.host.as_str()).map_err(|_| NetError::InvalidResponse)?;
-
-    unsafe {
-        // 4. ADIM: OpenSSL TLS motorunu başlat
-        let tls_method = (api.tls_client_method)();
-        if tls_method.is_null() {
-            return Err(NetError::InvalidResponse);
-        }
-
-        let ctx = (api.ssl_ctx_new)(tls_method);
-        if ctx.is_null() {
-            return Err(NetError::InvalidResponse);
-        }
-
-        let ssl = (api.ssl_new)(ctx);
-        if ssl.is_null() {
-            (api.ssl_ctx_free)(ctx);
-            return Err(NetError::InvalidResponse);
-        }
-
-        let guard = TlsGuard { api, ssl, ctx };
-
-        // 5. ADIM: Rust'ın TCP soket numarasını (`as_raw_fd()`) OpenSSL'e devret!
-        if (api.ssl_set_fd)(guard.ssl, stream.as_raw_fd()) != 1 {
-            return Err(NetError::InvalidResponse);
-        }
-
-        // 6. ADIM: SNI (Server Name Indication) ayarla!
-        let sni_ok = (api.ssl_ctrl)(
-            guard.ssl,
-            SSL_CTRL_SET_TLSEXT_HOSTNAME,
-            TLSEXT_NAMETYPE_HOST_NAME,
-            c_host.as_ptr() as *mut c_char as *mut c_void,
-        );
-        if sni_ok == 0 {
-            return Err(NetError::InvalidResponse);
-        }
-
-        // 7. ADIM: TLS El Sıkışmasını (Handshake) gerçekleştir!
-        if (api.ssl_connect)(guard.ssl) != 1 {
-            return Err(NetError::InvalidResponse);
-        }
-
-        // 8. ADIM: Şifreli tünelin içinden HTTP/1.1 mektubumuzu gönder!
-        let request = crate::build_http_request_with_headers(
-            method,
-            url,
-            cookie_header,
-            post_body,
-            true,
-            extra_headers,
-        );
-
-        let req_bytes = request.as_bytes();
-        let mut total_written = 0;
-        while total_written < req_bytes.len() {
-            let remaining = &req_bytes[total_written..];
-            let written = (api.ssl_write)(
-                guard.ssl,
-                remaining.as_ptr().cast::<c_void>(),
-                remaining.len() as c_int,
-            );
-            if written <= 0 {
-                return Err(NetError::InvalidResponse);
-            }
-            total_written += written as usize;
-        }
-
-        // 9. ADIM: Sunucudan gelen şifreli yanıtı parça parça çözerek (`SSL_read`) oku!
-        let mut raw_bytes = Vec::new();
-        let mut buf = [0u8; 8192];
-        loop {
-            let n = (api.ssl_read)(
-                guard.ssl,
-                buf.as_mut_ptr().cast::<c_void>(),
-                buf.len() as c_int,
-            );
-            if n <= 0 {
-                break;
-            }
-            raw_bytes.extend_from_slice(&buf[..n as usize]);
-            if let Some(cb) = on_progress {
-                let (got, tot) = crate::extract_body_progress(&raw_bytes);
-                if got > 0 || tot.is_some() {
-                    cb(got, tot);
-                }
-            }
-            if crate::is_http_response_complete(&raw_bytes) {
-                break;
-            }
-        }
-
-        // 10. ADIM: Ham baytları bozmadan HTTP doğrayıcımıza (`parse_http_response_bytes`) ver!
-        parse_http_response_bytes(&raw_bytes)
+    match request_https_once_with_control(
+        url,
+        method,
+        cookie_header,
+        post_body,
+        extra_headers,
+        on_progress,
+        None,
+    )? {
+        DownloadOutcome::Complete(resp) => Ok(resp),
+        DownloadOutcome::Paused { .. } => Err(NetError::InvalidResponse),
     }
 }
