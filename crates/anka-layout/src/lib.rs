@@ -101,6 +101,7 @@ pub struct LayoutBox {
     pub object_fit: u8,
     pub progress_pct: Option<u8>,
     pub clip_rect: Option<(i32, i32, i32, i32)>,
+    pub clip_radius: u32,
     pub rotate_mdeg: i32,
     pub letter_spacing: i16,
     #[doc(hidden)]
@@ -147,12 +148,40 @@ impl LineHeightSpec {
     }
 }
 
-/// CSS genişlik / yükseklik / esnek taban ölçüsü (`px`, `%` veya `calc(...)` doğrusal bileşimi):
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LinearSpec {
+    pct_milli: i32,
+    px_milli: i32,
+}
+
+impl LinearSpec {
+    fn from_pct_px(pct: f64, px: f64) -> Self {
+        Self {
+            pct_milli: (pct * 1000.0).round() as i32,
+            px_milli: (px * 1000.0).round() as i32,
+        }
+    }
+
+    fn resolve_i32(self, parent_width: u32) -> i32 {
+        let total = (parent_width as i64 * self.pct_milli as i64) / 100_000
+            + (self.px_milli as i64 / 1000);
+        total.max(0) as i32
+    }
+}
+
+/// CSS genişlik / yükseklik / esnek taban ölçüsü (`px`, `%`, `calc(...)`, `clamp(...)`, `min/max(...)`):
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SizeSpec {
     Px(u32),
     Percent(u32),
     Calc { pct_milli: i32, px_milli: i32 },
+    Clamp {
+        min: LinearSpec,
+        pref: LinearSpec,
+        max: LinearSpec,
+    },
+    Min(LinearSpec, LinearSpec),
+    Max(LinearSpec, LinearSpec),
 }
 
 #[derive(Clone, Copy)]
@@ -268,6 +297,21 @@ impl<'a> CalcParser<'a> {
         Some(left)
     }
 
+    fn parse_comma_args(&mut self) -> Option<Vec<CalcVal>> {
+        let mut args = Vec::new();
+        loop {
+            args.push(self.parse_expr()?);
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b')') => {
+                    self.pos += 1;
+                    return Some(args);
+                }
+                _ => return None,
+            }
+        }
+    }
+
     fn parse_factor(&mut self) -> Option<CalcVal> {
         let ch = self.peek()?;
         if ch == b'+' {
@@ -289,6 +333,52 @@ impl<'a> CalcParser<'a> {
             if self.peek() == Some(b')') {
                 self.pos += 1;
                 return Some(inner);
+            }
+            return None;
+        }
+        if self.starts_with_ci("clamp(") {
+            self.pos += 6;
+            let args = self.parse_comma_args()?;
+            if args.len() == 3 && args.iter().all(|v| v.pct.abs() < 1e-6) {
+                let lo = args[0].px.min(args[2].px);
+                let hi = args[0].px.max(args[2].px);
+                return Some(CalcVal {
+                    pct: 0.0,
+                    px: args[1].px.clamp(lo, hi),
+                    unitless: args.iter().all(|v| v.unitless),
+                });
+            }
+            return None;
+        }
+        if self.starts_with_ci("min(") {
+            self.pos += 4;
+            let args = self.parse_comma_args()?;
+            if !args.is_empty() && args.iter().all(|v| v.pct.abs() < 1e-6) {
+                let mut best = args[0].px;
+                for v in &args[1..] {
+                    best = best.min(v.px);
+                }
+                return Some(CalcVal {
+                    pct: 0.0,
+                    px: best,
+                    unitless: args.iter().all(|v| v.unitless),
+                });
+            }
+            return None;
+        }
+        if self.starts_with_ci("max(") {
+            self.pos += 4;
+            let args = self.parse_comma_args()?;
+            if !args.is_empty() && args.iter().all(|v| v.pct.abs() < 1e-6) {
+                let mut best = args[0].px;
+                for v in &args[1..] {
+                    best = best.max(v.px);
+                }
+                return Some(CalcVal {
+                    pct: 0.0,
+                    px: best,
+                    unitless: args.iter().all(|v| v.unitless),
+                });
             }
             return None;
         }
@@ -402,7 +492,54 @@ impl SizeSpec {
             .unwrap_or(val.trim())
             .trim()
             .to_lowercase();
+        if let Some(inner) = trimmed.strip_prefix("clamp(").and_then(|s| s.strip_suffix(')')) {
+            let parts = split_top_level(inner, ',');
+            if parts.len() == 3
+                && let (Some((p0, x0)), Some((p1, x1)), Some((p2, x2))) = (
+                    eval_css_calc_expr(parts[0], font_size, viewport_w, 600),
+                    eval_css_calc_expr(parts[1], font_size, viewport_w, 600),
+                    eval_css_calc_expr(parts[2], font_size, viewport_w, 600),
+                )
+            {
+                return Some(SizeSpec::Clamp {
+                    min: LinearSpec::from_pct_px(p0, x0),
+                    pref: LinearSpec::from_pct_px(p1, x1),
+                    max: LinearSpec::from_pct_px(p2, x2),
+                });
+            }
+        }
+        if let Some(inner) = trimmed.strip_prefix("min(").and_then(|s| s.strip_suffix(')')) {
+            let parts = split_top_level(inner, ',');
+            if parts.len() == 2
+                && let (Some((p0, x0)), Some((p1, x1))) = (
+                    eval_css_calc_expr(parts[0], font_size, viewport_w, 600),
+                    eval_css_calc_expr(parts[1], font_size, viewport_w, 600),
+                )
+            {
+                return Some(SizeSpec::Min(
+                    LinearSpec::from_pct_px(p0, x0),
+                    LinearSpec::from_pct_px(p1, x1),
+                ));
+            }
+        }
+        if let Some(inner) = trimmed.strip_prefix("max(").and_then(|s| s.strip_suffix(')')) {
+            let parts = split_top_level(inner, ',');
+            if parts.len() == 2
+                && let (Some((p0, x0)), Some((p1, x1))) = (
+                    eval_css_calc_expr(parts[0], font_size, viewport_w, 600),
+                    eval_css_calc_expr(parts[1], font_size, viewport_w, 600),
+                )
+            {
+                return Some(SizeSpec::Max(
+                    LinearSpec::from_pct_px(p0, x0),
+                    LinearSpec::from_pct_px(p1, x1),
+                ));
+            }
+        }
         if trimmed.starts_with("calc(")
+            || trimmed.contains("clamp(")
+            || trimmed.contains("min(")
+            || trimmed.contains("max(")
             || trimmed.contains("em")
             || trimmed.contains("vw")
             || trimmed.contains("vh")
@@ -438,6 +575,20 @@ impl SizeSpec {
                     + (px_milli as i64 / 1000);
                 total.max(0) as u32
             }
+            SizeSpec::Clamp { min, pref, max } => {
+                let a = min.resolve_i32(parent_width).max(0) as u32;
+                let b = max.resolve_i32(parent_width).max(0) as u32;
+                let val = pref.resolve_i32(parent_width).max(0) as u32;
+                val.clamp(a.min(b), a.max(b))
+            }
+            SizeSpec::Min(a, b) => {
+                (a.resolve_i32(parent_width).max(0) as u32)
+                    .min(b.resolve_i32(parent_width).max(0) as u32)
+            }
+            SizeSpec::Max(a, b) => {
+                (a.resolve_i32(parent_width).max(0) as u32)
+                    .max(b.resolve_i32(parent_width).max(0) as u32)
+            }
         }
     }
 }
@@ -448,6 +599,14 @@ enum OverflowMode {
     Visible,
     Hidden,
     Scroll,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum WordBreakMode {
+    #[default]
+    Normal,
+    BreakWord,
+    BreakAll,
 }
 
 /// İşaretli CSS konum ofseti (`px`, `%` veya `calc(...)`):
@@ -484,6 +643,7 @@ struct ResolvedStyle {
     text_transform: Option<u8>,
     letter_spacing: Option<i16>,
     white_space: Option<String>,
+    word_break: Option<WordBreakMode>,
     text_overflow_ellipsis: bool,
     aspect_ratio_milli: Option<u32>,
     content: Option<String>,
@@ -522,6 +682,7 @@ struct ResolvedStyle {
     align_items: Option<String>,
     border_collapse: bool,
     grid_template_columns: Option<String>,
+    grid_template_rows: Option<String>,
     grid_column: Option<String>,
     grid_row: Option<String>,
     overflow: OverflowMode,
@@ -563,6 +724,7 @@ impl Default for ResolvedStyle {
             text_transform: None,
             letter_spacing: None,
             white_space: None,
+            word_break: None,
             text_overflow_ellipsis: false,
             aspect_ratio_milli: None,
             content: None,
@@ -601,6 +763,7 @@ impl Default for ResolvedStyle {
             align_items: None,
             border_collapse: false,
             grid_template_columns: None,
+            grid_template_rows: None,
             grid_column: None,
             grid_row: None,
             overflow: OverflowMode::Visible,
@@ -660,6 +823,7 @@ struct NodeContext {
     inherited_text_transform: Option<u8>,
     inherited_letter_spacing: Option<i16>,
     inherited_white_space: Option<String>,
+    inherited_word_break: Option<WordBreakMode>,
     inherited_css_vars: Rc<HashMap<String, String>>,
     /// En yakın `position: relative` / `absolute` kapsayıcının `(x, y, width, height)` alanı
     containing_block: Option<(u32, u32, u32, u32)>,
@@ -2011,6 +2175,9 @@ fn parse_px_ctx(val: &str, font_size: u32, viewport_w: u32) -> Option<u32> {
         .trim();
     let lower = clean.to_lowercase();
     if lower.starts_with("calc(")
+        || lower.contains("clamp(")
+        || lower.contains("min(")
+        || lower.contains("max(")
         || lower.contains("em")
         || lower.contains("vw")
         || lower.contains("vh")
@@ -2026,7 +2193,7 @@ fn parse_px_ctx(val: &str, font_size: u32, viewport_w: u32) -> Option<u32> {
     first.trim_end_matches("px").trim().parse::<u32>().ok()
 }
 
-/// İşaretli CSS konum ofsetini (`"-8px"`, `"50%"`, `"calc(50% - 12px)"`) çözer (`top`, `left`, `right`, `bottom`).
+/// İşaretli CSS konum ofsetini (`"-8px"`, `"50%"`, `"calc(50% - 12px)"`, `"clamp(...)"`) çözer (`top`, `left`, `right`, `bottom`).
 fn parse_offset_spec(val: &str, font_size: u32, viewport_w: u32) -> Option<OffsetSpec> {
     let clean = val
         .trim()
@@ -2038,6 +2205,9 @@ fn parse_offset_spec(val: &str, font_size: u32, viewport_w: u32) -> Option<Offse
         return None;
     }
     if lower.starts_with("calc(")
+        || lower.contains("clamp(")
+        || lower.contains("min(")
+        || lower.contains("max(")
         || lower.contains("em")
         || lower.contains("vw")
         || lower.contains("vh")
@@ -2306,6 +2476,154 @@ fn parse_grid_column_widths(spec: Option<&str>, avail_w: u32, gap: u32) -> Vec<u
         .collect()
 }
 
+fn split_ws_top_level(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// CSS `grid-template-rows` kuralını (`80px 1fr`, `repeat(2, 100px)`, `minmax(60px, 1fr)`)
+/// satır başına isteğe bağlı minimum/sabit piksel yüksekliğine çevirir.
+fn parse_grid_row_tracks(
+    spec: Option<&str>,
+    avail_h: u32,
+    gap: u32,
+    total_rows: usize,
+) -> Vec<Option<u32>> {
+    let mut out = vec![None; total_rows];
+    let Some(raw_spec) = spec else {
+        return out;
+    };
+    let lower = raw_spec.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "none" {
+        return out;
+    }
+
+    let mut tracks: Vec<String> = Vec::new();
+    for tok in split_ws_top_level(&lower) {
+        if let Some(inner) = tok.strip_prefix("repeat(").and_then(|s| s.strip_suffix(')'))
+            && let Some((cnt_s, track_s)) = inner.split_once(',')
+            && let Ok(cnt) = cnt_s.trim().parse::<usize>()
+        {
+            for _ in 0..cnt.min(16) {
+                tracks.push(track_s.trim().to_string());
+            }
+        } else {
+            tracks.push(tok);
+        }
+    }
+    if tracks.is_empty() {
+        return out;
+    }
+
+    enum RowTrack {
+        Fixed(u32),
+        Fr { weight: f32, min_px: u32 },
+        MinOnly(u32),
+        Auto,
+    }
+
+    let parsed: Vec<RowTrack> = tracks
+        .iter()
+        .take(total_rows)
+        .map(|tok| {
+            let t = tok.trim();
+            if let Some(inner) = t.strip_prefix("minmax(").and_then(|s| s.strip_suffix(')'))
+                && let Some((min_s, max_s)) = inner.split_once(',')
+            {
+                let min_px = parse_grid_len_px(min_s, avail_h).unwrap_or(0);
+                let max_t = max_s.trim();
+                if let Some(fr_s) = max_t.strip_suffix("fr")
+                    && let Ok(fr) = fr_s.trim().parse::<f32>()
+                {
+                    return RowTrack::Fr {
+                        weight: fr.max(0.1),
+                        min_px,
+                    };
+                }
+                if let Some(max_px) = parse_grid_len_px(max_t, avail_h) {
+                    return RowTrack::Fixed(max_px.max(min_px));
+                }
+                return if min_px > 0 {
+                    RowTrack::MinOnly(min_px)
+                } else {
+                    RowTrack::Auto
+                };
+            }
+            if let Some(fr_s) = t.strip_suffix("fr")
+                && let Ok(fr) = fr_s.trim().parse::<f32>()
+            {
+                return RowTrack::Fr {
+                    weight: fr.max(0.1),
+                    min_px: 0,
+                };
+            }
+            if let Some(px) = parse_grid_len_px(t, avail_h) {
+                RowTrack::Fixed(px)
+            } else {
+                RowTrack::Auto
+            }
+        })
+        .collect();
+
+    let fixed_sum: u32 = parsed
+        .iter()
+        .map(|t| match t {
+            RowTrack::Fixed(px) | RowTrack::MinOnly(px) => *px,
+            _ => 0,
+        })
+        .sum();
+    let fr_sum: f32 = parsed
+        .iter()
+        .map(|t| match t {
+            RowTrack::Fr { weight, .. } => *weight,
+            _ => 0.0,
+        })
+        .sum();
+    let total_gaps = gap.saturating_mul(parsed.len().saturating_sub(1) as u32);
+    let rem_h = avail_h.saturating_sub(fixed_sum.saturating_add(total_gaps));
+
+    for (idx, tr) in parsed.into_iter().enumerate() {
+        out[idx] = match tr {
+            RowTrack::Fixed(px) | RowTrack::MinOnly(px) => Some(px),
+            RowTrack::Fr { weight, min_px } => {
+                if avail_h > 0 && fr_sum > 0.0 {
+                    let h = ((rem_h as f32) * (weight / fr_sum)).round() as u32;
+                    Some(h.max(min_px))
+                } else if min_px > 0 {
+                    Some(min_px)
+                } else {
+                    None
+                }
+            }
+            RowTrack::Auto => None,
+        };
+    }
+    out
+}
+
 fn intersect_clip_rect(
     existing: Option<(i32, i32, i32, i32)>,
     bounds: (i32, i32, i32, i32),
@@ -2404,8 +2722,18 @@ fn finalize_container_overflow(
     sc_key: Option<String>,
     scroll_offsets: &HashMap<String, i32>,
 ) {
+    let parent_radius = container_idx
+        .and_then(|ci| boxes.get(ci))
+        .map_or(0, |b| b.border_radius);
     if overflow == OverflowMode::Hidden {
         clip_overflow_rect(boxes, child_start, clip_x, clip_y, clip_w, clamped_h, 0);
+        if parent_radius > 0 {
+            for b in boxes.iter_mut().skip(child_start) {
+                if b.clip_radius == 0 {
+                    b.clip_radius = parent_radius;
+                }
+            }
+        }
     } else if overflow == OverflowMode::Scroll && natural_h > clamped_h {
         let max_scroll = natural_h - clamped_h;
         let key = sc_key.unwrap_or_else(|| format!("__sc_{clip_x}_{clip_y}"));
@@ -2423,6 +2751,13 @@ fn finalize_container_overflow(
             clamped_h,
             scroll_y,
         );
+        if parent_radius > 0 {
+            for b in boxes.iter_mut().skip(child_start) {
+                if b.clip_radius == 0 {
+                    b.clip_radius = parent_radius;
+                }
+            }
+        }
         if let Some(ci) = container_idx
             && let Some(parent) = boxes.get_mut(ci)
         {
@@ -2734,6 +3069,7 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
         }
         "display" => style.display = raw_val.trim().to_lowercase(),
         "grid-template-columns" => style.grid_template_columns = Some(raw_val.trim().to_string()),
+        "grid-template-rows" => style.grid_template_rows = Some(raw_val.trim().to_string()),
         "grid-column" => style.grid_column = Some(raw_val.trim().to_string()),
         "grid-row" => style.grid_row = Some(raw_val.trim().to_string()),
         "overflow" | "overflow-y" => {
@@ -2877,6 +3213,33 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
                 "normal" | "nowrap" | "pre" | "pre-wrap" | "pre-line"
             ) {
                 style.white_space = Some(clean);
+            }
+        }
+        "overflow-wrap" | "word-wrap" => {
+            let clean = raw_val
+                .trim()
+                .strip_suffix("!important")
+                .unwrap_or(raw_val.trim())
+                .trim()
+                .to_lowercase();
+            match clean.as_str() {
+                "break-word" | "anywhere" => style.word_break = Some(WordBreakMode::BreakWord),
+                "normal" => style.word_break = Some(WordBreakMode::Normal),
+                _ => {}
+            }
+        }
+        "word-break" => {
+            let clean = raw_val
+                .trim()
+                .strip_suffix("!important")
+                .unwrap_or(raw_val.trim())
+                .trim()
+                .to_lowercase();
+            match clean.as_str() {
+                "break-all" => style.word_break = Some(WordBreakMode::BreakAll),
+                "break-word" => style.word_break = Some(WordBreakMode::BreakWord),
+                "normal" | "keep-all" => style.word_break = Some(WordBreakMode::Normal),
+                _ => {}
             }
         }
         "box-shadow" => {
@@ -3886,6 +4249,72 @@ pub fn wrap_text_styled_with_spacing(
     is_italic: bool,
     letter_spacing: i16,
 ) -> Vec<String> {
+    wrap_text_with_break(
+        text,
+        max_width,
+        font_size,
+        font_family,
+        font_weight,
+        is_italic,
+        letter_spacing,
+        WordBreakMode::Normal,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_word_to_width(
+    word: &str,
+    first_w: u32,
+    usable_w: u32,
+    font_size: u32,
+    font_family: Option<&str>,
+    font_weight: u16,
+    is_italic: bool,
+    letter_spacing: i16,
+) -> (Vec<String>, String, u32) {
+    let mut completed = Vec::new();
+    let mut part = String::new();
+    let mut cur_limit = first_w;
+    for ch in word.chars() {
+        part.push(ch);
+        if measure_text_px_with_spacing(
+            &part,
+            font_size,
+            font_family,
+            font_weight,
+            is_italic,
+            letter_spacing,
+        ) > cur_limit
+            && part.chars().count() > 1
+        {
+            let popped = part.pop();
+            completed.push(part);
+            part = popped.map_or_else(String::new, |c| c.to_string());
+            cur_limit = usable_w;
+        }
+    }
+    let last_w = measure_text_px_with_spacing(
+        &part,
+        font_size,
+        font_family,
+        font_weight,
+        is_italic,
+        letter_spacing,
+    );
+    (completed, part, last_w)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn wrap_text_with_break(
+    text: &str,
+    max_width: u32,
+    font_size: u32,
+    font_family: Option<&str>,
+    font_weight: u16,
+    is_italic: bool,
+    letter_spacing: i16,
+    word_break: WordBreakMode,
+) -> Vec<String> {
     let usable_w = max_width.saturating_sub(6).max(40);
     let space_w = (measure_text_px(" ", font_size, font_family, font_weight, is_italic) as i32
         + letter_spacing as i32)
@@ -3904,48 +4333,73 @@ pub fn wrap_text_styled_with_spacing(
             is_italic,
             letter_spacing,
         );
-        if current_line.is_empty() {
-            if word_w <= usable_w || word.chars().count() < 24 {
-                current_line.push_str(word);
-                current_w = word_w;
-            } else {
-                // Yalnızca çok uzun (24+ karakter) bölünemez URL/kelimeleri kutu sınırına böl:
-                let mut part = String::new();
-                for ch in word.chars() {
-                    part.push(ch);
-                    if measure_text_px_with_spacing(
-                        &part,
-                        font_size,
-                        font_family,
-                        font_weight,
-                        is_italic,
-                        letter_spacing,
-                    ) > usable_w
-                        && part.chars().count() > 1
-                    {
-                        let popped = part.pop();
-                        lines.push(part);
-                        part = popped.map_or_else(String::new, |c| c.to_string());
-                    }
-                }
-                current_w = measure_text_px_with_spacing(
-                    &part,
+        if !current_line.is_empty() && current_w + space_w + word_w <= usable_w {
+            current_line.push(' ');
+            current_line.push_str(word);
+            current_w += space_w + word_w;
+            continue;
+        }
+        if !current_line.is_empty() {
+            if word_break == WordBreakMode::BreakAll
+                && current_w + space_w + 8 <= usable_w
+            {
+                let rem_w = usable_w.saturating_sub(current_w + space_w);
+                let (mut chunks, tail, tail_w) = split_word_to_width(
+                    word,
+                    rem_w,
+                    usable_w,
                     font_size,
                     font_family,
                     font_weight,
                     is_italic,
                     letter_spacing,
                 );
-                current_line = part;
+                if let Some(first_chunk) = chunks.first().cloned()
+                    && measure_text_px_with_spacing(
+                        &first_chunk,
+                        font_size,
+                        font_family,
+                        font_weight,
+                        is_italic,
+                        letter_spacing,
+                    ) <= rem_w
+                {
+                    current_line.push(' ');
+                    current_line.push_str(&first_chunk);
+                    lines.push(current_line);
+                    for c in chunks.drain(1..) {
+                        lines.push(c);
+                    }
+                    current_line = tail;
+                    current_w = tail_w;
+                    continue;
+                }
             }
-        } else if current_w + space_w + word_w <= usable_w {
-            current_line.push(' ');
-            current_line.push_str(word);
-            current_w += space_w + word_w;
-        } else {
             lines.push(current_line);
-            current_line = word.to_string();
+            current_line = String::new();
+        }
+
+        let should_split = match word_break {
+            WordBreakMode::Normal => word_w > usable_w && word.chars().count() >= 24,
+            WordBreakMode::BreakWord | WordBreakMode::BreakAll => word_w > usable_w,
+        };
+        if !should_split {
+            current_line.push_str(word);
             current_w = word_w;
+        } else {
+            let (chunks, tail, tail_w) = split_word_to_width(
+                word,
+                usable_w,
+                usable_w,
+                font_size,
+                font_family,
+                font_weight,
+                is_italic,
+                letter_spacing,
+            );
+            lines.extend(chunks);
+            current_line = tail;
+            current_w = tail_w;
         }
     }
 
@@ -5478,6 +5932,10 @@ fn layout_node_inner(
                 };
             }
             next_ctx.inherited_white_space = own_style.white_space.clone();
+            if own_style.word_break.is_none() {
+                own_style.word_break = ctx.inherited_word_break;
+            }
+            next_ctx.inherited_word_break = own_style.word_break;
             if own_style.text_align != "left" {
                 next_ctx.text_align = Some(own_style.text_align.clone());
             }
@@ -6185,6 +6643,16 @@ fn layout_node_inner(
 
                 placements.sort_by_key(|p| (p.row, p.col));
                 let total_rows = placements.iter().map(|p| p.row + p.row_span).max().unwrap_or(1);
+                let avail_grid_h = own_style
+                    .height
+                    .or(own_style.min_height)
+                    .map_or(0, |s| s.resolve(anchor.3).saturating_sub(pad_t + pad_b));
+                let row_min_heights = parse_grid_row_tracks(
+                    own_style.grid_template_rows.as_deref(),
+                    avail_grid_h,
+                    gap,
+                    total_rows,
+                );
                 let mut row_top_y = vec![grid_start_y; total_rows];
                 let mut row_bot_y = vec![grid_start_y; total_rows];
                 let mut multi_row_boxes: Vec<(usize, usize, usize, usize)> = Vec::new();
@@ -6193,6 +6661,9 @@ fn layout_node_inner(
                 for p in &placements {
                     if p.row > last_row {
                         for r in (last_row + 1)..=p.row {
+                            if let Some(mh) = row_min_heights[r - 1] {
+                                row_bot_y[r - 1] = row_bot_y[r - 1].max(row_top_y[r - 1] + mh);
+                            }
                             row_top_y[r] = row_top_y[r].max(row_bot_y[r - 1] + gap);
                             row_bot_y[r] = row_bot_y[r].max(row_top_y[r]);
                         }
@@ -6234,14 +6705,19 @@ fn layout_node_inner(
                         .unwrap_or(col_y);
                     let end_r = p.row + p.row_span - 1;
                     row_bot_y[end_r] = row_bot_y[end_r].max(actual_bottom);
-                    if p.row_span > 1 && before < after {
+                    if (p.row_span > 1 || row_min_heights[p.row].is_some()) && before < after {
                         multi_row_boxes.push((p.row, end_r, before, after));
                     }
                 }
 
-                for r in 1..total_rows {
-                    row_top_y[r] = row_top_y[r].max(row_bot_y[r - 1] + gap);
-                    row_bot_y[r] = row_bot_y[r].max(row_top_y[r]);
+                for r in 0..total_rows {
+                    if r > 0 {
+                        row_top_y[r] = row_top_y[r].max(row_bot_y[r - 1] + gap);
+                        row_bot_y[r] = row_bot_y[r].max(row_top_y[r]);
+                    }
+                    if let Some(mh) = row_min_heights[r] {
+                        row_bot_y[r] = row_bot_y[r].max(row_top_y[r] + mh);
+                    }
                 }
                 for (r_st, r_en, b_st, b_en) in multi_row_boxes {
                     let target_h = row_bot_y[r_en].saturating_sub(row_top_y[r_st]);
@@ -7610,7 +8086,7 @@ fn layout_node_inner(
                     vec![single_raw]
                 }
             } else {
-                wrap_text_styled_with_spacing(
+                wrap_text_with_break(
                     &formatted_text,
                     inner_wrap_w,
                     style.font_size,
@@ -7618,6 +8094,7 @@ fn layout_node_inner(
                     text_font_weight,
                     text_is_italic,
                     ls,
+                    style.word_break.unwrap_or_default(),
                 )
             };
             let line_count = lines.len();
@@ -9936,5 +10413,77 @@ mod tests {
             .find(|b| b.tag == "div" && b.bg_color.as_deref() == Some("#f8fafc") && b.width == 200)
             .expect(".oran kutusu olmali");
         assert!(oran_box.height >= 100);
+    }
+
+    #[test]
+    fn test_v053_clamp_grid_rows_word_break_ve_clip_radius() {
+        let css = concat!(
+            ".clamp-dar { width: clamp(120px, 20%, 300px); font-size: clamp(12px, 2vw, 22px); }",
+            ".clamp-genis { width: clamp(120px, 50%, 300px); }",
+            ".satirli-izgara { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 90px 1fr; height: 260px; gap: 10px; width: 400px; }",
+            ".hucre-a { background-color: #dbeafe; }",
+            ".hucre-b { background-color: #dcfce7; }",
+            ".kirilgan { width: 120px; overflow-wrap: break-word; }",
+            ".yuvarlak { width: 200px; height: 60px; border-radius: 14px; overflow: hidden; }",
+            ".tasan { height: 120px; background-color: #fee2e2; }"
+        );
+        let html = concat!(
+            "<body>",
+            "<div class=\"clamp-dar\"><p>DarClamp</p></div>",
+            "<div class=\"clamp-genis\"><p>GenisClamp</p></div>",
+            "<div class=\"satirli-izgara\">",
+            "<div class=\"hucre-a\"><p>R1</p></div>",
+            "<div><p>R1b</p></div>",
+            "<div class=\"hucre-b\"><p>R2</p></div>",
+            "<div><p>R2b</p></div>",
+            "</div>",
+            "<p class=\"kirilgan\">CokUzunBolunemezBirKelime</p>",
+            "<div class=\"yuvarlak\"><div class=\"tasan\"><p>KlipIci</p></div></div>",
+            "</body>"
+        );
+        let dom = parse_html(html);
+        let rules = parse_css(css);
+        // avail_width = 800 - 32 = 768 -> %20=153 -> clamp 153; %50=384 -> clamp 300!
+        let boxes = compute_layout(&dom, &rules, 800);
+
+        let dar = boxes.iter().find(|b| b.text == "DarClamp").unwrap();
+        assert!(dar.font_size >= 15 && dar.font_size <= 22);
+        let dar_div = SizeSpec::parse_with_ctx("clamp(120px, 20%, 300px)", 16, 800).unwrap();
+        assert_eq!(dar_div.resolve(500), 120);
+        assert_eq!(dar_div.resolve(800), 160);
+        assert_eq!(dar_div.resolve(2000), 300);
+
+        let r1 = boxes
+            .iter()
+            .find(|b| b.tag == "div" && b.bg_color.as_deref() == Some("#dbeafe"))
+            .expect(".hucre-a kutusu olmali");
+        let r2 = boxes
+            .iter()
+            .find(|b| b.tag == "div" && b.bg_color.as_deref() == Some("#dcfce7"))
+            .expect(".hucre-b kutusu olmali");
+        assert!(r1.height >= 90, "ilk satir min 90px olmali: {}", r1.height);
+        assert!(
+            r2.height >= 150,
+            "ikinci satir 1fr ile ~160px esnemeli: {}",
+            r2.height
+        );
+
+        let broken_lines: Vec<&LayoutBox> = boxes
+            .iter()
+            .filter(|b| b.tag == "p" && b.width == 120)
+            .collect();
+        assert!(
+            broken_lines.len() >= 2,
+            "overflow-wrap: break-word 120px kutuda uzun kelimeyi bolmeli: {broken_lines:?}"
+        );
+        let joined: String = broken_lines.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(joined, "CokUzunBolunemezBirKelime");
+
+        let clip_child = boxes
+            .iter()
+            .find(|b| b.text == "KlipIci")
+            .expect("yuvarlak overflow: hidden cocugu olmali");
+        assert!(clip_child.clip_rect.is_some());
+        assert_eq!(clip_child.clip_radius, 14);
     }
 }

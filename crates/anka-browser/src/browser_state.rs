@@ -199,6 +199,7 @@ struct PendingDownloadTask {
     cancel: Arc<AtomicBool>,
     bytes_received: Arc<AtomicUsize>,
     total_bytes: Arc<AtomicUsize>,
+    started_at: std::time::Instant,
     rx: Mutex<mpsc::Receiver<RawFetchResult>>,
 }
 
@@ -777,6 +778,16 @@ pub fn format_human_bytes(size: usize) -> String {
         format!("{:.1} KB", size as f64 / 1024.0)
     } else {
         format!("{:.2} MB", size as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// İndirme hızını (`KB/s` veya `MB/s`) ve biliniyorsa tahmini kalan süreyi (`~Xs`) biçimlendirir.
+pub fn format_speed_and_eta(bytes_per_sec: usize, eta_secs: Option<u64>) -> String {
+    let speed = format!("{}/sn", format_human_bytes(bytes_per_sec));
+    match eta_secs {
+        Some(secs) if secs >= 60 => format!("{speed} | ~{}dk {}sn", secs / 60, secs % 60),
+        Some(secs) => format!("{speed} | ~{secs}sn"),
+        None => speed,
     }
 }
 
@@ -1855,8 +1866,24 @@ impl BrowserState {
             cancel,
             bytes_received,
             total_bytes,
+            started_at: std::time::Instant::now(),
             rx: Mutex::new(rx),
         });
+    }
+
+    /// Etkin bir arka plan indirmesi için `(bayt_sn, kalan_saniye_opsiyonel)` hesaplar.
+    pub fn download_speed_and_eta(&self, entry_idx: usize) -> Option<(usize, Option<u64>)> {
+        let task = self
+            .pending_downloads
+            .iter()
+            .find(|t| t.entry_idx == entry_idx && !t.paused)?;
+        let elapsed = task.started_at.elapsed().as_secs_f64().max(0.05);
+        let got = task.bytes_received.load(Ordering::Relaxed);
+        let tot = task.total_bytes.load(Ordering::Relaxed);
+        let speed = (got as f64 / elapsed).round().max(0.0) as usize;
+        let eta = (tot > got && speed > 0)
+            .then(|| ((tot - got) as f64 / speed as f64).ceil() as u64);
+        Some((speed, eta))
     }
 
     /// Bekleyen veya arka planda çalışan bir indirmeyi duraklatır (`"Duraklatildi"`).
@@ -1979,12 +2006,28 @@ impl BrowserState {
                 let got = self.pending_downloads[idx]
                     .bytes_received
                     .load(Ordering::Relaxed);
+                let tot = self.pending_downloads[idx]
+                    .total_bytes
+                    .load(Ordering::Relaxed);
                 if got > 0
                     && let Some(d) = self.downloads.get_mut(entry_idx)
                     && d.status == "Indiriliyor"
                     && got > d.size_bytes
                 {
                     d.size_bytes = got;
+                    let fname = d.filename.clone();
+                    if let Some((spd, eta)) = self.download_speed_and_eta(entry_idx) {
+                        let se = format_speed_and_eta(spd, eta);
+                        if tot > 0 {
+                            let pct = ((got as u128 * 100) / (tot as u128)).min(100);
+                            self.download_notice = Some(format!("⬇ {fname}: %{pct} ({se})"));
+                        } else {
+                            self.download_notice = Some(format!(
+                                "⬇ {fname}: {} ({se})",
+                                format_human_bytes(got)
+                            ));
+                        }
+                    }
                     progress_changed = true;
                 }
                 idx += 1;
@@ -2658,13 +2701,13 @@ impl BrowserState {
         let tab_info = format!("[Sekme {}/{}]{gizli}", self.active_tab + 1, self.tabs.len());
         if self.active().loading_url.is_some() {
             return format!(
-                "{} Yukleniyor... {tab_info} — Anka Browser v0.5.2",
+                "{} Yukleniyor... {tab_info} — Anka Browser v0.5.3",
                 self.loading_spinner_frame()
             );
         }
         match &self.active().page.page_title {
-            Some(t) => format!("{t} {tab_info} — Anka Browser v0.5.2"),
-            None => format!("Anka Browser v0.5.2 {tab_info} — Telek Engine"),
+            Some(t) => format!("{t} {tab_info} — Anka Browser v0.5.3"),
+            None => format!("Anka Browser v0.5.3 {tab_info} — Telek Engine"),
         }
     }
 
@@ -3482,18 +3525,27 @@ impl BrowserState {
                             t.total_bytes.load(Ordering::Relaxed),
                         )
                     });
+                let speed_eta = self
+                    .download_speed_and_eta(orig_idx)
+                    .map(|(spd, eta)| format_speed_and_eta(spd, eta));
                 if tot > 0 {
                     let pct = ((got as u128 * 100) / (tot as u128)).min(100) as usize;
+                    let spd_suffix = speed_eta
+                        .map(|s| format!(" — {s}"))
+                        .unwrap_or_default();
                     format!(
                         "<progress value=\"{pct}\" max=\"100\"></progress>\
-                         <p>Canli Ilerleme: %{pct} ({} / {})</p>",
+                         <p>Canli Ilerleme: %{pct} ({} / {}){spd_suffix}</p>",
                         format_human_bytes(got),
                         format_human_bytes(tot)
                     )
                 } else {
+                    let spd_suffix = speed_eta
+                        .map(|s| format!(" — {s}"))
+                        .unwrap_or_default();
                     format!(
                         "<progress value=\"45\" max=\"100\"></progress>\
-                         <p>Indirilen: {} (boyut akistan okunuyor)</p>",
+                         <p>Indirilen: {} (boyut akistan okunuyor){spd_suffix}</p>",
                         format_human_bytes(got)
                     )
                 }
@@ -6224,13 +6276,27 @@ impl BrowserState {
             return self.submit_form_with_events(action, komut.is_post_form, komut.has_onsubmit);
         }
 
-        if let Some(href) = &komut.href
-            && let Some(target) = self.resolve_target_url(href)
-        {
-            return ClickAction::Navigate(target);
+        if let Some(href) = &komut.href {
+            return self.follow_href_action(href);
         }
 
         ClickAction::None
+    }
+
+    fn follow_href_action(&mut self, href: &str) -> ClickAction {
+        let Some(target) = self.resolve_target_url(href) else {
+            return ClickAction::None;
+        };
+        let prev_url = self.active().current_url.clone();
+        if self.try_jump_same_document_fragment(&target) {
+            if !prev_url.is_empty() && prev_url != target {
+                let tab = self.active_mut();
+                tab.history.push(prev_url);
+                tab.forward_history.clear();
+            }
+            return ClickAction::Redraw;
+        }
+        ClickAction::Navigate(target)
     }
 
     fn collect_form_field_pairs(&self, action: &str) -> Vec<(String, String)> {
@@ -6608,10 +6674,8 @@ impl BrowserState {
             return self.submit_form_with_events(&action, is_post, has_onsubmit);
         }
 
-        if let Some(href) = found_href
-            && let Some(target) = self.resolve_target_url(&href)
-        {
-            return ClickAction::Navigate(target);
+        if let Some(href) = found_href {
+            return self.follow_href_action(&href);
         }
 
         ClickAction::None
@@ -6962,7 +7026,7 @@ mod tests {
             state
                 .display_list()
                 .iter()
-                .any(|b| b.text.contains("Anka JS v0.5.2 baslatildi"))
+                .any(|b| b.text.contains("Anka JS v0.5.3 baslatildi"))
         );
 
         // view-source: sayfanin ham HTML kaynağını satır numaralarıyla göstermeli:
@@ -7502,15 +7566,15 @@ mod tests {
     #[test]
     fn test_v041_ozellik_vitrin_ve_svg_hover_kontrol() {
         let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 900);
-        assert!(state.window_title().contains("Anka Browser v0.5.2"));
+        assert!(state.window_title().contains("Anka Browser v0.5.3"));
 
         // `fetch("http://anka.local/durum-json")` + `res.json()` + `forEach` calismis olmali:
         assert!(state.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.5.2") && c.text.contains("CSS Tablo+SVG Path")
+            c.text.contains("Telek v0.5.3") && c.text.contains("CSS Tablo+SVG Path")
         }));
 
         // `[data-rol="rozet"]`, gradient, monospace ve `<svg>` bulunmali:
-        assert!(state.display_list().iter().any(|c| c.text == "v0.5.2"));
+        assert!(state.display_list().iter().any(|c| c.text == "v0.5.3"));
         assert!(state.display_list().iter().any(|c| c.bg_gradient.is_some()));
         assert!(
             state
@@ -8153,7 +8217,7 @@ mod tests {
         assert_eq!(st_reloaded.tab_favicon_badge(0), "⌂");
         assert!(st_reloaded.site_info_summary().contains("Tema: Koyu"));
         assert!(st_reloaded.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.5.2 (HTTP 200)")
+            c.text.contains("Telek v0.5.3 (HTTP 200)")
         }));
 
         st.navigate("http://anka.local/ayarlar-sifirla", true);
@@ -9547,5 +9611,71 @@ mod tests {
         assert_eq!(rust_bm.folder, "Gelisme");
         assert_eq!(bm_state.import_bookmarks_html(netscape_html), 0);
         let _ = std::fs::remove_file(&bm_tmp);
+    }
+
+    #[test]
+    fn test_v053_dogrudan_fragment_tiklama_ve_indirme_hiz_eta() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. `#v053-vitrin` bağlantısına tıklama `click_at` içinden ağ isteksiz `ClickAction::Redraw` dönmeli:
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let req_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let req_srv = std::sync::Arc::clone(&req_count);
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                req_srv.fetch_add(1, Ordering::SeqCst);
+                let body = concat!(
+                    "<html><head><title>Tikla Anchor</title></head><body>",
+                    "<a href=\"#hedef-kart\">Hedefe Atla</a>",
+                    "<div style=\"height: 750px;\"><p>Bosluk</p></div>",
+                    "<section id=\"hedef-kart\"><h2>Varis Bolumu</h2></section>",
+                    "<div style=\"height: 950px; background-color: #f8fafc;\"><p>Alt</p></div>",
+                    "</body></html>"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/uzun");
+        let mut st = BrowserState::new(&url, 900);
+        assert_eq!(req_count.load(Ordering::SeqCst), 1);
+        let anchor_link = st
+            .display_list()
+            .iter()
+            .find(|c| c.href.as_deref() == Some("#hedef-kart"))
+            .cloned()
+            .expect("#hedef-kart linki bulunmali");
+
+        let act = st.click_at(anchor_link.x as i32 + 12, anchor_link.y as i32 + 6);
+        assert_eq!(act, ClickAction::Redraw);
+        assert_eq!(req_count.load(Ordering::SeqCst), 1, "ag istegi atilmamali");
+        assert!(
+            st.active().scroll_y > 500,
+            "scroll_y={} content_h={} anchors={:?}",
+            st.active().scroll_y,
+            st.content_height(),
+            st.active().page.anchors
+        );
+        assert_eq!(st.current_url(), format!("{url}#hedef-kart"));
+        assert_eq!(st.active().history, vec![url.clone()]);
+        srv.join().unwrap();
+
+        // 2. İndirme hızı ve ETA biçimlendirici doğrulama:
+        assert_eq!(format_speed_and_eta(2048, Some(12)), "2.0 KB/sn | ~12sn");
+        assert_eq!(
+            format_speed_and_eta(2 * 1024 * 1024, Some(95)),
+            "2.00 MB/sn | ~1dk 35sn"
+        );
+        assert_eq!(format_speed_and_eta(512, None), "512 B/sn");
     }
 }

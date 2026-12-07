@@ -7,6 +7,63 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anka_url::Url;
 
+/// Çerezlerin siteler arası (`SameSite`) gönderim politikası.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SameSite {
+    Strict,
+    #[default]
+    Lax,
+    None,
+}
+
+impl SameSite {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "Strict",
+            Self::Lax => "Lax",
+            Self::None => "None",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "strict" => Some(Self::Strict),
+            "lax" => Some(Self::Lax),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// İki host adının aynı kaydedilebilir siteye (eTLD+1 benzeri) ait olup olmadığını kontrol eder.
+pub fn is_same_site(host_a: &str, host_b: &str) -> bool {
+    fn site_key(raw: &str) -> String {
+        let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            return String::new();
+        }
+        // IPv4 veya köşeli IPv6 adresleri tam eşleşme ister
+        if host.starts_with('[') || host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return host;
+        }
+        let parts: Vec<&str> = host.split('.').collect();
+        if parts.len() <= 2 {
+            return host;
+        }
+        let sld = parts[parts.len() - 2];
+        let keep = if matches!(sld, "co" | "com" | "org" | "net" | "edu" | "gov" | "ac") {
+            3
+        } else {
+            2
+        };
+        parts[parts.len().saturating_sub(keep)..].join(".")
+    }
+
+    let a = site_key(host_a);
+    let b = site_key(host_b);
+    !a.is_empty() && a == b
+}
+
 /// Tek bir HTTP çerez kaydı:
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cookie {
@@ -16,6 +73,7 @@ pub struct Cookie {
     pub path: String,
     pub secure: bool,
     pub http_only: bool,
+    pub same_site: SameSite,
     /// `Max-Age` veya `Expires` varsa Unix zaman damgası (saniye); `None` ise oturum çerezidir.
     pub expires_epoch: Option<u64>,
 }
@@ -143,6 +201,8 @@ impl CookieJar {
         let mut path = "/".to_string();
         let mut secure = false;
         let mut http_only = false;
+        let mut same_site = SameSite::Lax;
+        let mut explicit_none = false;
         let mut expired = false;
         let mut max_age_seen = false;
         let mut expires_epoch: Option<u64> = None;
@@ -168,6 +228,12 @@ impl CookieJar {
                     }
                     "path" if val_t.starts_with('/') => {
                         path = val_t.to_string();
+                    }
+                    "samesite" => {
+                        if let Some(ss) = SameSite::parse(val_t) {
+                            same_site = ss;
+                            explicit_none = ss == SameSite::None;
+                        }
                     }
                     "max-age" => {
                         if let Ok(sec) = val_t.parse::<i64>() {
@@ -199,6 +265,11 @@ impl CookieJar {
             }
         }
 
+        // RFC 6265bis: `SameSite=None` çerezler `Secure` özniteliği olmadan kabul edilmez.
+        if explicit_none && !secure {
+            return;
+        }
+
         self.cookies
             .retain(|c| !(c.domain == domain && c.path == path && c.name == name));
 
@@ -210,6 +281,7 @@ impl CookieJar {
                 path,
                 secure,
                 http_only,
+                same_site,
                 expires_epoch,
             });
         }
@@ -231,14 +303,27 @@ impl CookieJar {
         }
     }
 
-    /// Hedef `Url` için geçerli çerezleri toplayıp `"isim1=deger1; isim2=deger2"` döndürür.
-    pub fn cookie_header_for(&self, url: &Url) -> Option<String> {
+    /// Hedef `Url` ve bağlam (`initiator_host`, üst düzey gezinme, HTTP metodu) için `SameSite` kurallarına
+    /// uygun çerezleri toplayıp `"isim1=deger1; isim2=deger2"` döndürür.
+    pub fn cookie_header_for_context(
+        &self,
+        url: &Url,
+        initiator_host: Option<&str>,
+        is_top_level_nav: bool,
+        method: &str,
+    ) -> Option<String> {
         if url.scheme == "file" {
             return None;
         }
         let host = url.host.trim().to_lowercase();
         let is_https = url.scheme == "https" || host == "anka.local";
         let now = now_epoch_secs();
+        let same_site_req = match initiator_host {
+            None => true,
+            Some(ini) => is_same_site(&host, ini),
+        };
+        let is_safe_nav = is_top_level_nav
+            && (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"));
 
         let mut matched: Vec<String> = Vec::new();
         for c in &self.cookies {
@@ -246,7 +331,16 @@ impl CookieJar {
             let domain_ok = host == c.domain || host.ends_with(&format!(".{}", c.domain));
             let path_ok = url.path.starts_with(&c.path);
             let secure_ok = !c.secure || is_https;
-            if not_expired && domain_ok && path_ok && secure_ok {
+            let same_site_ok = if same_site_req {
+                true
+            } else {
+                match c.same_site {
+                    SameSite::Strict => false,
+                    SameSite::Lax => is_safe_nav,
+                    SameSite::None => true,
+                }
+            };
+            if not_expired && domain_ok && path_ok && secure_ok && same_site_ok {
                 matched.push(format!("{}={}", c.name, c.value));
             }
         }
@@ -256,6 +350,11 @@ impl CookieJar {
         } else {
             Some(matched.join("; "))
         }
+    }
+
+    /// Hedef `Url` için üst düzey aynı site varsayımıyla geçerli çerezleri döndürür.
+    pub fn cookie_header_for(&self, url: &Url) -> Option<String> {
+        self.cookie_header_for_context(url, None, true, "GET")
     }
 
     /// Kalıcı (süresi henüz dolmamış `expires_epoch` taşıyan) çerezleri TSV metnine çevirir.
@@ -268,14 +367,15 @@ impl CookieJar {
                 && exp > now
             {
                 out.push_str(&format!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                     sanitize(&c.domain),
                     sanitize(&c.path),
                     sanitize(&c.name),
                     sanitize(&c.value),
                     u8::from(c.secure),
                     u8::from(c.http_only),
-                    exp
+                    exp,
+                    c.same_site.as_str(),
                 ));
             }
         }
@@ -292,7 +392,7 @@ impl CookieJar {
                 continue;
             }
             let p: Vec<&str> = trimmed.split('\t').collect();
-            if p.len() != 7 {
+            if p.len() != 7 && p.len() < 8 {
                 continue;
             }
             let Ok(exp) = p[6].parse::<u64>() else {
@@ -301,6 +401,10 @@ impl CookieJar {
             if exp <= now || p[0].is_empty() || p[2].is_empty() {
                 continue;
             }
+            let same_site = p
+                .get(7)
+                .and_then(|s| SameSite::parse(s))
+                .unwrap_or(SameSite::Lax);
             cookies.push(Cookie {
                 domain: p[0].to_string(),
                 path: p[1].to_string(),
@@ -308,6 +412,7 @@ impl CookieJar {
                 value: p[3].to_string(),
                 secure: p[4] == "1",
                 http_only: p[5] == "1",
+                same_site,
                 expires_epoch: Some(exp),
             });
         }
@@ -406,5 +511,63 @@ mod tests {
             restored.cookie_header_for(&url).as_deref(),
             Some("tema=koyu; token=7gun")
         );
+    }
+
+    #[test]
+    fn test_samesite_politikasi_ve_eski_tsv_uyumu() {
+        let mut jar = CookieJar::new();
+        let bank = Url::parse("https://app.bank.example.com/hesap").unwrap();
+
+        jar.store_header_line(&bank, "strict_id=s1; Path=/; SameSite=Strict; Max-Age=3600");
+        jar.store_header_line(&bank, "lax_id=l1; Path=/; SameSite=Lax; Max-Age=3600");
+        jar.store_header_line(
+            &bank,
+            "none_id=n1; Path=/; SameSite=None; Secure; Max-Age=3600",
+        );
+        // Secure olmadan SameSite=None reddedilmeli:
+        jar.store_header_line(&bank, "bad_none=x; Path=/; SameSite=None; Max-Age=3600");
+        assert_eq!(jar.count(), 3);
+
+        // Aynı site (`portal.bank.example.com`) her üç çerezi de alır:
+        assert_eq!(
+            jar.cookie_header_for_context(&bank, Some("portal.bank.example.com"), false, "POST")
+                .as_deref(),
+            Some("strict_id=s1; lax_id=l1; none_id=n1")
+        );
+
+        // Siteler arası üst düzey GET gezinmede Strict hariç Lax+None gider:
+        assert_eq!(
+            jar.cookie_header_for_context(&bank, Some("evil.org"), true, "GET")
+                .as_deref(),
+            Some("lax_id=l1; none_id=n1")
+        );
+
+        // Siteler arası POST veya alt kaynak (img/fetch) isteğinde yalnızca SameSite=None gider:
+        assert_eq!(
+            jar.cookie_header_for_context(&bank, Some("evil.org"), true, "POST")
+                .as_deref(),
+            Some("none_id=n1")
+        );
+        assert_eq!(
+            jar.cookie_header_for_context(&bank, Some("evil.org"), false, "GET")
+                .as_deref(),
+            Some("none_id=n1")
+        );
+
+        // TSV serileştirme/geri yükleme SameSite değerlerini korumalı:
+        let tsv = jar.serialize_tsv();
+        assert!(tsv.contains("\tStrict\n"));
+        assert!(tsv.contains("\tLax\n"));
+        assert!(tsv.contains("\tNone\n"));
+        let restored = CookieJar::deserialize_tsv(&tsv);
+        assert_eq!(restored.count(), 3);
+        assert_eq!(restored.all()[0].same_site, SameSite::Strict);
+        assert_eq!(restored.all()[2].same_site, SameSite::None);
+
+        // 7 sütunlu eski `cookies.tsv` satırı varsayılan `Lax` olarak yüklenmeli:
+        let legacy = "anka.local\t/\toturum\t42\t0\t1\t4102444800\n";
+        let leg_jar = CookieJar::deserialize_tsv(legacy);
+        assert_eq!(leg_jar.count(), 1);
+        assert_eq!(leg_jar.all()[0].same_site, SameSite::Lax);
     }
 }
