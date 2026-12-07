@@ -3,9 +3,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Bir önceki modülde yazdığımız Url paketini buraya çağırıyoruz.
 // Böylece anka-net, anka-url'in parçaladığı adresleri anlayabilir.
@@ -382,7 +383,7 @@ pub(crate) fn build_http_request_with_conn(
         None => url.path.clone(),
     };
     let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.5.1 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.5.2 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
         method, request_path, url.host
     );
     if accept_gzip {
@@ -854,12 +855,76 @@ pub struct CachedEntry {
     pub response: HttpResponse,
 }
 
-/// Tarayıcı sekmesi/işçisi için bellek içi HTTP önbelleği (`max-age` + `stale-while-revalidate` + `304`).
+const MAX_DISK_CACHE_ENTRIES: usize = 64;
+const MAX_DISK_BODY_BYTES: usize = 512 * 1024;
+
+fn hex_encode_net(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode_net(raw: &str) -> Option<Vec<u8>> {
+    if !raw.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = match pair[0] {
+            b'0'..=b'9' => pair[0] - b'0',
+            b'a'..=b'f' => pair[0] - b'a' + 10,
+            b'A'..=b'F' => pair[0] - b'A' + 10,
+            _ => return None,
+        };
+        let lo = match pair[1] {
+            b'0'..=b'9' => pair[1] - b'0',
+            b'a'..=b'f' => pair[1] - b'a' + 10,
+            b'A'..=b'F' => pair[1] - b'A' + 10,
+            _ => return None,
+        };
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn epoch_secs_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// İşletim sistemine göre kalıcı disk HTTP önbellek dosyasının (`http_cache.tsv`) yolunu döndürür.
+pub fn default_http_cache_path() -> Option<PathBuf> {
+    if let Ok(appdata) = std::env::var("APPDATA")
+        && !appdata.trim().is_empty()
+    {
+        return Some(PathBuf::from(appdata).join("anka-browser").join("http_cache.tsv"));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return Some(
+            PathBuf::from(home)
+                .join(".config")
+                .join("anka-browser")
+                .join("http_cache.tsv"),
+        );
+    }
+    None
+}
+
+/// Tarayıcı sekmesi/işçisi için bellek içi + opsiyonel kalıcı disk HTTP önbelleği (`max-age` + `stale-while-revalidate` + `304`).
 #[derive(Debug, Default, Clone)]
 pub struct HttpCache {
     entries: std::collections::HashMap<String, CachedEntry>,
     swr_updates: Arc<Mutex<HashMap<String, CachedEntry>>>,
     swr_inflight: Arc<Mutex<HashSet<String>>>,
+    disk_path: Option<PathBuf>,
     pub hits: u64,
     pub misses: u64,
 }
@@ -869,6 +934,125 @@ impl HttpCache {
         Self::default()
     }
 
+    /// Disk tabanlı kalıcı HTTP önbelleği (`http_cache.tsv`) yükler veya oluşturur.
+    pub fn with_disk_path(path: PathBuf) -> Self {
+        let mut cache = Self {
+            disk_path: Some(path),
+            ..Self::default()
+        };
+        cache.load_from_disk();
+        cache
+    }
+
+    fn load_from_disk(&mut self) {
+        let Some(path) = &self.disk_path else { return };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let now_inst = Instant::now();
+        let now_epoch = epoch_secs_now();
+        for line in raw.lines() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 8 {
+                continue;
+            }
+            let url = cols[0].trim();
+            if url.is_empty() || url.contains('\t') {
+                continue;
+            }
+            let Ok(status_code) = cols[1].parse::<u16>() else {
+                continue;
+            };
+            let exp_epoch = cols[2].parse::<u64>().unwrap_or(0);
+            let stale_epoch = cols[3].parse::<u64>().unwrap_or(0);
+            let etag = hex_decode_net(cols[4])
+                .and_then(|b| String::from_utf8(b).ok())
+                .filter(|s| !s.is_empty());
+            let last_modified = hex_decode_net(cols[5])
+                .and_then(|b| String::from_utf8(b).ok())
+                .filter(|s| !s.is_empty());
+            let hdr_raw = hex_decode_net(cols[6])
+                .and_then(|b| String::from_utf8(b).ok())
+                .unwrap_or_default();
+            let Some(raw_body) = hex_decode_net(cols[7]) else {
+                continue;
+            };
+            let mut headers = Vec::new();
+            for hline in hdr_raw.lines() {
+                if let Some((kh, vh)) = hline.split_once(':') {
+                    headers.push((kh.trim().to_string(), vh.trim().to_string()));
+                }
+            }
+            let expires_at = (exp_epoch > now_epoch)
+                .then(|| now_inst + Duration::from_secs(exp_epoch - now_epoch));
+            let stale_until = (stale_epoch > now_epoch)
+                .then(|| now_inst + Duration::from_secs(stale_epoch - now_epoch));
+            let body = String::from_utf8_lossy(&raw_body).into_owned();
+            self.entries.insert(
+                url.to_string(),
+                CachedEntry {
+                    etag,
+                    last_modified,
+                    expires_at,
+                    stale_until,
+                    response: HttpResponse {
+                        status_code,
+                        headers,
+                        body,
+                        raw_body,
+                    },
+                },
+            );
+            if self.entries.len() >= MAX_DISK_CACHE_ENTRIES {
+                break;
+            }
+        }
+    }
+
+    fn persist_to_disk(&self) {
+        let Some(path) = &self.disk_path else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let now_inst = Instant::now();
+        let now_epoch = epoch_secs_now();
+        let mut out = String::new();
+        let mut written = 0usize;
+        for (url, entry) in &self.entries {
+            if written >= MAX_DISK_CACHE_ENTRIES {
+                break;
+            }
+            if entry.response.raw_body.len() > MAX_DISK_BODY_BYTES {
+                continue;
+            }
+            let exp_epoch = entry
+                .expires_at
+                .and_then(|e| e.checked_duration_since(now_inst))
+                .map_or(0, |d| now_epoch + d.as_secs());
+            let stale_epoch = entry
+                .stale_until
+                .and_then(|s| s.checked_duration_since(now_inst))
+                .map_or(0, |d| now_epoch + d.as_secs());
+            let etag_hex = hex_encode_net(entry.etag.as_deref().unwrap_or("").as_bytes());
+            let lm_hex = hex_encode_net(entry.last_modified.as_deref().unwrap_or("").as_bytes());
+            let mut hdr_buf = String::new();
+            for (k, v) in &entry.response.headers {
+                if !k.contains('\n') && !v.contains('\n') {
+                    hdr_buf.push_str(&format!("{k}: {v}\n"));
+                }
+            }
+            let hdr_hex = hex_encode_net(hdr_buf.as_bytes());
+            let body_hex = hex_encode_net(&entry.response.raw_body);
+            let clean_url = url.replace(['\t', '\r', '\n'], "");
+            out.push_str(&format!(
+                "{clean_url}\t{}\t{exp_epoch}\t{stale_epoch}\t{etag_hex}\t{lm_hex}\t{hdr_hex}\t{body_hex}\n",
+                entry.response.status_code
+            ));
+            written += 1;
+        }
+        let _ = std::fs::write(path, out);
+    }
+
     fn drain_swr_updates(&mut self) {
         let pending: Vec<(String, CachedEntry)> = {
             let Ok(mut guard) = self.swr_updates.lock() else {
@@ -876,8 +1060,13 @@ impl HttpCache {
             };
             guard.drain().collect()
         };
+        let mut changed = false;
         for (k, entry) in pending {
             self.entries.insert(k, entry);
+            changed = true;
+        }
+        if changed {
+            self.persist_to_disk();
         }
     }
 
@@ -1037,6 +1226,7 @@ impl HttpCache {
             if no_store {
                 self.entries.remove(url);
                 self.misses += 1;
+                self.persist_to_disk();
                 return (response, false);
             }
             let updated = Self::build_cached_entry(
@@ -1048,12 +1238,16 @@ impl HttpCache {
             );
             *cached = updated;
             self.hits += 1;
-            return (cached.response.clone(), true);
+            let resp_out = cached.response.clone();
+            self.persist_to_disk();
+            return (resp_out, true);
         }
 
         self.misses += 1;
         if no_store {
-            self.entries.remove(url);
+            if self.entries.remove(url).is_some() {
+                self.persist_to_disk();
+            }
             return (response, false);
         }
 
@@ -1067,6 +1261,7 @@ impl HttpCache {
                 || entry.stale_until.is_some()
             {
                 self.entries.insert(url.to_string(), entry);
+                self.persist_to_disk();
             }
         }
         (response, false)
@@ -1089,6 +1284,7 @@ impl HttpCache {
         if let Ok(mut guard) = self.swr_updates.lock() {
             guard.clear();
         }
+        self.persist_to_disk();
     }
 }
 
@@ -1786,5 +1982,78 @@ mod tests {
             _ => panic!("Cancel bayragi ile Paused donmeliydi"),
         }
         rng_srv.join().unwrap();
+    }
+
+    #[test]
+    fn test_v052_kalici_disk_http_onbellek() {
+        use std::net::TcpListener;
+        let dir = std::env::temp_dir().join(format!("anka_disk_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache_file = dir.join("http_cache.tsv");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = std::sync::Arc::clone(&hits);
+        let srv = std::thread::spawn(move || {
+            for step in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                if step == 0 {
+                    let body = "body { color: #2563eb; }";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"css-v1\"\r\nCache-Control: max-age=120\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else {
+                    assert!(req.contains("If-None-Match: \"etag-only\""));
+                    let resp = "HTTP/1.1 304 Not Modified\r\nETag: \"etag-only\"\r\nConnection: close\r\n\r\n";
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let fresh_url = Url::parse(&format!("http://127.0.0.1:{port}/style.css")).unwrap();
+        let etag_url = format!("http://127.0.0.1:{port}/etag.txt");
+        {
+            let mut c1 = HttpCache::with_disk_path(cache_file.clone());
+            let (r1, hit1) =
+                fetch_with_cache(&mut c1, &fresh_url, "GET", None, None, None, false).unwrap();
+            assert!(!hit1);
+            assert!(r1.body.contains("#2563eb"));
+
+            c1.resolve_or_store(
+                &etag_url,
+                "GET",
+                HttpResponse {
+                    status_code: 200,
+                    headers: vec![("ETag".to_string(), "\"etag-only\"".to_string())],
+                    body: "EtagGovde".to_string(),
+                    raw_body: b"EtagGovde".to_vec(),
+                },
+            );
+        }
+
+        // Yeniden açılan HttpCache hem 0-RTT max-age kaydını hem ETag kaydını diskten okumalı:
+        let mut c2 = HttpCache::with_disk_path(cache_file.clone());
+        let (r2, hit2) =
+            fetch_with_cache(&mut c2, &fresh_url, "GET", None, None, None, false).unwrap();
+        assert!(hit2, "max-age kaydi diskten 0-RTT donmeli");
+        assert!(r2.body.contains("#2563eb"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let etag_parsed = Url::parse(&etag_url).unwrap();
+        let (r3, hit3) =
+            fetch_with_cache(&mut c2, &etag_parsed, "GET", None, None, None, false).unwrap();
+        assert!(hit3, "304 Not Modified diskteki govdeyi donmeli");
+        assert_eq!(r3.body, "EtagGovde");
+
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

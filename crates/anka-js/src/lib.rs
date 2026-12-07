@@ -162,6 +162,7 @@ enum Token {
     RBracket,
     Colon,
     Dot,
+    DotDotDot,
     Comma,
     Semicolon,
 }
@@ -543,8 +544,13 @@ fn tokenize(src: &str) -> Vec<Token> {
                 }
             }
             '.' => {
-                tokens.push(Token::Dot);
-                i += 1;
+                if i + 2 < len && chars[i + 1] == '.' && chars[i + 2] == '.' {
+                    tokens.push(Token::DotDotDot);
+                    i += 3;
+                } else {
+                    tokens.push(Token::Dot);
+                    i += 1;
+                }
             }
             ',' => {
                 tokens.push(Token::Comma);
@@ -666,6 +672,14 @@ pub struct JsRuntime {
     /// Yakalanmayan son JS çalışma hatası mesajı (`DevTools` konsol denetimi için)
     pub last_error: Option<String>,
     pending_throw: Option<JsValue>,
+    /// Etkin sayfa adresi (`location` / `history.pushState` / göreceli yol çözümleme için)
+    pub page_url: String,
+    /// `history.pushState` / `replaceState` / `location.hash` ile talep edilen yeni URL
+    pub pending_history_url: Option<String>,
+    /// `window.scrollTo` ile talep edilen dikey kaydırma konumu
+    pub pending_scroll_y: Option<i32>,
+    /// `el.scrollIntoView()` veya `location.hash` ile talep edilen hedef öğe kimliği
+    pub pending_scroll_target: Option<String>,
 }
 
 impl JsRuntime {
@@ -951,12 +965,7 @@ impl JsRuntime {
     ) -> (JsValue, JsValue) {
         if func.is_async {
             let ret_pid = self.alloc_promise();
-            let mut param_bindings: Vec<(String, JsValue)> = func
-                .params
-                .iter()
-                .enumerate()
-                .map(|(idx, p)| (p.clone(), args.get(idx).cloned().unwrap_or(JsValue::Undefined)))
-                .collect();
+            let mut param_bindings = resolve_fn_param_values(&func.params, &args);
             param_bindings.push(("this".to_string(), this_obj.clone()));
             param_bindings.push(("__super_class".to_string(), JsValue::Str(class_name.to_string())));
             self.run_async_with_params(ret_pid, func.body.clone(), param_bindings, Vec::new(), dom, steps);
@@ -967,26 +976,12 @@ impl JsRuntime {
         let prev_super = self
             .variables
             .insert("__super_class".to_string(), JsValue::Str(class_name.to_string()));
-        let mut saved = Vec::new();
-        for (idx, param) in func.params.iter().enumerate() {
-            saved.push((param.clone(), self.variables.get(param).cloned()));
-            let arg_val = args.get(idx).cloned().unwrap_or(JsValue::Undefined);
-            self.variables.insert(param.clone(), arg_val);
-        }
+        let saved = self.bind_fn_params_with_save(&func.params, &args);
 
         let mut body_flow = self.exec_block_flow(&func.body, dom, steps);
         this_obj = self.variables.get("this").cloned().unwrap_or(this_obj);
 
-        for (param, old_val) in saved {
-            match old_val {
-                Some(v) => {
-                    self.variables.insert(param, v);
-                }
-                None => {
-                    self.variables.remove(&param);
-                }
-            }
-        }
+        self.restore_saved_vars(saved);
         match prev_this {
             Some(v) => {
                 self.variables.insert("this".to_string(), v);
@@ -1013,6 +1008,33 @@ impl JsRuntime {
             LoopFlow::Break | LoopFlow::Continue => JsValue::Undefined,
         };
         (ret, this_obj)
+    }
+
+    fn bind_fn_params_with_save(
+        &mut self,
+        params: &[String],
+        args: &[JsValue],
+    ) -> Vec<(String, Option<JsValue>)> {
+        let resolved = resolve_fn_param_values(params, args);
+        let mut saved = Vec::with_capacity(resolved.len());
+        for (name, val) in resolved {
+            saved.push((name.clone(), self.variables.get(&name).cloned()));
+            self.variables.insert(name, val);
+        }
+        saved
+    }
+
+    fn restore_saved_vars(&mut self, saved: Vec<(String, Option<JsValue>)>) {
+        for (param, old_val) in saved {
+            match old_val {
+                Some(v) => {
+                    self.variables.insert(param, v);
+                }
+                None => {
+                    self.variables.remove(&param);
+                }
+            }
+        }
     }
 
     fn instantiate_class(
@@ -1053,32 +1075,13 @@ impl JsRuntime {
         };
         if func.is_async {
             let ret_pid = self.alloc_promise();
-            let param_bindings: Vec<(String, JsValue)> = func
-                .params
-                .iter()
-                .enumerate()
-                .map(|(idx, p)| (p.clone(), args.get(idx).cloned().unwrap_or(JsValue::Undefined)))
-                .collect();
+            let param_bindings = resolve_fn_param_values(&func.params, &args);
             self.run_async_with_params(ret_pid, func.body, param_bindings, Vec::new(), dom, steps);
             return JsValue::Promise(ret_pid);
         }
-        let mut saved = Vec::new();
-        for (idx, param) in func.params.iter().enumerate() {
-            saved.push((param.clone(), self.variables.get(param).cloned()));
-            let arg_val = args.get(idx).cloned().unwrap_or(JsValue::Undefined);
-            self.variables.insert(param.clone(), arg_val);
-        }
+        let saved = self.bind_fn_params_with_save(&func.params, &args);
         let mut body_flow = self.exec_block_flow(&func.body, dom, steps);
-        for (param, old_val) in saved {
-            match old_val {
-                Some(v) => {
-                    self.variables.insert(param, v);
-                }
-                None => {
-                    self.variables.remove(&param);
-                }
-            }
-        }
+        self.restore_saved_vars(saved);
         match &mut body_flow {
             LoopFlow::Throw(err) => {
                 self.pending_throw = Some(err.clone());
@@ -1819,32 +1822,7 @@ impl JsRuntime {
                         }
                         if matches!(&n.node_type, NodeType::Element(t) if t.eq_ignore_ascii_case("select"))
                         {
-                            fn read_sel(node: &DomNode) -> Option<String> {
-                                if let NodeType::Element(t) = &node.node_type
-                                    && t.eq_ignore_ascii_case("option")
-                                    && node.get_attribute("selected").is_some()
-                                {
-                                    return Some(
-                                        node.get_attribute("value")
-                                            .map(str::to_string)
-                                            .unwrap_or_else(|| node.get_text().trim().to_string()),
-                                    );
-                                }
-                                node.children.iter().find_map(read_sel)
-                            }
-                            fn read_first(node: &DomNode) -> Option<String> {
-                                if let NodeType::Element(t) = &node.node_type
-                                    && t.eq_ignore_ascii_case("option")
-                                {
-                                    return Some(
-                                        node.get_attribute("value")
-                                            .map(str::to_string)
-                                            .unwrap_or_else(|| node.get_text().trim().to_string()),
-                                    );
-                                }
-                                node.children.iter().find_map(read_first)
-                            }
-                            return read_sel(n).or_else(|| read_first(n)).unwrap_or_default();
+                            return read_select_value(n);
                         }
                         n.get_attribute("value")
                             .map(str::to_string)
@@ -1923,11 +1901,10 @@ impl JsRuntime {
                     pos += 1;
                 }
 
-                // 1. `let x = ...;` / `const x = ...;` / `var x = ...;`
+                // 1. `let x = ...;` / `const { a, b } = ...;` / `var [x, y] = ...;`
                 Token::Let | Token::Const | Token::Var => {
                     pos += 1;
-                    if let Some(Token::Ident(name)) = tokens.get(pos).cloned() {
-                        pos += 1;
+                    while let Some(pat) = parse_binding_pattern(tokens, &mut pos) {
                         let val = if matches!(tokens.get(pos), Some(Token::Eq)) {
                             pos += 1;
                             self.eval_expr(tokens, &mut pos, dom, steps)
@@ -1937,8 +1914,16 @@ impl JsRuntime {
                         if let Some(err) = self.pending_throw.take() {
                             return LoopFlow::Throw(err);
                         }
-                        self.variables.insert(name, val.clone());
+                        self.bind_pattern(&pat, val.clone(), dom, steps);
+                        if let Some(err) = self.pending_throw.take() {
+                            return LoopFlow::Throw(err);
+                        }
                         last_val = val;
+                        if matches!(tokens.get(pos), Some(Token::Comma)) {
+                            pos += 1;
+                        } else {
+                            break;
+                        }
                     }
                     if matches!(tokens.get(pos), Some(Token::Semicolon)) {
                         pos += 1;
@@ -1981,26 +1966,13 @@ impl JsRuntime {
                                 continue;
                             };
                             mpos += 1;
-                            let mut params = Vec::new();
-                            if matches!(cls_body.get(mpos), Some(Token::LParen)) {
-                                mpos += 1;
-                                while mpos < cls_body.len()
-                                    && !matches!(cls_body[mpos], Token::RParen)
-                                {
-                                    if let Token::Ident(p) = &cls_body[mpos] {
-                                        params.push(p.clone());
-                                    }
-                                    mpos += 1;
-                                }
-                                if matches!(cls_body.get(mpos), Some(Token::RParen)) {
-                                    mpos += 1;
-                                }
-                            }
+                            let (params, mut full_body) =
+                                parse_fn_params_with_prelude(&cls_body, &mut mpos);
                             if matches!(cls_body.get(mpos), Some(Token::LBrace)) {
-                                let mbody = extract_brace_block(&cls_body, &mut mpos);
+                                full_body.extend(extract_brace_block(&cls_body, &mut mpos));
                                 let jfn = JsFunction {
                                     params,
-                                    body: mbody,
+                                    body: full_body,
                                     is_async,
                                 };
                                 if mname == "constructor" {
@@ -2026,26 +1998,14 @@ impl JsRuntime {
                     pos += 2;
                     if let Some(Token::Ident(fn_name)) = tokens.get(pos).cloned() {
                         pos += 1;
-                        let mut params = Vec::new();
-                        if matches!(tokens.get(pos), Some(Token::LParen)) {
-                            pos += 1;
-                            while pos < tokens.len() && !matches!(tokens[pos], Token::RParen) {
-                                if let Token::Ident(p) = &tokens[pos] {
-                                    params.push(p.clone());
-                                }
-                                pos += 1;
-                            }
-                            if matches!(tokens.get(pos), Some(Token::RParen)) {
-                                pos += 1;
-                            }
-                        }
+                        let (params, mut full_body) = parse_fn_params_with_prelude(tokens, &mut pos);
                         if matches!(tokens.get(pos), Some(Token::LBrace)) {
-                            let body = extract_brace_block(tokens, &mut pos);
+                            full_body.extend(extract_brace_block(tokens, &mut pos));
                             self.functions.insert(
                                 fn_name,
                                 JsFunction {
                                     params,
-                                    body,
+                                    body: full_body,
                                     is_async: true,
                                 },
                             );
@@ -2056,26 +2016,14 @@ impl JsRuntime {
                     pos += 1;
                     if let Some(Token::Ident(fn_name)) = tokens.get(pos).cloned() {
                         pos += 1;
-                        let mut params = Vec::new();
-                        if matches!(tokens.get(pos), Some(Token::LParen)) {
-                            pos += 1;
-                            while pos < tokens.len() && !matches!(tokens[pos], Token::RParen) {
-                                if let Token::Ident(p) = &tokens[pos] {
-                                    params.push(p.clone());
-                                }
-                                pos += 1;
-                            }
-                            if matches!(tokens.get(pos), Some(Token::RParen)) {
-                                pos += 1;
-                            }
-                        }
+                        let (params, mut full_body) = parse_fn_params_with_prelude(tokens, &mut pos);
                         if matches!(tokens.get(pos), Some(Token::LBrace)) {
-                            let body = extract_brace_block(tokens, &mut pos);
+                            full_body.extend(extract_brace_block(tokens, &mut pos));
                             self.functions.insert(
                                 fn_name,
                                 JsFunction {
                                     params,
-                                    body,
+                                    body: full_body,
                                     is_async: false,
                                 },
                             );
@@ -2154,39 +2102,75 @@ impl JsRuntime {
                     }
                 }
 
-                // 3.6. `for (baslangic; kosul; artis) { ... }`
+                // 3.6. `for (baslangic; kosul; artis) { ... }`, `for (x of iter) { ... }`, `for (k in obj) { ... }`
                 Token::For => {
                     pos += 1;
                     let header_tokens = extract_paren_block(tokens, &mut pos);
                     let body = extract_brace_block(tokens, &mut pos);
-                    let (init_toks, cond_toks, step_toks) = split_for_header(&header_tokens);
-                    if !init_toks.is_empty() {
-                        let _ = self.exec_block_flow(&init_toks, dom, steps);
-                    }
-                    while *steps < 10_000 {
-                        *steps += 1;
-                        let cond_ok = if cond_toks.is_empty() {
-                            true
-                        } else {
-                            let mut cpos = 0;
-                            self.eval_expr(&cond_toks, &mut cpos, dom, steps)
-                                .is_truthy()
-                        };
-                        if !cond_ok {
-                            break;
+                    if let Some((lhs_toks, is_of, rhs_toks)) = split_for_in_of_header(&header_tokens) {
+                        let mut lpos = 0usize;
+                        if matches!(lhs_toks.get(lpos), Some(Token::Let | Token::Const | Token::Var)) {
+                            lpos += 1;
                         }
-                        match self.exec_block_flow(&body, dom, steps) {
-                            LoopFlow::Normal(v) => last_val = v,
-                            LoopFlow::Continue => {}
-                            LoopFlow::Break => break,
-                            LoopFlow::Return(v) => return LoopFlow::Return(v),
-                            LoopFlow::Throw(err) => return LoopFlow::Throw(err),
-                        }
-                        if !step_toks.is_empty() {
-                            let mut spos = 0;
-                            let _ = self.exec_statement_expr(&step_toks, &mut spos, dom, steps);
+                        if let Some(pat) = parse_binding_pattern(&lhs_toks, &mut lpos) {
+                            let mut rpos = 0usize;
+                            let rhs_val = self.eval_expr(&rhs_toks, &mut rpos, dom, steps);
                             if let Some(err) = self.pending_throw.take() {
                                 return LoopFlow::Throw(err);
+                            }
+                            let items = if is_of {
+                                js_value_to_iterable(&rhs_val)
+                            } else {
+                                js_value_for_in_keys(&rhs_val)
+                            };
+                            for item in items {
+                                if *steps >= 10_000 {
+                                    break;
+                                }
+                                *steps += 1;
+                                self.bind_pattern(&pat, item, dom, steps);
+                                if let Some(err) = self.pending_throw.take() {
+                                    return LoopFlow::Throw(err);
+                                }
+                                match self.exec_block_flow(&body, dom, steps) {
+                                    LoopFlow::Normal(v) => last_val = v,
+                                    LoopFlow::Continue => {}
+                                    LoopFlow::Break => break,
+                                    LoopFlow::Return(v) => return LoopFlow::Return(v),
+                                    LoopFlow::Throw(err) => return LoopFlow::Throw(err),
+                                }
+                            }
+                        }
+                    } else {
+                        let (init_toks, cond_toks, step_toks) = split_for_header(&header_tokens);
+                        if !init_toks.is_empty() {
+                            let _ = self.exec_block_flow(&init_toks, dom, steps);
+                        }
+                        while *steps < 10_000 {
+                            *steps += 1;
+                            let cond_ok = if cond_toks.is_empty() {
+                                true
+                            } else {
+                                let mut cpos = 0;
+                                self.eval_expr(&cond_toks, &mut cpos, dom, steps)
+                                    .is_truthy()
+                            };
+                            if !cond_ok {
+                                break;
+                            }
+                            match self.exec_block_flow(&body, dom, steps) {
+                                LoopFlow::Normal(v) => last_val = v,
+                                LoopFlow::Continue => {}
+                                LoopFlow::Break => break,
+                                LoopFlow::Return(v) => return LoopFlow::Return(v),
+                                LoopFlow::Throw(err) => return LoopFlow::Throw(err),
+                            }
+                            if !step_toks.is_empty() {
+                                let mut spos = 0;
+                                let _ = self.exec_statement_expr(&step_toks, &mut spos, dom, steps);
+                                if let Some(err) = self.pending_throw.take() {
+                                    return LoopFlow::Throw(err);
+                                }
                             }
                         }
                     }
@@ -2368,6 +2352,43 @@ impl JsRuntime {
         dom: &mut DomNode,
         steps: &mut usize,
     ) -> JsValue {
+        // 0. Parçalayarak atama (`[a, b] = [b, a]` / `({ a, b } = obj)`)
+        if matches!(tokens.get(*pos), Some(Token::LBracket | Token::LBrace)) {
+            let save_pat = *pos;
+            if let Some(pat) = parse_binding_pattern(tokens, pos)
+                && matches!(tokens.get(*pos), Some(Token::Eq))
+            {
+                *pos += 1;
+                let rhs = self.eval_expr(tokens, pos, dom, steps);
+                self.bind_pattern(&pat, rhs.clone(), dom, steps);
+                return rhs;
+            }
+            *pos = save_pat;
+        }
+        if matches!(tokens.get(*pos), Some(Token::LParen))
+            && matches!(tokens.get(*pos + 1), Some(Token::LBrace | Token::LBracket))
+        {
+            let save_pat = *pos;
+            *pos += 1;
+            if let Some(pat) = parse_binding_pattern(tokens, pos)
+                && matches!(tokens.get(*pos), Some(Token::Eq))
+            {
+                *pos += 1;
+                let rhs = self.eval_expr(tokens, pos, dom, steps);
+                if matches!(tokens.get(*pos), Some(Token::RParen)) {
+                    *pos += 1;
+                }
+                self.bind_pattern(&pat, rhs.clone(), dom, steps);
+                return rhs;
+            }
+            *pos = save_pat;
+        }
+
+        // 0.5. `location.hash = ...` / `window.location.hash = ...` / `document.location.hash = ...`
+        if let Some(new_val_res) = self.try_exec_location_assignment(tokens, pos, dom, steps) {
+            return new_val_res;
+        }
+
         // A) Basit değişken artırma/azaltma veya atama: `sayac++`, `sayac--`, `sayac = ...`
         // ve değişken dizi/nesne mutasyonları: `arr.push(...)`, `arr[i] = ...`, `obj.k = ...`
         if let Some(Token::Ident(var_name)) = tokens.get(*pos).cloned() {
@@ -2407,8 +2428,19 @@ impl JsRuntime {
                     {
                         *pos += 4;
                         let val = self.eval_expr(tokens, pos, dom, steps);
+                        let mut ds_target: Option<String> = None;
                         if let Some(JsValue::Object(map)) = self.variables.get_mut(&var_name) {
-                            map.insert(field, val.clone());
+                            if let Some(JsValue::ElementRef(tid)) = map.get("__dataset_target") {
+                                ds_target = Some(tid.clone());
+                            }
+                            map.insert(field.clone(), val.clone());
+                        }
+                        if let Some(tid) = ds_target {
+                            let attr = dataset_key_to_attr(&field);
+                            let s = val.to_js_string();
+                            self.with_target_node_mut(dom, &tid, |node| {
+                                node.set_attribute(&attr, &s);
+                            });
                         }
                         return val;
                     }
@@ -2422,6 +2454,8 @@ impl JsRuntime {
                     {
                         *pos += 2;
                         let rhs = self.eval_expr(tokens, pos, dom, steps);
+                        let mut ds_target: Option<String> = None;
+                        let key_str = key_val.to_js_string();
                         match self.variables.get_mut(&var_name) {
                             Some(JsValue::Array(items)) => {
                                 let idx = key_val.to_number();
@@ -2437,7 +2471,18 @@ impl JsRuntime {
                                 return rhs;
                             }
                             Some(JsValue::Object(map)) => {
-                                map.insert(key_val.to_js_string(), rhs.clone());
+                                if let Some(JsValue::ElementRef(tid)) = map.get("__dataset_target")
+                                {
+                                    ds_target = Some(tid.clone());
+                                }
+                                map.insert(key_str.clone(), rhs.clone());
+                                if let Some(tid) = ds_target {
+                                    let attr = dataset_key_to_attr(&key_str);
+                                    let s = rhs.to_js_string();
+                                    self.with_target_node_mut(dom, &tid, |node| {
+                                        node.set_attribute(&attr, &s);
+                                    });
+                                }
                                 return rhs;
                             }
                             _ => {}
@@ -2571,8 +2616,45 @@ impl JsRuntime {
                 return val;
             }
 
+            // `.dataset.fooBar = ...` veya `.dataset["fooBar"] = ...`
+            if let (Some(Token::Dot), Some(Token::Ident(ds_kw))) =
+                (tokens.get(*pos), tokens.get(*pos + 1))
+                && ds_kw == "dataset"
+            {
+                if let (Some(Token::Dot), Some(Token::Ident(ds_prop)), Some(Token::Eq)) =
+                    (tokens.get(*pos + 2), tokens.get(*pos + 3).cloned(), tokens.get(*pos + 4))
+                {
+                    *pos += 5;
+                    let val = self.eval_expr(tokens, pos, dom, steps);
+                    let attr = dataset_key_to_attr(&ds_prop);
+                    let s = val.to_js_string();
+                    self.with_target_node_mut(dom, &target_id, |node| {
+                        node.set_attribute(&attr, &s);
+                    });
+                    return val;
+                }
+                if matches!(tokens.get(*pos + 2), Some(Token::LBracket)) {
+                    let save_ds = *pos;
+                    *pos += 3;
+                    let key_val = self.eval_expr(tokens, pos, dom, steps);
+                    if matches!(tokens.get(*pos), Some(Token::RBracket))
+                        && matches!(tokens.get(*pos + 1), Some(Token::Eq))
+                    {
+                        *pos += 2;
+                        let val = self.eval_expr(tokens, pos, dom, steps);
+                        let attr = dataset_key_to_attr(&key_val.to_js_string());
+                        let s = val.to_js_string();
+                        self.with_target_node_mut(dom, &target_id, |node| {
+                            node.set_attribute(&attr, &s);
+                        });
+                        return val;
+                    }
+                    *pos = save_ds;
+                }
+            }
+
             // `.appendChild`, `.remove`, `.addEventListener`, `.setAttribute`, `.getAttribute`,
-            // `.removeAttribute`, `.hasAttribute`, `.classList`, ve okunabilir özellikler:
+            // `.removeAttribute`, `.hasAttribute`, `.classList`, `.dataset` ve okunabilir özellikler:
             if let Some(res) = self.eval_element_member_call(dom, &target_id, tokens, pos, steps) {
                 return res;
             }
@@ -3314,21 +3396,17 @@ impl JsRuntime {
                         val = eval_url_prop(&map_cloned, &prop);
                         continue;
                     }
-                    JsValue::Object(map) if map.contains_key("__usp_pairs") => {
+                    JsValue::Object(map) if is_collection_map(map) => {
                         let mut map_cloned = map.clone();
                         if matches!(tokens.get(*pos + 2), Some(Token::LParen)) {
                             *pos += 3;
                             let args = self.parse_call_args(tokens, pos, dom, steps);
-                            val = eval_usp_method(&mut map_cloned, &prop, &args);
+                            val = self.eval_collection_call(&mut map_cloned, &prop, &args, dom);
                             continue;
                         }
                         *pos += 2;
                         if prop == "size" {
-                            let n = match map_cloned.get("__usp_pairs") {
-                                Some(JsValue::Array(items)) => items.len() as f64,
-                                _ => 0.0,
-                            };
-                            val = JsValue::Number(n);
+                            val = JsValue::Number(collection_size(&map_cloned) as f64);
                         } else {
                             val = map_cloned.get(&prop).cloned().unwrap_or(JsValue::Undefined);
                         }
@@ -3454,10 +3532,11 @@ impl JsRuntime {
                 JsValue::Number(-v.to_number())
             }
             Token::LParen => {
-                if let Some((params, after_arrow)) = try_parse_arrow_params_after_lparen(tokens, *pos)
+                if let Some((params, prelude, after_arrow)) =
+                    try_parse_arrow_params_after_lparen(tokens, *pos)
                 {
                     *pos = after_arrow;
-                    return self.register_arrow_fn(params, tokens, pos, false);
+                    return self.register_arrow_fn(params, prelude, tokens, pos, false);
                 }
                 *pos += 1;
                 let v = self.eval_expr(tokens, pos, dom, steps);
@@ -3470,43 +3549,31 @@ impl JsRuntime {
                 *pos += 1;
                 if matches!(tokens.get(*pos), Some(Token::Function)) {
                     *pos += 1;
-                    let mut params = Vec::new();
-                    if matches!(tokens.get(*pos), Some(Token::LParen)) {
-                        *pos += 1;
-                        while *pos < tokens.len() && !matches!(tokens[*pos], Token::RParen) {
-                            if let Token::Ident(p) = &tokens[*pos] {
-                                params.push(p.clone());
-                            }
-                            *pos += 1;
-                        }
-                        if matches!(tokens.get(*pos), Some(Token::RParen)) {
-                            *pos += 1;
-                        }
-                    }
-                    let body = extract_brace_block(tokens, pos);
+                    let (params, mut full_body) = parse_fn_params_with_prelude(tokens, pos);
+                    full_body.extend(extract_brace_block(tokens, pos));
                     let anon_name = format!("__anka_cb_{}", self.functions.len());
                     self.functions.insert(
                         anon_name.clone(),
                         JsFunction {
                             params,
-                            body,
+                            body: full_body,
                             is_async: true,
                         },
                     );
                     return JsValue::Str(format!("{anon_name}()"));
                 }
                 if matches!(tokens.get(*pos), Some(Token::LParen))
-                    && let Some((params, after_arrow)) =
+                    && let Some((params, prelude, after_arrow)) =
                         try_parse_arrow_params_after_lparen(tokens, *pos)
                 {
                     *pos = after_arrow;
-                    return self.register_arrow_fn(params, tokens, pos, true);
+                    return self.register_arrow_fn(params, prelude, tokens, pos, true);
                 }
                 if let Some(Token::Ident(p)) = tokens.get(*pos).cloned()
                     && matches!(tokens.get(*pos + 1), Some(Token::Arrow))
                 {
                     *pos += 2;
-                    return self.register_arrow_fn(vec![p], tokens, pos, true);
+                    return self.register_arrow_fn(vec![p], Vec::new(), tokens, pos, true);
                 }
                 self.eval_primary(tokens, pos, dom, steps)
             }
@@ -3528,37 +3595,31 @@ impl JsRuntime {
             Token::Function => {
                 // Anonim callback fonksiyonu: `function(veri) { ... }`
                 *pos += 1;
-                let mut params = Vec::new();
-                if matches!(tokens.get(*pos), Some(Token::LParen)) {
-                    *pos += 1;
-                    while *pos < tokens.len() && !matches!(tokens[*pos], Token::RParen) {
-                        if let Token::Ident(p) = &tokens[*pos] {
-                            params.push(p.clone());
-                        }
-                        *pos += 1;
-                    }
-                    if matches!(tokens.get(*pos), Some(Token::RParen)) {
-                        *pos += 1;
-                    }
-                }
-                let body = extract_brace_block(tokens, pos);
+                let (params, mut full_body) = parse_fn_params_with_prelude(tokens, pos);
+                full_body.extend(extract_brace_block(tokens, pos));
                 let anon_name = format!("__anka_cb_{}", self.functions.len());
                 self.functions.insert(
                     anon_name.clone(),
                     JsFunction {
                         params,
-                        body,
+                        body: full_body,
                         is_async: false,
                     },
                 );
                 JsValue::Str(format!("{anon_name}()"))
             }
             Token::LBracket => {
-                // Dizi sabiti: `[10, "anka", true]`
+                // Dizi sabiti: `[10, ...diger, "anka", true]`
                 *pos += 1;
                 let mut items = Vec::new();
                 while *pos < tokens.len() && !matches!(tokens[*pos], Token::RBracket) {
-                    items.push(self.eval_expr(tokens, pos, dom, steps));
+                    if matches!(tokens.get(*pos), Some(Token::DotDotDot)) {
+                        *pos += 1;
+                        let spread_val = self.eval_expr(tokens, pos, dom, steps);
+                        items.extend(js_value_to_iterable(&spread_val));
+                    } else {
+                        items.push(self.eval_expr(tokens, pos, dom, steps));
+                    }
                     if matches!(tokens.get(*pos), Some(Token::Comma)) {
                         *pos += 1;
                     } else {
@@ -3571,22 +3632,49 @@ impl JsRuntime {
                 JsValue::Array(items)
             }
             Token::LBrace => {
-                // Nesne sabiti: `{ ad: "Anka", "surum": 3 }`
+                // Nesne sabiti: `{ ad: "Anka", ...ek, kisaltma, "surum": 3 }`
                 *pos += 1;
                 let mut map = BTreeMap::new();
                 while *pos < tokens.len() && !matches!(tokens[*pos], Token::RBrace) {
-                    let key = match tokens.get(*pos).cloned() {
-                        Some(Token::Ident(k)) | Some(Token::Str(k)) => {
+                    if matches!(tokens.get(*pos), Some(Token::DotDotDot)) {
+                        *pos += 1;
+                        let spread_src = self.eval_expr(tokens, pos, dom, steps);
+                        if let JsValue::Object(src_map) = spread_src {
+                            for (k, v) in src_map {
+                                if !is_internal_obj_key(&k) {
+                                    map.insert(k, v);
+                                }
+                            }
+                        }
+                        if matches!(tokens.get(*pos), Some(Token::Comma)) {
                             *pos += 1;
-                            k
+                            continue;
+                        }
+                        break;
+                    }
+                    let (key, key_is_ident) = match tokens.get(*pos).cloned() {
+                        Some(Token::Str(k)) => {
+                            *pos += 1;
+                            (k, false)
+                        }
+                        Some(tok) if token_prop_name(Some(&tok)).is_some() => {
+                            *pos += 1;
+                            (token_prop_name(Some(&tok)).unwrap_or_default(), true)
                         }
                         _ => break,
                     };
                     if matches!(tokens.get(*pos), Some(Token::Colon)) {
                         *pos += 1;
+                        let val = self.eval_expr(tokens, pos, dom, steps);
+                        map.insert(key, val);
+                    } else if key_is_ident {
+                        let val = self
+                            .variables
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or(JsValue::Undefined);
+                        map.insert(key, val);
                     }
-                    let val = self.eval_expr(tokens, pos, dom, steps);
-                    map.insert(key, val);
                     if matches!(tokens.get(*pos), Some(Token::Comma)) {
                         *pos += 1;
                     } else {
@@ -3604,10 +3692,11 @@ impl JsRuntime {
                 // -1. Tek parametreli ok fonksiyonu: `x => x * 2` veya `x => { return x * 2; }`
                 if matches!(tokens.get(*pos), Some(Token::Arrow)) {
                     *pos += 1;
-                    return self.register_arrow_fn(vec![name], tokens, pos, false);
+                    return self.register_arrow_fn(vec![name], Vec::new(), tokens, pos, false);
                 }
 
-                // 0. `new Error("...")`, `new Date(...)`, `new URL(...)`, `new AbortController()`, `new Sinif(...)`
+                // 0. `new Error(...)`, `new Date(...)`, `new URL(...)`, `new Set(...)`, `new Map(...)`,
+                // `new FormData(...)`, `new Headers(...)`, `new Request(...)`, `new Response(...)`, `new Sinif(...)`
                 if name == "new" {
                     if let Some(Token::Ident(ctor)) = tokens.get(*pos).cloned()
                         && matches!(tokens.get(*pos + 1), Some(Token::LParen))
@@ -3652,6 +3741,36 @@ impl JsRuntime {
                                 *pos += 2;
                                 let args = self.parse_call_args(tokens, pos, dom, steps);
                                 return build_usp_object(args.first());
+                            }
+                            "Set" => {
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                return build_set_object(args.first());
+                            }
+                            "Map" => {
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                return build_map_object(args.first());
+                            }
+                            "FormData" => {
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                return self.build_form_data_object(args.first(), dom);
+                            }
+                            "Headers" => {
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                return build_headers_object(args.first());
+                            }
+                            "Request" => {
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                return build_request_object(&args);
+                            }
+                            "Response" => {
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                return build_response_value(&args);
                             }
                             _ if self.classes.contains_key(&ctor) => {
                                 *pos += 2;
@@ -3713,6 +3832,23 @@ impl JsRuntime {
                     *pos += 1;
                     let args = self.parse_call_args(tokens, pos, dom, steps);
                     return build_usp_object(args.first());
+                }
+                if name == "Response"
+                    && matches!(tokens.get(*pos), Some(Token::Dot))
+                    && let Some(Token::Ident(m)) = tokens.get(*pos + 1).cloned()
+                    && m == "json"
+                    && matches!(tokens.get(*pos + 2), Some(Token::LParen))
+                {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let body = args
+                        .first()
+                        .map_or_else(|| "null".to_string(), stringify_js_value);
+                    let mut r_args = vec![JsValue::Str(body)];
+                    if let Some(init) = args.get(1) {
+                        r_args.push(init.clone());
+                    }
+                    return build_response_value(&r_args);
                 }
                 if name == "Object"
                     && matches!(tokens.get(*pos), Some(Token::Dot))
@@ -3900,6 +4036,9 @@ impl JsRuntime {
                                 self.document_title.clone().unwrap_or_default(),
                             );
                         }
+                        if prop == "location" {
+                            return build_url_object(&self.page_url, None);
+                        }
                     }
                     return JsValue::Undefined;
                 }
@@ -4021,12 +4160,32 @@ impl JsRuntime {
                 if name == "fetch" && matches!(tokens.get(*pos), Some(Token::LParen)) {
                     *pos += 1;
                     let args = self.parse_call_args(tokens, pos, dom, steps);
-                    let url = args.first().map_or_else(String::new, JsValue::to_js_string);
                     let mut method = "GET".to_string();
                     let mut headers: Vec<(String, String)> = Vec::new();
                     let mut body: Option<String> = None;
                     let mut callback = String::new();
                     let mut signal_id: Option<u64> = None;
+                    let url = if let Some(JsValue::Object(req_map)) = args.first()
+                        && req_map.contains_key("__request_obj")
+                    {
+                        if let Some(m) = req_map.get("method") {
+                            let ms = m.to_js_string().trim().to_ascii_uppercase();
+                            if !ms.is_empty() {
+                                method = ms;
+                            }
+                        }
+                        if let Some(hval) = req_map.get("headers") {
+                            extract_fetch_headers(hval, &mut headers);
+                        }
+                        if let Some(bval) = req_map.get("body") {
+                            body = extract_fetch_body(bval, &mut headers);
+                        }
+                        req_map
+                            .get("url")
+                            .map_or_else(String::new, JsValue::to_js_string)
+                    } else {
+                        args.first().map_or_else(String::new, JsValue::to_js_string)
+                    };
                     match args.get(1) {
                         Some(JsValue::Object(opts)) => {
                             if let Some(m) = opts.get("method") {
@@ -4035,15 +4194,13 @@ impl JsRuntime {
                                     method = ms;
                                 }
                             }
-                            if let Some(JsValue::Object(hmap)) = opts.get("headers") {
-                                for (k, v) in hmap {
-                                    headers.push((k.clone(), v.to_js_string()));
-                                }
+                            if let Some(hval) = opts.get("headers") {
+                                extract_fetch_headers(hval, &mut headers);
                             }
                             if let Some(bval) = opts.get("body")
                                 && !matches!(bval, JsValue::Null | JsValue::Undefined)
                             {
-                                body = Some(bval.to_js_string());
+                                body = extract_fetch_body(bval, &mut headers);
                             }
                             if let Some(JsValue::Object(sig_map)) = opts.get("signal")
                                 && let Some(JsValue::Number(sid)) = sig_map.get("__abort_signal_id")
@@ -4096,14 +4253,21 @@ impl JsRuntime {
                         steps,
                     );
                 }
-                if name == "window"
-                    && matches!(tokens.get(*pos), Some(Token::Dot))
-                    && matches!(tokens.get(*pos + 1), Some(Token::Ident(s)) if s == "localStorage" || s == "sessionStorage")
-                    && matches!(tokens.get(*pos + 2), Some(Token::Dot))
+                if name == "window" && matches!(tokens.get(*pos), Some(Token::Dot)) {
+                    *pos += 1;
+                    if let Some(res) = self.eval_window_member(tokens, pos, dom, steps) {
+                        return res;
+                    }
+                    return JsValue::Undefined;
+                }
+                if (name == "location" || name == "history" || name == "scrollTo")
+                    && !self.variables.contains_key(&name)
                 {
-                    let is_local = matches!(tokens.get(*pos + 1), Some(Token::Ident(s)) if s == "localStorage");
-                    *pos += 3;
-                    return self.eval_storage_access(is_local, tokens, pos, dom, steps);
+                    *pos -= 1;
+                    if let Some(res) = self.eval_window_member(tokens, pos, dom, steps) {
+                        return res;
+                    }
+                    *pos += 1;
                 }
 
                 // 3. Kullanıcı tanımlı fonksiyon çağrısı: `artir()` veya `topla(3, 5)`
@@ -4113,7 +4277,7 @@ impl JsRuntime {
                     return self.call_function_by_name(&name, args, dom, steps);
                 }
 
-                // 3.5. Dizi / URLSearchParams / URL değişkeni üzerinde mutasyon metodları
+                // 3.5. Dizi / Set / Map / FormData / Headers / URLSearchParams / URL değişkeni mutasyon metodları
                 if matches!(tokens.get(*pos), Some(Token::Dot))
                     && let Some(Token::Ident(method)) = tokens.get(*pos + 1).cloned()
                 {
@@ -4158,15 +4322,44 @@ impl JsRuntime {
                             }
                         }
                     }
-                    if matches!(method.as_str(), "set" | "append" | "delete")
-                        && matches!(tokens.get(*pos + 2), Some(Token::LParen))
-                        && matches!(self.variables.get(&name), Some(JsValue::Object(m)) if m.contains_key("__usp_pairs"))
+                    if matches!(
+                        method.as_str(),
+                        "add" | "set" | "append" | "delete" | "clear"
+                    ) && matches!(tokens.get(*pos + 2), Some(Token::LParen))
+                        && matches!(self.variables.get(&name), Some(JsValue::Object(m)) if is_collection_map(m))
                     {
-                        *pos += 3;
-                        let args = self.parse_call_args(tokens, pos, dom, steps);
-                        if let Some(JsValue::Object(map)) = self.variables.get_mut(&name) {
-                            return eval_usp_method(map, &method, &args);
+                        let mut cur_res = JsValue::Undefined;
+                        while matches!(tokens.get(*pos), Some(Token::Dot))
+                            && let Some(Token::Ident(m_step)) = tokens.get(*pos + 1).cloned()
+                            && matches!(tokens.get(*pos + 2), Some(Token::LParen))
+                            && matches!(
+                                m_step.as_str(),
+                                "add" | "set" | "append" | "delete" | "clear"
+                            )
+                        {
+                            *pos += 3;
+                            let args = self.parse_call_args(tokens, pos, dom, steps);
+                            if let Some(JsValue::Object(mut map)) =
+                                self.variables.get(&name).cloned()
+                            {
+                                let (step_val, returns_self) =
+                                    self.eval_collection_step(&mut map, &m_step, &args, dom);
+                                self.variables.insert(name.clone(), JsValue::Object(map));
+                                cur_res = step_val;
+                                if !returns_self {
+                                    return cur_res;
+                                }
+                            } else {
+                                break;
+                            }
                         }
+                        if matches!(tokens.get(*pos), Some(Token::Dot)) {
+                            // Zincir devam ediyorsa (`.size`, `.has(...)`, `.get(...)` gibi) güncel değişken üzerinden postfix devam etsin
+                            if let Some(updated_var) = self.variables.get(&name).cloned() {
+                                return updated_var;
+                            }
+                        }
+                        return cur_res;
                     }
                     if method == "searchParams"
                         && matches!(tokens.get(*pos + 2), Some(Token::Dot))
@@ -4252,7 +4445,7 @@ impl JsRuntime {
         }
     }
 
-    /// Parantez içindeki virgülle ayrılmış fonksiyon argümanlarını değerlendirir (`(a, b + 1)`).
+    /// Parantez içindeki virgülle ayrılmış fonksiyon argümanlarını değerlendirir (`(a, ...b, c + 1)`).
     fn parse_call_args(
         &mut self,
         tokens: &[Token],
@@ -4262,7 +4455,13 @@ impl JsRuntime {
     ) -> Vec<JsValue> {
         let mut args = Vec::new();
         while *pos < tokens.len() && !matches!(tokens[*pos], Token::RParen) {
-            args.push(self.eval_expr(tokens, pos, dom, steps));
+            if matches!(tokens.get(*pos), Some(Token::DotDotDot)) {
+                *pos += 1;
+                let spread_val = self.eval_expr(tokens, pos, dom, steps);
+                args.extend(js_value_to_iterable(&spread_val));
+            } else {
+                args.push(self.eval_expr(tokens, pos, dom, steps));
+            }
             if matches!(tokens.get(*pos), Some(Token::Comma)) {
                 *pos += 1;
             } else {
@@ -4527,6 +4726,19 @@ impl JsRuntime {
                     }
                     return Some(JsValue::Undefined);
                 }
+                "scrollIntoView" => {
+                    *pos += 3;
+                    let _ = self.parse_call_args(tokens, pos, dom, steps);
+                    let id_opt = self
+                        .with_target_node_mut(dom, target_id, |node| {
+                            node.get_attribute("id")
+                                .map(str::to_string)
+                                .or_else(|| node.get_attribute("data-anka-ref").map(str::to_string))
+                        })
+                        .flatten();
+                    self.pending_scroll_target = Some(id_opt.unwrap_or_else(|| target_id.to_string()));
+                    return Some(JsValue::Undefined);
+                }
                 _ => return None,
             }
         }
@@ -4534,6 +4746,24 @@ impl JsRuntime {
         if member == "classList" {
             *pos += 2;
             return Some(self.eval_classlist_access(dom, target_id, tokens, pos, steps));
+        }
+
+        if member == "dataset" {
+            if matches!(tokens.get(*pos + 2), Some(Token::Dot))
+                && !matches!(tokens.get(*pos + 4), Some(Token::Eq))
+                && let Some(prop) = token_prop_name(tokens.get(*pos + 3))
+            {
+                *pos += 4;
+                let attr = dataset_key_to_attr(&prop);
+                let val = self
+                    .with_target_node_mut(dom, target_id, |node| {
+                        node.get_attribute(&attr).map(str::to_string)
+                    })
+                    .flatten();
+                return Some(val.map_or(JsValue::Undefined, JsValue::Str));
+            }
+            *pos += 2;
+            return Some(self.build_element_dataset_object(dom, target_id));
         }
 
         if !matches!(tokens.get(*pos + 2), Some(Token::Eq))
@@ -4734,12 +4964,14 @@ impl JsRuntime {
     fn register_arrow_fn(
         &mut self,
         params: Vec<String>,
+        prelude: Vec<Token>,
         tokens: &[Token],
         pos: &mut usize,
         is_async: bool,
     ) -> JsValue {
-        let body = if matches!(tokens.get(*pos), Some(Token::LBrace)) {
-            extract_brace_block(tokens, pos)
+        let mut body = prelude;
+        if matches!(tokens.get(*pos), Some(Token::LBrace)) {
+            body.extend(extract_brace_block(tokens, pos));
         } else {
             let mut expr_toks = Vec::new();
             let mut paren = 0usize;
@@ -4769,11 +5001,9 @@ impl JsRuntime {
                 expr_toks.push(tok.clone());
                 *pos += 1;
             }
-            let mut wrapped = Vec::with_capacity(expr_toks.len() + 1);
-            wrapped.push(Token::Return);
-            wrapped.extend(expr_toks);
-            wrapped
-        };
+            body.push(Token::Return);
+            body.extend(expr_toks);
+        }
         let anon_name = format!("__anka_cb_{}", self.functions.len());
         self.functions.insert(
             anon_name.clone(),
@@ -4785,33 +5015,432 @@ impl JsRuntime {
         );
         JsValue::Str(format!("{anon_name}()"))
     }
+
+    fn bind_pattern(
+        &mut self,
+        pat: &BindingPattern,
+        val: JsValue,
+        dom: &mut DomNode,
+        steps: &mut usize,
+    ) {
+        match pat {
+            BindingPattern::Ident(name) => {
+                self.variables.insert(name.clone(), val);
+            }
+            BindingPattern::Array(elems, rest_opt) => {
+                let items = js_value_to_iterable(&val);
+                for (idx, elem) in elems.iter().enumerate() {
+                    let mut v = items.get(idx).cloned().unwrap_or(JsValue::Undefined);
+                    if matches!(v, JsValue::Undefined)
+                        && let Some(def_toks) = elem.default_tokens.as_ref()
+                    {
+                        let mut dpos = 0;
+                        v = self.eval_expr(def_toks, &mut dpos, dom, steps);
+                    }
+                    if let Some(sub_pat) = elem.pattern.as_ref() {
+                        self.bind_pattern(sub_pat, v, dom, steps);
+                    }
+                }
+                if let Some(rest_name) = rest_opt {
+                    let tail = if elems.len() < items.len() {
+                        items[elems.len()..].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    self.variables.insert(rest_name.clone(), JsValue::Array(tail));
+                }
+            }
+            BindingPattern::Object(entries, rest_opt) => {
+                let mut used = Vec::with_capacity(entries.len());
+                for field in entries {
+                    used.push(field.key.as_str());
+                    let mut v = extract_object_like_prop(&val, &field.key);
+                    if matches!(v, JsValue::Undefined)
+                        && let Some(def_toks) = field.default_tokens.as_ref()
+                    {
+                        let mut dpos = 0;
+                        v = self.eval_expr(def_toks, &mut dpos, dom, steps);
+                    }
+                    self.bind_pattern(&field.pattern, v, dom, steps);
+                }
+                if let Some(rest_name) = rest_opt {
+                    let mut rest_map = BTreeMap::new();
+                    if let JsValue::Object(map) = val {
+                        for (k, v) in map {
+                            if !is_internal_obj_key(&k) && !used.contains(&k.as_str()) {
+                                rest_map.insert(k, v);
+                            }
+                        }
+                    }
+                    self.variables
+                        .insert(rest_name.clone(), JsValue::Object(rest_map));
+                }
+            }
+        }
+    }
+
+    fn build_element_dataset_object(&mut self, dom: &mut DomNode, target_id: &str) -> JsValue {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "__dataset_target".to_string(),
+            JsValue::ElementRef(target_id.to_string()),
+        );
+        self.with_target_node_mut(dom, target_id, |node| {
+            for (k, v) in &node.attributes {
+                if let Some(ds_key) = attr_to_dataset_key(k) {
+                    map.insert(ds_key, JsValue::Str(v.clone()));
+                }
+            }
+        });
+        JsValue::Object(map)
+    }
+
+    fn build_form_data_object(&mut self, init: Option<&JsValue>, dom: &mut DomNode) -> JsValue {
+        let mut pairs = Vec::new();
+        if let Some(JsValue::ElementRef(tid)) = init {
+            self.with_target_node_mut(dom, tid, |node| {
+                collect_form_element_entries(node, &mut pairs);
+            });
+        } else if let Some(src) = init {
+            for entry in js_value_to_iterable(src) {
+                if let JsValue::Array(kv) = entry
+                    && !kv.is_empty()
+                {
+                    pairs.push(JsValue::Array(vec![
+                        JsValue::Str(kv[0].to_js_string()),
+                        JsValue::Str(kv.get(1).map_or_else(String::new, JsValue::to_js_string)),
+                    ]));
+                }
+            }
+        }
+        let mut map = BTreeMap::new();
+        map.insert("__form_entries".to_string(), JsValue::Array(pairs));
+        JsValue::Object(map)
+    }
+
+    fn apply_location_update(&mut self, field: &str, raw_val: &str) {
+        if field == "hash" {
+            let trimmed = raw_val.trim();
+            let normalized = if trimmed.is_empty() || trimmed == "#" {
+                String::new()
+            } else if trimmed.starts_with('#') {
+                trimmed.to_string()
+            } else {
+                format!("#{trimmed}")
+            };
+            let base = self
+                .page_url
+                .split('#')
+                .next()
+                .unwrap_or(self.page_url.as_str());
+            let new_url = format!("{base}{normalized}");
+            self.page_url = new_url.clone();
+            self.pending_history_url = Some(new_url);
+            let frag = normalized.strip_prefix('#').unwrap_or("").to_string();
+            if !frag.is_empty() {
+                self.pending_scroll_target = Some(frag);
+            }
+        } else if field == "href" {
+            let resolved = resolve_url_raw_string(
+                raw_val,
+                (!self.page_url.is_empty()).then_some(self.page_url.as_str()),
+            );
+            self.page_url = resolved.clone();
+            self.pending_history_url = Some(resolved);
+        }
+    }
+
+    fn try_exec_location_assignment(
+        &mut self,
+        tokens: &[Token],
+        pos: &mut usize,
+        dom: &mut DomNode,
+        steps: &mut usize,
+    ) -> Option<JsValue> {
+        let (field, adv) = if matches!(tokens.get(*pos), Some(Token::Ident(a)) if a == "location")
+            && !self.variables.contains_key("location")
+            && matches!(tokens.get(*pos + 1), Some(Token::Dot))
+            && let Some(Token::Ident(f)) = tokens.get(*pos + 2)
+            && (f == "hash" || f == "href")
+            && matches!(tokens.get(*pos + 3), Some(Token::Eq))
+        {
+            (f.clone(), 4usize)
+        } else if matches!(tokens.get(*pos), Some(Token::Ident(w)) if w == "window" || w == "document")
+            && matches!(tokens.get(*pos + 1), Some(Token::Dot))
+            && matches!(tokens.get(*pos + 2), Some(Token::Ident(l)) if l == "location")
+            && matches!(tokens.get(*pos + 3), Some(Token::Dot))
+            && let Some(Token::Ident(f)) = tokens.get(*pos + 4)
+            && (f == "hash" || f == "href")
+            && matches!(tokens.get(*pos + 5), Some(Token::Eq))
+        {
+            (f.clone(), 6usize)
+        } else {
+            return None;
+        };
+        *pos += adv;
+        let val = self.eval_expr(tokens, pos, dom, steps);
+        self.apply_location_update(&field, &val.to_js_string());
+        Some(val)
+    }
+
+    fn eval_window_member(
+        &mut self,
+        tokens: &[Token],
+        pos: &mut usize,
+        dom: &mut DomNode,
+        steps: &mut usize,
+    ) -> Option<JsValue> {
+        let Some(Token::Ident(member)) = tokens.get(*pos).cloned() else {
+            return None;
+        };
+        match member.as_str() {
+            "localStorage" | "sessionStorage" if matches!(tokens.get(*pos + 1), Some(Token::Dot)) => {
+                *pos += 2;
+                Some(self.eval_storage_access(
+                    member == "localStorage",
+                    tokens,
+                    pos,
+                    dom,
+                    steps,
+                ))
+            }
+            "location" => {
+                *pos += 1;
+                Some(build_url_object(&self.page_url, None))
+            }
+            "history" => {
+                if matches!(tokens.get(*pos + 1), Some(Token::Dot))
+                    && let Some(Token::Ident(h_method)) = tokens.get(*pos + 2).cloned()
+                    && matches!(tokens.get(*pos + 3), Some(Token::LParen))
+                {
+                    *pos += 4;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    if (h_method == "pushState" || h_method == "replaceState")
+                        && let Some(raw_url) = args
+                            .get(2)
+                            .filter(|v| !matches!(v, JsValue::Null | JsValue::Undefined))
+                            .map(JsValue::to_js_string)
+                    {
+                        let base_opt =
+                            (!self.page_url.is_empty()).then_some(self.page_url.as_str());
+                        let resolved = resolve_url_raw_string(&raw_url, base_opt);
+                        self.page_url = resolved.clone();
+                        self.pending_history_url = Some(resolved);
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                *pos += 1;
+                Some(JsValue::Object(BTreeMap::new()))
+            }
+            "scrollTo" if matches!(tokens.get(*pos + 1), Some(Token::LParen)) => {
+                *pos += 2;
+                let args = self.parse_call_args(tokens, pos, dom, steps);
+                let y = match args.first() {
+                    Some(JsValue::Object(opts)) => {
+                        opts.get("top").map_or(0.0, JsValue::to_number)
+                    }
+                    _ => args.get(1).map_or(0.0, JsValue::to_number),
+                };
+                self.pending_scroll_y = Some(y.max(0.0) as i32);
+                Some(JsValue::Undefined)
+            }
+            _ => None,
+        }
+    }
+
+    fn eval_collection_call(
+        &mut self,
+        map: &mut BTreeMap<String, JsValue>,
+        prop: &str,
+        args: &[JsValue],
+        dom: &mut DomNode,
+    ) -> JsValue {
+        self.eval_collection_step(map, prop, args, dom).0
+    }
+
+    fn eval_collection_step(
+        &mut self,
+        map: &mut BTreeMap<String, JsValue>,
+        prop: &str,
+        args: &[JsValue],
+        dom: &mut DomNode,
+    ) -> (JsValue, bool) {
+        if prop == "forEach" {
+            let cb_code = args.first().map_or_else(String::new, JsValue::to_js_string);
+            if cb_code.trim().is_empty() {
+                return (JsValue::Undefined, false);
+            }
+            if let Some(JsValue::Array(items)) = map.get("__set_items").cloned() {
+                for item in items {
+                    self.invoke_callback(&cb_code, vec![item.clone(), item], dom);
+                }
+            } else {
+                let dummy = JsValue::Object(map.clone());
+                for pair in js_value_to_iterable(&dummy) {
+                    if let JsValue::Array(kv) = pair
+                        && kv.len() >= 2
+                    {
+                        self.invoke_callback(&cb_code, vec![kv[1].clone(), kv[0].clone()], dom);
+                    }
+                }
+            }
+            return (JsValue::Undefined, false);
+        }
+
+        if let Some(JsValue::Array(items)) = map.get_mut("__set_items") {
+            match prop {
+                "add" => {
+                    let val = args.first().cloned().unwrap_or(JsValue::Undefined);
+                    if !items.iter().any(|existing| js_values_equal(existing, &val)) {
+                        items.push(val);
+                    }
+                    return (JsValue::Object(map.clone()), true);
+                }
+                "has" => {
+                    let needle = args.first().cloned().unwrap_or(JsValue::Undefined);
+                    return (
+                        JsValue::Bool(items.iter().any(|x| js_values_equal(x, &needle))),
+                        false,
+                    );
+                }
+                "delete" => {
+                    let needle = args.first().cloned().unwrap_or(JsValue::Undefined);
+                    let before = items.len();
+                    items.retain(|x| !js_values_equal(x, &needle));
+                    return (JsValue::Bool(items.len() != before), false);
+                }
+                "clear" => {
+                    items.clear();
+                    return (JsValue::Undefined, false);
+                }
+                "keys" | "values" => return (JsValue::Array(items.clone()), false),
+                "entries" => {
+                    return (
+                        JsValue::Array(
+                            items
+                                .iter()
+                                .map(|v| JsValue::Array(vec![v.clone(), v.clone()]))
+                                .collect(),
+                        ),
+                        false,
+                    );
+                }
+                _ => return (JsValue::Undefined, false),
+            }
+        }
+
+        if let Some(JsValue::Array(entries)) = map.get_mut("__map_entries") {
+            match prop {
+                "set" => {
+                    let key = args.first().cloned().unwrap_or(JsValue::Undefined);
+                    let val = args.get(1).cloned().unwrap_or(JsValue::Undefined);
+                    let mut updated = false;
+                    for pair in entries.iter_mut() {
+                        if let JsValue::Array(kv) = pair
+                            && kv.first().is_some_and(|k| js_values_equal(k, &key))
+                        {
+                            *kv = vec![key.clone(), val.clone()];
+                            updated = true;
+                            break;
+                        }
+                    }
+                    if !updated {
+                        entries.push(JsValue::Array(vec![key, val]));
+                    }
+                    return (JsValue::Object(map.clone()), true);
+                }
+                "get" => {
+                    let needle = args.first().cloned().unwrap_or(JsValue::Undefined);
+                    for pair in entries.iter() {
+                        if let JsValue::Array(kv) = pair
+                            && kv.first().is_some_and(|k| js_values_equal(k, &needle))
+                        {
+                            return (kv.get(1).cloned().unwrap_or(JsValue::Undefined), false);
+                        }
+                    }
+                    return (JsValue::Undefined, false);
+                }
+                "has" => {
+                    let needle = args.first().cloned().unwrap_or(JsValue::Undefined);
+                    let found = entries.iter().any(|p| {
+                        matches!(p, JsValue::Array(kv) if kv.first().is_some_and(|k| js_values_equal(k, &needle)))
+                    });
+                    return (JsValue::Bool(found), false);
+                }
+                "delete" => {
+                    let needle = args.first().cloned().unwrap_or(JsValue::Undefined);
+                    let before = entries.len();
+                    entries.retain(|p| {
+                        !matches!(p, JsValue::Array(kv) if kv.first().is_some_and(|k| js_values_equal(k, &needle)))
+                    });
+                    return (JsValue::Bool(entries.len() != before), false);
+                }
+                "clear" => {
+                    entries.clear();
+                    return (JsValue::Undefined, false);
+                }
+                "keys" => {
+                    return (
+                        JsValue::Array(
+                            entries
+                                .iter()
+                                .filter_map(|p| {
+                                    let JsValue::Array(kv) = p else {
+                                        return None;
+                                    };
+                                    kv.first().cloned()
+                                })
+                                .collect(),
+                        ),
+                        false,
+                    );
+                }
+                "values" => {
+                    return (
+                        JsValue::Array(
+                            entries
+                                .iter()
+                                .filter_map(|p| {
+                                    let JsValue::Array(kv) = p else {
+                                        return None;
+                                    };
+                                    Some(kv.get(1).cloned().unwrap_or(JsValue::Undefined))
+                                })
+                                .collect(),
+                        ),
+                        false,
+                    );
+                }
+                "entries" => return (JsValue::Array(entries.clone()), false),
+                _ => return (JsValue::Undefined, false),
+            }
+        }
+
+        if map.contains_key("__usp_pairs") {
+            return (eval_usp_method(map, prop, args), false);
+        }
+        if let Some(JsValue::Array(pairs)) = map.get_mut("__form_entries") {
+            return (eval_kv_pairs_method(pairs, prop, args, false, false), false);
+        }
+        if let Some(JsValue::Array(pairs)) = map.get_mut("__headers_entries") {
+            return (eval_kv_pairs_method(pairs, prop, args, true, true), false);
+        }
+        (JsValue::Undefined, false)
+    }
 }
 
 fn try_parse_arrow_params_after_lparen(
     tokens: &[Token],
     lparen_pos: usize,
-) -> Option<(Vec<String>, usize)> {
-    let mut i = lparen_pos + 1;
-    let mut params = Vec::new();
-    while i < tokens.len() {
-        match &tokens[i] {
-            Token::RParen => {
-                if matches!(tokens.get(i + 1), Some(Token::Arrow)) {
-                    return Some((params, i + 2));
-                }
-                return None;
-            }
-            Token::Ident(p) => {
-                params.push(p.clone());
-                i += 1;
-                if matches!(tokens.get(i), Some(Token::Comma)) {
-                    i += 1;
-                }
-            }
-            _ => return None,
-        }
+) -> Option<(Vec<String>, Vec<Token>, usize)> {
+    let mut scan = lparen_pos;
+    let _ = extract_paren_block(tokens, &mut scan);
+    if !matches!(tokens.get(scan), Some(Token::Arrow)) {
+        return None;
     }
-    None
+    let mut parse_pos = lparen_pos;
+    let (params, prelude) = parse_fn_params_with_prelude(tokens, &mut parse_pos);
+    Some((params, prelude, scan + 1))
 }
 
 fn js_values_equal(a: &JsValue, b: &JsValue) -> bool {
@@ -5240,7 +5869,18 @@ fn make_abort_error(reason: Option<JsValue>) -> JsValue {
 fn is_internal_obj_key(k: &str) -> bool {
     matches!(
         k,
-        "__date_ms" | "__usp_pairs" | "__class" | "__abort_ctrl_id" | "__abort_signal_id" | "__super_class"
+        "__date_ms"
+            | "__usp_pairs"
+            | "__set_items"
+            | "__map_entries"
+            | "__form_entries"
+            | "__headers_entries"
+            | "__request_obj"
+            | "__dataset_target"
+            | "__class"
+            | "__abort_ctrl_id"
+            | "__abort_signal_id"
+            | "__super_class"
     ) || k.starts_with("__url_")
 }
 
@@ -5637,6 +6277,22 @@ fn eval_global_builtin(name: &str, args: &[JsValue]) -> JsValue {
 }
 
 fn eval_object_static(method: &str, args: &[JsValue]) -> JsValue {
+    if method == "fromEntries" {
+        let Some(first) = args.first() else {
+            return JsValue::Object(BTreeMap::new());
+        };
+        let mut out = BTreeMap::new();
+        for pair in js_value_to_iterable(first) {
+            if let JsValue::Array(kv) = pair
+                && !kv.is_empty()
+            {
+                let key = kv[0].to_js_string();
+                let val = kv.get(1).cloned().unwrap_or(JsValue::Undefined);
+                out.insert(key, val);
+            }
+        }
+        return JsValue::Object(out);
+    }
     match args.first() {
         Some(JsValue::Object(map)) => match method {
             "keys" => JsValue::Array(
@@ -5678,15 +6334,673 @@ fn eval_object_static(method: &str, args: &[JsValue]) -> JsValue {
 fn eval_array_static(method: &str, args: &[JsValue]) -> JsValue {
     match method {
         "isArray" => JsValue::Bool(matches!(args.first(), Some(JsValue::Array(_)))),
-        "from" => match args.first() {
-            Some(JsValue::Array(items)) => JsValue::Array(items.clone()),
-            Some(JsValue::Str(s)) => {
-                JsValue::Array(s.chars().map(|c| JsValue::Str(c.to_string())).collect())
+        "from" => args
+            .first()
+            .map_or_else(|| JsValue::Array(Vec::new()), |v| JsValue::Array(js_value_to_iterable(v))),
+        _ => JsValue::Undefined,
+    }
+}
+
+struct ArrayPatternElem {
+    pattern: Option<BindingPattern>,
+    default_tokens: Option<Vec<Token>>,
+}
+
+struct ObjectPatternField {
+    key: String,
+    pattern: BindingPattern,
+    default_tokens: Option<Vec<Token>>,
+}
+
+enum BindingPattern {
+    Ident(String),
+    Array(Vec<ArrayPatternElem>, Option<String>),
+    Object(Vec<ObjectPatternField>, Option<String>),
+}
+
+fn collect_default_expr_until(
+    tokens: &[Token],
+    pos: &mut usize,
+    closing: &Token,
+) -> Option<Vec<Token>> {
+    if !matches!(tokens.get(*pos), Some(Token::Eq)) {
+        return None;
+    }
+    *pos += 1;
+    let start = *pos;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    while *pos < tokens.len() {
+        let t = &tokens[*pos];
+        if paren == 0
+            && bracket == 0
+            && brace == 0
+            && (matches!(t, Token::Comma)
+                || (matches!(closing, Token::RBracket) && matches!(t, Token::RBracket))
+                || (matches!(closing, Token::RBrace) && matches!(t, Token::RBrace)))
+        {
+            break;
+        }
+        match t {
+            Token::LParen => paren += 1,
+            Token::RParen => paren = paren.saturating_sub(1),
+            Token::LBracket => bracket += 1,
+            Token::RBracket => bracket = bracket.saturating_sub(1),
+            Token::LBrace => brace += 1,
+            Token::RBrace => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+        *pos += 1;
+    }
+    let slice = tokens[start..*pos].to_vec();
+    (!slice.is_empty()).then_some(slice)
+}
+
+fn parse_binding_pattern(tokens: &[Token], pos: &mut usize) -> Option<BindingPattern> {
+    match tokens.get(*pos).cloned()? {
+        Token::Ident(name) => {
+            *pos += 1;
+            Some(BindingPattern::Ident(name))
+        }
+        Token::LBracket => {
+            *pos += 1;
+            let mut elems = Vec::new();
+            let mut rest = None;
+            while *pos < tokens.len() && !matches!(tokens[*pos], Token::RBracket) {
+                if matches!(tokens.get(*pos), Some(Token::Comma)) {
+                    elems.push(ArrayPatternElem {
+                        pattern: None,
+                        default_tokens: None,
+                    });
+                    *pos += 1;
+                    continue;
+                }
+                if matches!(tokens.get(*pos), Some(Token::DotDotDot))
+                    && let Some(Token::Ident(r)) = tokens.get(*pos + 1).cloned()
+                {
+                    *pos += 2;
+                    rest = Some(r);
+                    if matches!(tokens.get(*pos), Some(Token::Comma)) {
+                        *pos += 1;
+                    }
+                    break;
+                }
+                let sub = parse_binding_pattern(tokens, pos)?;
+                let def = collect_default_expr_until(tokens, pos, &Token::RBracket);
+                elems.push(ArrayPatternElem {
+                    pattern: Some(sub),
+                    default_tokens: def,
+                });
+                if matches!(tokens.get(*pos), Some(Token::Comma)) {
+                    *pos += 1;
+                } else {
+                    break;
+                }
             }
-            _ => JsValue::Array(Vec::new()),
+            if matches!(tokens.get(*pos), Some(Token::RBracket)) {
+                *pos += 1;
+            }
+            Some(BindingPattern::Array(elems, rest))
+        }
+        Token::LBrace => {
+            *pos += 1;
+            let mut fields = Vec::new();
+            let mut rest = None;
+            while *pos < tokens.len() && !matches!(tokens[*pos], Token::RBrace) {
+                if matches!(tokens.get(*pos), Some(Token::DotDotDot))
+                    && let Some(Token::Ident(r)) = tokens.get(*pos + 1).cloned()
+                {
+                    *pos += 2;
+                    rest = Some(r);
+                    if matches!(tokens.get(*pos), Some(Token::Comma)) {
+                        *pos += 1;
+                    }
+                    break;
+                }
+                let key = match tokens.get(*pos).cloned() {
+                    Some(Token::Str(s)) => {
+                        *pos += 1;
+                        s
+                    }
+                    Some(tok) if token_prop_name(Some(&tok)).is_some() => {
+                        *pos += 1;
+                        token_prop_name(Some(&tok)).unwrap_or_default()
+                    }
+                    _ => break,
+                };
+                let target_pat = if matches!(tokens.get(*pos), Some(Token::Colon)) {
+                    *pos += 1;
+                    parse_binding_pattern(tokens, pos)?
+                } else {
+                    BindingPattern::Ident(key.clone())
+                };
+                let def = collect_default_expr_until(tokens, pos, &Token::RBrace);
+                fields.push(ObjectPatternField {
+                    key,
+                    pattern: target_pat,
+                    default_tokens: def,
+                });
+                if matches!(tokens.get(*pos), Some(Token::Comma)) {
+                    *pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if matches!(tokens.get(*pos), Some(Token::RBrace)) {
+                *pos += 1;
+            }
+            Some(BindingPattern::Object(fields, rest))
+        }
+        _ => None,
+    }
+}
+
+fn parse_fn_params_with_prelude(tokens: &[Token], pos: &mut usize) -> (Vec<String>, Vec<Token>) {
+    let mut params = Vec::new();
+    let mut prelude = Vec::new();
+    if !matches!(tokens.get(*pos), Some(Token::LParen)) {
+        return (params, prelude);
+    }
+    let raw_params = extract_paren_block(tokens, pos);
+    let mut param_slices: Vec<Vec<Token>> = Vec::new();
+    let mut cur = Vec::new();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    for tok in raw_params {
+        match tok {
+            Token::LParen => paren += 1,
+            Token::RParen => paren = paren.saturating_sub(1),
+            Token::LBracket => bracket += 1,
+            Token::RBracket => bracket = bracket.saturating_sub(1),
+            Token::LBrace => brace += 1,
+            Token::RBrace => brace = brace.saturating_sub(1),
+            Token::Comma if paren == 0 && bracket == 0 && brace == 0 => {
+                if !cur.is_empty() {
+                    param_slices.push(std::mem::take(&mut cur));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(tok);
+    }
+    if !cur.is_empty() {
+        param_slices.push(cur);
+    }
+    for (idx, slice) in param_slices.into_iter().enumerate() {
+        if let [Token::Ident(name)] = slice.as_slice() {
+            params.push(name.clone());
+        } else if let [Token::DotDotDot, Token::Ident(rest)] = slice.as_slice() {
+            params.push(format!("...{rest}"));
+        } else {
+            let synth = format!("__anka_p_{idx}");
+            params.push(synth.clone());
+            prelude.push(Token::Const);
+            prelude.push(Token::LBracket);
+            prelude.extend(slice);
+            prelude.push(Token::RBracket);
+            prelude.push(Token::Eq);
+            prelude.push(Token::LBracket);
+            prelude.push(Token::Ident(synth));
+            prelude.push(Token::RBracket);
+            prelude.push(Token::Semicolon);
+        }
+    }
+    (params, prelude)
+}
+
+fn resolve_fn_param_values(params: &[String], args: &[JsValue]) -> Vec<(String, JsValue)> {
+    let mut out = Vec::with_capacity(params.len());
+    for (idx, p) in params.iter().enumerate() {
+        if let Some(rest_name) = p.strip_prefix("...") {
+            let tail = if idx < args.len() {
+                args[idx..].to_vec()
+            } else {
+                Vec::new()
+            };
+            out.push((rest_name.to_string(), JsValue::Array(tail)));
+        } else {
+            let arg_val = args.get(idx).cloned().unwrap_or(JsValue::Undefined);
+            out.push((p.clone(), arg_val));
+        }
+    }
+    out
+}
+
+fn split_for_in_of_header(tokens: &[Token]) -> Option<(Vec<Token>, bool, Vec<Token>)> {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut split_idx: Option<(usize, bool)> = None;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok {
+            Token::LParen => paren += 1,
+            Token::RParen => paren = paren.saturating_sub(1),
+            Token::LBracket => bracket += 1,
+            Token::RBracket => bracket = bracket.saturating_sub(1),
+            Token::LBrace => brace += 1,
+            Token::RBrace => brace = brace.saturating_sub(1),
+            Token::Semicolon if paren == 0 && bracket == 0 && brace == 0 => return None,
+            Token::Ident(kw)
+                if paren == 0
+                    && bracket == 0
+                    && brace == 0
+                    && split_idx.is_none()
+                    && (kw == "of" || kw == "in") =>
+            {
+                split_idx = Some((idx, kw == "of"));
+            }
+            _ => {}
+        }
+    }
+    let (idx, is_of) = split_idx?;
+    let lhs = tokens[..idx].to_vec();
+    let rhs = tokens[idx + 1..].to_vec();
+    (!lhs.is_empty() && !rhs.is_empty()).then_some((lhs, is_of, rhs))
+}
+
+fn is_collection_map(map: &BTreeMap<String, JsValue>) -> bool {
+    map.contains_key("__usp_pairs")
+        || map.contains_key("__set_items")
+        || map.contains_key("__map_entries")
+        || map.contains_key("__form_entries")
+        || map.contains_key("__headers_entries")
+}
+
+fn collection_size(map: &BTreeMap<String, JsValue>) -> usize {
+    for k in [
+        "__set_items",
+        "__map_entries",
+        "__form_entries",
+        "__headers_entries",
+        "__usp_pairs",
+    ] {
+        if let Some(JsValue::Array(items)) = map.get(k) {
+            return items.len();
+        }
+    }
+    0
+}
+
+fn js_value_to_iterable(val: &JsValue) -> Vec<JsValue> {
+    match val {
+        JsValue::Array(items) => items.clone(),
+        JsValue::Str(s) => s.chars().map(|c| JsValue::Str(c.to_string())).collect(),
+        JsValue::Object(map) => {
+            for k in [
+                "__set_items",
+                "__map_entries",
+                "__form_entries",
+                "__headers_entries",
+                "__usp_pairs",
+            ] {
+                if let Some(JsValue::Array(items)) = map.get(k) {
+                    return items.clone();
+                }
+            }
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn js_value_for_in_keys(val: &JsValue) -> Vec<JsValue> {
+    match val {
+        JsValue::Object(map) => map
+            .keys()
+            .filter(|k| !is_internal_obj_key(k))
+            .map(|k| JsValue::Str(k.clone()))
+            .collect(),
+        JsValue::Array(items) => (0..items.len()).map(|i| JsValue::Str(i.to_string())).collect(),
+        JsValue::Str(s) => (0..s.chars().count())
+            .map(|i| JsValue::Str(i.to_string()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn extract_object_like_prop(val: &JsValue, key: &str) -> JsValue {
+    match val {
+        JsValue::Object(map) => {
+            if map.contains_key("__url_href") && !map.contains_key(key) {
+                return eval_url_prop(map, key);
+            }
+            if key == "size" && is_collection_map(map) {
+                return JsValue::Number(collection_size(map) as f64);
+            }
+            map.get(key).cloned().unwrap_or(JsValue::Undefined)
+        }
+        JsValue::Array(items) if key == "length" => JsValue::Number(items.len() as f64),
+        JsValue::Str(s) if key == "length" => JsValue::Number(s.chars().count() as f64),
+        JsValue::FetchResponse {
+            body,
+            status,
+            status_text,
+            ok,
+        } => match key {
+            "status" => JsValue::Number(f64::from(*status)),
+            "ok" => JsValue::Bool(*ok),
+            "statusText" => JsValue::Str(status_text.clone()),
+            "body" => JsValue::Str(body.clone()),
+            _ => JsValue::Undefined,
         },
         _ => JsValue::Undefined,
     }
+}
+
+fn dataset_key_to_attr(prop: &str) -> String {
+    let mut out = String::from("data-");
+    for ch in prop.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push('-');
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn attr_to_dataset_key(attr: &str) -> Option<String> {
+    let rest = attr.strip_prefix("data-")?;
+    if rest == "anka-ref" || rest == "anka-qsa" {
+        return None;
+    }
+    let mut out = String::with_capacity(rest.len());
+    let mut upper_next = false;
+    for ch in rest.chars() {
+        if ch == '-' {
+            upper_next = true;
+        } else if upper_next && ch.is_ascii_lowercase() {
+            out.push(ch.to_ascii_uppercase());
+            upper_next = false;
+        } else {
+            if upper_next {
+                out.push('-');
+                upper_next = false;
+            }
+            out.push(ch);
+        }
+    }
+    if upper_next {
+        out.push('-');
+    }
+    Some(out)
+}
+
+fn read_select_value(node: &DomNode) -> String {
+    fn read_sel(n: &DomNode) -> Option<String> {
+        if let NodeType::Element(t) = &n.node_type
+            && t.eq_ignore_ascii_case("option")
+            && n.get_attribute("selected").is_some()
+        {
+            return Some(
+                n.get_attribute("value")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| n.get_text().trim().to_string()),
+            );
+        }
+        n.children.iter().find_map(read_sel)
+    }
+    fn read_first(n: &DomNode) -> Option<String> {
+        if let NodeType::Element(t) = &n.node_type
+            && t.eq_ignore_ascii_case("option")
+        {
+            return Some(
+                n.get_attribute("value")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| n.get_text().trim().to_string()),
+            );
+        }
+        n.children.iter().find_map(read_first)
+    }
+    read_sel(node).or_else(|| read_first(node)).unwrap_or_default()
+}
+
+fn collect_form_element_entries(node: &DomNode, out: &mut Vec<JsValue>) {
+    if let NodeType::Element(tag) = &node.node_type
+        && let Some(field_name) = node.get_attribute("name").map(str::trim)
+        && !field_name.is_empty()
+    {
+        if tag.eq_ignore_ascii_case("input") {
+            let ty = node.get_attribute("type").unwrap_or("text");
+            let is_checkable = ty.eq_ignore_ascii_case("checkbox") || ty.eq_ignore_ascii_case("radio");
+            if !is_checkable || node.get_attribute("checked").is_some() {
+                let val = node.get_attribute("value").unwrap_or("on").to_string();
+                out.push(JsValue::Array(vec![
+                    JsValue::Str(field_name.to_string()),
+                    JsValue::Str(val),
+                ]));
+            }
+        } else if tag.eq_ignore_ascii_case("textarea") {
+            out.push(JsValue::Array(vec![
+                JsValue::Str(field_name.to_string()),
+                JsValue::Str(node.get_text()),
+            ]));
+        } else if tag.eq_ignore_ascii_case("select") {
+            out.push(JsValue::Array(vec![
+                JsValue::Str(field_name.to_string()),
+                JsValue::Str(read_select_value(node)),
+            ]));
+            return;
+        }
+    }
+    for ch in &node.children {
+        collect_form_element_entries(ch, out);
+    }
+}
+
+fn build_set_object(init: Option<&JsValue>) -> JsValue {
+    let mut items = Vec::new();
+    if let Some(src) = init {
+        for v in js_value_to_iterable(src) {
+            if !items.iter().any(|existing| js_values_equal(existing, &v)) {
+                items.push(v);
+            }
+        }
+    }
+    let mut map = BTreeMap::new();
+    map.insert("__set_items".to_string(), JsValue::Array(items));
+    JsValue::Object(map)
+}
+
+fn build_map_object(init: Option<&JsValue>) -> JsValue {
+    let mut entries: Vec<JsValue> = Vec::new();
+    if let Some(src) = init {
+        for pair in js_value_to_iterable(src) {
+            if let JsValue::Array(kv) = pair {
+                let k = kv.first().cloned().unwrap_or(JsValue::Undefined);
+                let v = kv.get(1).cloned().unwrap_or(JsValue::Undefined);
+                let mut replaced = false;
+                for existing in entries.iter_mut() {
+                    if let JsValue::Array(ekv) = existing
+                        && ekv.first().is_some_and(|ek| js_values_equal(ek, &k))
+                    {
+                        *ekv = vec![k.clone(), v.clone()];
+                        replaced = true;
+                        break;
+                    }
+                }
+                if !replaced {
+                    entries.push(JsValue::Array(vec![k, v]));
+                }
+            }
+        }
+    }
+    let mut map = BTreeMap::new();
+    map.insert("__map_entries".to_string(), JsValue::Array(entries));
+    JsValue::Object(map)
+}
+
+fn build_headers_object(init: Option<&JsValue>) -> JsValue {
+    let mut pairs = Vec::new();
+    match init {
+        None | Some(JsValue::Undefined) => {}
+        Some(JsValue::Object(obj)) => {
+            if let Some(JsValue::Array(existing)) = obj.get("__headers_entries") {
+                pairs = existing.clone();
+            } else {
+                for (k, v) in obj {
+                    if !is_internal_obj_key(k) {
+                        pairs.push(JsValue::Array(vec![
+                            JsValue::Str(k.to_ascii_lowercase()),
+                            JsValue::Str(v.to_js_string()),
+                        ]));
+                    }
+                }
+            }
+        }
+        Some(other) => {
+            for entry in js_value_to_iterable(other) {
+                if let JsValue::Array(kv) = entry
+                    && !kv.is_empty()
+                {
+                    pairs.push(JsValue::Array(vec![
+                        JsValue::Str(kv[0].to_js_string().to_ascii_lowercase()),
+                        JsValue::Str(kv.get(1).map_or_else(String::new, JsValue::to_js_string)),
+                    ]));
+                }
+            }
+        }
+    }
+    let mut map = BTreeMap::new();
+    map.insert("__headers_entries".to_string(), JsValue::Array(pairs));
+    JsValue::Object(map)
+}
+
+fn build_request_object(args: &[JsValue]) -> JsValue {
+    let mut url = String::new();
+    let mut method = "GET".to_string();
+    let mut headers_init: Option<JsValue> = None;
+    let mut body = JsValue::Null;
+
+    match args.first() {
+        Some(JsValue::Object(req_map)) if req_map.contains_key("__request_obj") => {
+            url = req_map
+                .get("url")
+                .map_or_else(String::new, JsValue::to_js_string);
+            if let Some(m) = req_map.get("method") {
+                method = m.to_js_string().to_ascii_uppercase();
+            }
+            headers_init = req_map.get("headers").cloned();
+            body = req_map.get("body").cloned().unwrap_or(JsValue::Null);
+        }
+        Some(other) => url = other.to_js_string(),
+        None => {}
+    }
+
+    if let Some(JsValue::Object(opts)) = args.get(1) {
+        if let Some(m) = opts.get("method") {
+            let ms = m.to_js_string().trim().to_ascii_uppercase();
+            if !ms.is_empty() {
+                method = ms;
+            }
+        }
+        if let Some(h) = opts.get("headers") {
+            headers_init = Some(h.clone());
+        }
+        if let Some(b) = opts.get("body") {
+            body = b.clone();
+        }
+    }
+
+    let mut map = BTreeMap::new();
+    map.insert("__request_obj".to_string(), JsValue::Bool(true));
+    map.insert("url".to_string(), JsValue::Str(url));
+    map.insert("method".to_string(), JsValue::Str(method));
+    map.insert(
+        "headers".to_string(),
+        build_headers_object(headers_init.as_ref()),
+    );
+    map.insert("body".to_string(), body);
+    JsValue::Object(map)
+}
+
+fn build_response_value(args: &[JsValue]) -> JsValue {
+    let body = match args.first() {
+        None | Some(JsValue::Null | JsValue::Undefined) => String::new(),
+        Some(v) => v.to_js_string(),
+    };
+    let mut status: u16 = 200;
+    let mut status_text: Option<String> = None;
+    if let Some(JsValue::Object(init)) = args.get(1) {
+        if let Some(st) = init.get("status") {
+            let n = st.to_number();
+            if n.is_finite() && (100.0..=599.0).contains(&n) {
+                status = n as u16;
+            }
+        }
+        if let Some(st_txt) = init.get("statusText")
+            && !matches!(st_txt, JsValue::Undefined | JsValue::Null)
+        {
+            status_text = Some(st_txt.to_js_string());
+        }
+    }
+    let ok = (200..=299).contains(&status);
+    let default_text = if status == 200 {
+        "OK".to_string()
+    } else if status == 201 {
+        "Created".to_string()
+    } else if status == 404 {
+        "Not Found".to_string()
+    } else {
+        String::new()
+    };
+    JsValue::FetchResponse {
+        body,
+        status,
+        status_text: status_text.unwrap_or(default_text),
+        ok,
+    }
+}
+
+fn extract_fetch_headers(val: &JsValue, headers: &mut Vec<(String, String)>) {
+    let JsValue::Object(hmap) = val else {
+        return;
+    };
+    if let Some(JsValue::Array(entries)) = hmap.get("__headers_entries") {
+        for p in entries {
+            if let JsValue::Array(kv) = p
+                && let Some(k) = kv.first()
+            {
+                headers.push((
+                    k.to_js_string(),
+                    kv.get(1).map_or_else(String::new, JsValue::to_js_string),
+                ));
+            }
+        }
+    } else {
+        for (k, v) in hmap {
+            if !is_internal_obj_key(k) {
+                headers.push((k.clone(), v.to_js_string()));
+            }
+        }
+    }
+}
+
+fn extract_fetch_body(val: &JsValue, headers: &mut Vec<(String, String)>) -> Option<String> {
+    if matches!(val, JsValue::Null | JsValue::Undefined) {
+        return None;
+    }
+    if let JsValue::Object(bmap) = val
+        && let Some(JsValue::Array(pairs)) = bmap
+            .get("__form_entries")
+            .or_else(|| bmap.get("__usp_pairs"))
+    {
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            headers.push((
+                "Content-Type".to_string(),
+                "application/x-www-form-urlencoded".to_string(),
+            ));
+        }
+        return Some(serialize_kv_pairs(pairs, true));
+    }
+    Some(val.to_js_string())
 }
 
 fn apply_array_splice(items: &mut Vec<JsValue>, args: &[JsValue]) -> Vec<JsValue> {
@@ -5939,10 +7253,7 @@ fn build_usp_object(init: Option<&JsValue>) -> JsValue {
     JsValue::Object(map)
 }
 
-fn serialize_usp_pairs(map: &BTreeMap<String, JsValue>) -> String {
-    let Some(JsValue::Array(pairs)) = map.get("__usp_pairs") else {
-        return String::new();
-    };
+fn serialize_kv_pairs(pairs: &[JsValue], plus_space: bool) -> String {
     pairs
         .iter()
         .filter_map(|p| {
@@ -5953,24 +7264,41 @@ fn serialize_usp_pairs(map: &BTreeMap<String, JsValue>) -> String {
             let v = kv.get(1).map_or_else(String::new, JsValue::to_js_string);
             Some(format!(
                 "{}={}",
-                percent_encode_js(&k, true),
-                percent_encode_js(&v, true)
+                percent_encode_js(&k, plus_space),
+                percent_encode_js(&v, plus_space)
             ))
         })
         .collect::<Vec<_>>()
         .join("&")
 }
 
-fn eval_usp_method(map: &mut BTreeMap<String, JsValue>, prop: &str, args: &[JsValue]) -> JsValue {
-    let Some(JsValue::Array(pairs)) = map.get_mut("__usp_pairs") else {
-        return JsValue::Undefined;
+fn serialize_usp_pairs(map: &BTreeMap<String, JsValue>) -> String {
+    let Some(JsValue::Array(pairs)) = map.get("__usp_pairs") else {
+        return String::new();
+    };
+    serialize_kv_pairs(pairs, true)
+}
+
+fn eval_kv_pairs_method(
+    pairs: &mut Vec<JsValue>,
+    prop: &str,
+    args: &[JsValue],
+    case_insensitive: bool,
+    append_joins: bool,
+) -> JsValue {
+    let norm_key = |s: String| {
+        if case_insensitive {
+            s.to_ascii_lowercase()
+        } else {
+            s
+        }
     };
     match prop {
         "get" => {
-            let needle = args.first().map_or_else(String::new, JsValue::to_js_string);
+            let needle = norm_key(args.first().map_or_else(String::new, JsValue::to_js_string));
             for p in pairs.iter() {
                 if let JsValue::Array(kv) = p
-                    && kv.first().is_some_and(|k| k.to_js_string() == needle)
+                    && kv.first().is_some_and(|k| norm_key(k.to_js_string()) == needle)
                 {
                     return kv.get(1).cloned().unwrap_or(JsValue::Str(String::new()));
                 }
@@ -5978,21 +7306,21 @@ fn eval_usp_method(map: &mut BTreeMap<String, JsValue>, prop: &str, args: &[JsVa
             JsValue::Null
         }
         "getAll" => {
-            let needle = args.first().map_or_else(String::new, JsValue::to_js_string);
+            let needle = norm_key(args.first().map_or_else(String::new, JsValue::to_js_string));
             let matched: Vec<JsValue> = pairs
                 .iter()
                 .filter_map(|p| {
                     let JsValue::Array(kv) = p else {
                         return None;
                     };
-                    (kv.first()?.to_js_string() == needle)
+                    (norm_key(kv.first()?.to_js_string()) == needle)
                         .then(|| kv.get(1).cloned().unwrap_or(JsValue::Str(String::new())))
                 })
                 .collect();
             JsValue::Array(matched)
         }
         "has" => {
-            let needle = args.first().map_or_else(String::new, JsValue::to_js_string);
+            let needle = norm_key(args.first().map_or_else(String::new, JsValue::to_js_string));
             let val_opt = args
                 .get(1)
                 .filter(|v| !matches!(v, JsValue::Undefined))
@@ -6001,7 +7329,7 @@ fn eval_usp_method(map: &mut BTreeMap<String, JsValue>, prop: &str, args: &[JsVa
                 let JsValue::Array(kv) = p else {
                     return false;
                 };
-                kv.first().is_some_and(|k| k.to_js_string() == needle)
+                kv.first().is_some_and(|k| norm_key(k.to_js_string()) == needle)
                     && val_opt
                         .as_ref()
                         .is_none_or(|exp| kv.get(1).map_or_else(String::new, JsValue::to_js_string) == *exp)
@@ -6009,12 +7337,12 @@ fn eval_usp_method(map: &mut BTreeMap<String, JsValue>, prop: &str, args: &[JsVa
             JsValue::Bool(ok)
         }
         "set" => {
-            let key = args.first().map_or_else(String::new, JsValue::to_js_string);
+            let key = norm_key(args.first().map_or_else(String::new, JsValue::to_js_string));
             let val = args.get(1).map_or_else(String::new, JsValue::to_js_string);
             let mut replaced = false;
             pairs.retain_mut(|p| {
                 if let JsValue::Array(kv) = p
-                    && kv.first().is_some_and(|k| k.to_js_string() == key)
+                    && kv.first().is_some_and(|k| norm_key(k.to_js_string()) == key)
                 {
                     if !replaced {
                         *kv = vec![JsValue::Str(key.clone()), JsValue::Str(val.clone())];
@@ -6033,13 +7361,29 @@ fn eval_usp_method(map: &mut BTreeMap<String, JsValue>, prop: &str, args: &[JsVa
             JsValue::Undefined
         }
         "append" => {
-            let key = args.first().map_or_else(String::new, JsValue::to_js_string);
+            let key = norm_key(args.first().map_or_else(String::new, JsValue::to_js_string));
             let val = args.get(1).map_or_else(String::new, JsValue::to_js_string);
+            if append_joins {
+                for p in pairs.iter_mut() {
+                    if let JsValue::Array(kv) = p
+                        && kv.first().is_some_and(|k| norm_key(k.to_js_string()) == key)
+                    {
+                        let existing = kv.get(1).map_or_else(String::new, JsValue::to_js_string);
+                        let joined = if existing.is_empty() {
+                            val
+                        } else {
+                            format!("{existing}, {val}")
+                        };
+                        *kv = vec![JsValue::Str(key), JsValue::Str(joined)];
+                        return JsValue::Undefined;
+                    }
+                }
+            }
             pairs.push(JsValue::Array(vec![JsValue::Str(key), JsValue::Str(val)]));
             JsValue::Undefined
         }
         "delete" => {
-            let key = args.first().map_or_else(String::new, JsValue::to_js_string);
+            let key = norm_key(args.first().map_or_else(String::new, JsValue::to_js_string));
             let val_opt = args
                 .get(1)
                 .filter(|v| !matches!(v, JsValue::Undefined))
@@ -6048,7 +7392,7 @@ fn eval_usp_method(map: &mut BTreeMap<String, JsValue>, prop: &str, args: &[JsVa
                 let JsValue::Array(kv) = p else {
                     return true;
                 };
-                if kv.first().is_none_or(|k| k.to_js_string() != key) {
+                if kv.first().is_none_or(|k| norm_key(k.to_js_string()) != key) {
                     return true;
                 }
                 if let Some(ref exp) = val_opt {
@@ -6082,9 +7426,18 @@ fn eval_usp_method(map: &mut BTreeMap<String, JsValue>, prop: &str, args: &[JsVa
                 .collect(),
         ),
         "entries" => JsValue::Array(pairs.clone()),
-        "toString" => JsValue::Str(serialize_usp_pairs(map)),
         _ => JsValue::Undefined,
     }
+}
+
+fn eval_usp_method(map: &mut BTreeMap<String, JsValue>, prop: &str, args: &[JsValue]) -> JsValue {
+    if prop == "toString" {
+        return JsValue::Str(serialize_usp_pairs(map));
+    }
+    let Some(JsValue::Array(pairs)) = map.get_mut("__usp_pairs") else {
+        return JsValue::Undefined;
+    };
+    eval_kv_pairs_method(pairs, prop, args, false, false)
 }
 
 fn eval_string_method(s: &str, prop: &str, args: &[JsValue]) -> Option<JsValue> {
@@ -7735,5 +9088,129 @@ mod tests {
             "true|OzelIptal"
         );
         assert!(js.pending_fetches.is_empty());
+    }
+
+    #[test]
+    fn test_v052_for_of_destructuring_spread_dataset_ve_web_api() {
+        let mut dom = parse_html(
+            r##"<body>
+                <div id="kutu" data-user-id="7" data-card-theme="koyu"></div>
+                <form id="frm"><input name="ad" value="Anka"><select name="mod"><option value="hizli" selected>Hizli</option></select></form>
+                <section id="hedef">Hedef</section>
+                <div id="out1"></div>
+                <div id="out2"></div>
+                <div id="out3"></div>
+                <div id="out4"></div>
+            </body>"##,
+        );
+        let mut js = JsRuntime::new();
+        js.page_url = "https://anka.local/sayfa?v=1#bas".to_string();
+
+        js.eval(
+            r##"
+            const kutu = document.getElementById("kutu");
+            const ds = kutu.dataset;
+            ds.aktifMod = "evet";
+            kutu.dataset.userId = "42";
+            const dsAnahtarlar = Object.keys(kutu.dataset).join(",");
+
+            const { userId: uid, cardTheme, eksik = "varsayilan", ...digerDs } = kutu.dataset;
+            let [a, b, ...kalan] = [10, 20, 30, 40];
+            [a, b] = [b, a];
+
+            function birlestir({ on = "Anka", surum }, ...parcalar) {
+                return `${on}-${surum}:${parcalar.join("+")}`;
+            }
+            const kisim = { surum: "0.5.2" };
+            const temel = { on: "Motor", mod: "eski" };
+            const birlesik = { ...temel, ...kisim, mod: "yeni" };
+
+            const s = new Set([1, 2, 2]);
+            s.add(3).add(4);
+            s.delete(1);
+            const setDizi = [...s, 9];
+
+            const m = new Map([["tr", "Turkce"]]);
+            m.set("en", "Ingilizce").set("tr", "TR");
+            let mTop = [];
+            for (const [k, v] of m) {
+                mTop.push(`${k}=${v}`);
+            }
+            const ob = Object.fromEntries(m);
+
+            let inKeys = [];
+            for (const anahtar in { alpha: 1, beta: 2 }) {
+                inKeys.push(anahtar);
+            }
+
+            const fd = new FormData(document.getElementById("frm"));
+            fd.append("surum", "052");
+            const hdr = new Headers({ "Content-Type": "application/json" });
+            hdr.append("Accept", "application/json");
+            hdr.append("accept", "text/plain");
+            const req = new Request("https://anka.local/api", {
+                method: "POST",
+                headers: hdr,
+                body: fd,
+            });
+            fetch(req);
+            const resp = Response.json({ tamam: true }, { status: 201 });
+            const respJson = resp.json();
+
+            const urlYolu = `${document.location.pathname}|${location.hash}`;
+            history.pushState({}, "", "/yeni-yol?ok=1#son");
+            const yeniYol = `${window.location.pathname}|${location.hash}`;
+            window.scrollTo({ top: 320 });
+            document.getElementById("hedef").scrollIntoView({ behavior: "smooth" });
+
+            document.getElementById("out1").innerText =
+                `${uid}|${cardTheme}|${eksik}|${a},${b}|${kalan.join(",")}|${dsAnahtarlar}`;
+            document.getElementById("out2").innerText =
+                `${birlestir(birlesik, ...setDizi)}|${birlesik.mod}`;
+            document.getElementById("out3").innerText =
+                `${m.size}|${mTop.join(";")}|${ob.tr}|${inKeys.join(",")}|${Array.from(s).join(",")}`;
+            document.getElementById("out4").innerText =
+                `${fd.get("ad")}|${fd.get("mod")}|${hdr.get("Accept")}|${resp.status}|${resp.ok}|${respJson.tamam}|${urlYolu}->${yeniYol}`;
+            "##,
+            &mut dom,
+        );
+
+        assert_eq!(
+            dom.find_by_id_mut("kutu").unwrap().get_attribute("data-user-id"),
+            Some("42")
+        );
+        assert_eq!(
+            dom.find_by_id_mut("kutu").unwrap().get_attribute("data-aktif-mod"),
+            Some("evet")
+        );
+        assert_eq!(
+            dom.find_by_id_mut("out1").unwrap().get_text(),
+            "42|koyu|varsayilan|20,10|30,40|aktifMod,cardTheme,userId"
+        );
+        assert_eq!(
+            dom.find_by_id_mut("out2").unwrap().get_text(),
+            "Motor-0.5.2:2+3+4+9|yeni"
+        );
+        assert_eq!(
+            dom.find_by_id_mut("out3").unwrap().get_text(),
+            "2|tr=TR;en=Ingilizce|TR|alpha,beta|2,3,4"
+        );
+        assert_eq!(
+            dom.find_by_id_mut("out4").unwrap().get_text(),
+            "Anka|hizli|application/json, text/plain|201|true|true|/sayfa|#bas->/yeni-yol|#son"
+        );
+        assert_eq!(js.pending_fetches.len(), 1);
+        assert_eq!(js.pending_fetches[0].url, "https://anka.local/api");
+        assert_eq!(js.pending_fetches[0].method, "POST");
+        assert_eq!(
+            js.pending_fetches[0].body.as_deref(),
+            Some("ad=Anka&mod=hizli&surum=052")
+        );
+        assert_eq!(
+            js.pending_history_url.as_deref(),
+            Some("https://anka.local/yeni-yol?ok=1#son")
+        );
+        assert_eq!(js.pending_scroll_y, Some(320));
+        assert_eq!(js.pending_scroll_target.as_deref(), Some("hedef"));
     }
 }

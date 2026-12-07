@@ -38,6 +38,9 @@ pub struct RenderSnapshot {
     pub favicon_href: Option<String>,
     pub select_menus: Vec<(usize, Vec<String>, usize)>,
     pub event_prevented: bool,
+    pub anchors: Vec<(String, u32)>,
+    pub js_scroll_y: Option<i32>,
+    pub js_history_url: Option<String>,
 }
 
 impl RenderSnapshot {
@@ -61,6 +64,9 @@ impl RenderSnapshot {
             favicon_href: None,
             select_menus: Vec::new(),
             event_prevented: false,
+            anchors: Vec::new(),
+            js_scroll_y: None,
+            js_history_url: None,
         }
     }
 
@@ -99,6 +105,9 @@ impl RenderSnapshot {
             favicon_href: page.favicon_href.clone(),
             select_menus: page.collect_select_menus(),
             event_prevented: false,
+            anchors: page.anchors.clone(),
+            js_scroll_y: page.pending_scroll_y,
+            js_history_url: page.pending_history_url.clone(),
         }
     }
 
@@ -338,6 +347,18 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
     if snap.event_prevented {
         out.push_str("EVPREV\t1\n");
     }
+    for (anchor_id, anchor_y) in snap.anchors.iter().take(512) {
+        out.push_str(&format!(
+            "ANCHOR\t{}\t{anchor_y}\n",
+            encode_hex(anchor_id.as_bytes())
+        ));
+    }
+    if let Some(sy) = snap.js_scroll_y {
+        out.push_str(&format!("SCROLLY\t{sy}\n"));
+    }
+    if let Some(hu) = &snap.js_history_url {
+        out.push_str(&format!("HISTURL\t{}\n", encode_hex(hu.as_bytes())));
+    }
     if snap.local_storage_dirty {
         out.push_str(&format!(
             "LSYNC\t{}\t{}\n",
@@ -548,6 +569,9 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
     let mut favicon_href = None;
     let mut select_menus = Vec::new();
     let mut event_prevented = false;
+    let mut anchors = Vec::new();
+    let mut js_scroll_y = None;
+    let mut js_history_url = None;
 
     loop {
         let mut line = String::new();
@@ -565,6 +589,16 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
             has_pending_async = async_flag == "1";
         } else if let Some(evp_flag) = tr.strip_prefix("EVPREV\t") {
             event_prevented = evp_flag == "1";
+        } else if let Some(anchor_rest) = tr.strip_prefix("ANCHOR\t") {
+            if let Some((a_hex, y_s)) = anchor_rest.split_once('\t')
+                && let (Some(a_id), Ok(y_val)) = (decode_hex_string(a_hex), y_s.parse::<u32>())
+            {
+                anchors.push((a_id, y_val));
+            }
+        } else if let Some(sy_s) = tr.strip_prefix("SCROLLY\t") {
+            js_scroll_y = sy_s.parse::<i32>().ok();
+        } else if let Some(hu_hex) = tr.strip_prefix("HISTURL\t") {
+            js_history_url = decode_hex_string(hu_hex);
         } else if let Some(fav_hex) = tr.strip_prefix("FAV\t") {
             favicon_href = decode_hex_string(fav_hex);
         } else if let Some(sel_rest) = tr.strip_prefix("SELMENU\t") {
@@ -628,6 +662,9 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
         favicon_href,
         select_menus,
         event_prevented,
+        anchors,
+        js_scroll_y,
+        js_history_url,
     })
 }
 
@@ -641,11 +678,18 @@ pub struct WorkerState {
 
 impl WorkerState {
     pub fn new() -> Self {
+        let http_cache = if !cfg!(test)
+            && let Some(path) = anka_net::default_http_cache_path()
+        {
+            HttpCache::with_disk_path(path)
+        } else {
+            HttpCache::new()
+        };
         Self {
             current_page: None,
             local_storage_by_origin: HashMap::new(),
             session_storage_by_origin: HashMap::new(),
-            http_cache: HttpCache::new(),
+            http_cache,
         }
     }
 
@@ -683,6 +727,8 @@ impl WorkerState {
         let snap = RenderSnapshot::from_loaded_page(page, pid);
         page.js_runtime.local_storage_dirty = false;
         page.js_runtime.session_storage_dirty = false;
+        page.pending_scroll_y = None;
+        page.pending_history_url = None;
         snap
     }
 
@@ -1520,7 +1566,7 @@ mod tests {
         let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
 
         assert!(dec.display_list.iter().any(|c| {
-            c.text.contains("Telek v0.5.1")
+            c.text.contains("Telek v0.5.2")
                 && c.text.contains("JS Dizi+Dongu+JSON")
                 && c.text.contains("CSS Tablo+SVG Path")
         }));
