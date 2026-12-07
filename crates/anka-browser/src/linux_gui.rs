@@ -1096,6 +1096,7 @@ struct LinuxGuiApp {
     sec_badge_label: usize,
     site_info_bar: usize,
     site_info_label: usize,
+    btn_info_site_shield: usize,
     btn_reload: usize,
     btn_bookmark_toggle: usize,
     btn_reader: usize,
@@ -1258,6 +1259,11 @@ fn arayuzu_guncelle(api: &GtkCairoApi, app: &LinuxGuiApp) {
         if app.state.is_site_info_open() {
             let info_c = to_cstr(&app.state.site_info_summary());
             (api.gtk_label_set_text)(app.site_info_label as *mut GtkLabel, info_c.as_ptr());
+            let site_sh_c = to_cstr(&app.state.site_shield_button_label());
+            (api.gtk_button_set_label)(
+                app.btn_info_site_shield as *mut GtkButton,
+                site_sh_c.as_ptr(),
+            );
             (api.gtk_widget_show_all)(app.site_info_bar as *mut GtkWidget);
         } else {
             (api.gtk_widget_hide)(app.site_info_bar as *mut GtkWidget);
@@ -1302,18 +1308,19 @@ fn arayuzu_guncelle(api: &GtkCairoApi, app: &LinuxGuiApp) {
             "anka-reader-on",
             app.state.is_reader_mode(),
         );
+        let eff_shield = app.state.is_current_site_shield_enabled();
         (api.gtk_button_set_label)(app.btn_shield as *mut GtkButton, shield_c.as_ptr());
         set_widget_class(
             api,
             app.btn_shield as *mut GtkWidget,
             "anka-shield-on",
-            app.state.shield_enabled,
+            eff_shield,
         );
         set_widget_class(
             api,
             app.btn_shield as *mut GtkWidget,
             "anka-shield-off",
-            !app.state.shield_enabled,
+            !eff_shield,
         );
         (api.gtk_button_set_label)(app.btn_zoom_reset as *mut GtkButton, zoom_c.as_ptr());
         (api.gtk_label_set_text)(
@@ -1690,6 +1697,16 @@ unsafe extern "C" fn on_site_info_settings_clicked(_widget: *mut GtkWidget, _dat
     adres_yukle("http://anka.local/ayarlar", true);
 }
 
+unsafe extern "C" fn on_site_info_shield_clicked(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        app.state.toggle_site_shield();
+        arayuzu_guncelle(api, app);
+    }
+}
+
 unsafe extern "C" fn on_site_info_close_clicked(_widget: *mut GtkWidget, _data: *mut c_void) {
     let Some(api) = gtk_api() else { return };
     if let Ok(mut guard) = LINUX_APP.lock()
@@ -1960,6 +1977,13 @@ unsafe extern "C" fn on_chrome_menu_clicked(widget: *mut GtkWidget, _data: *mut 
         append_context_item(
             api,
             menu,
+            "Yer Imi HTML Ice Aktar...",
+            on_ctx_import_bookmarks as GCallback,
+            0,
+        );
+        append_context_item(
+            api,
+            menu,
             "Gecmis (Ctrl+H)",
             on_ctx_open_route as GCallback,
             2,
@@ -2167,6 +2191,30 @@ fn gui_open_file_with_dialog(api: &GtkCairoApi) {
         app.state.open_local_file_path(&path);
         arayuzu_guncelle(api, app);
     }
+}
+
+fn gui_import_bookmarks_with_dialog(api: &GtkCairoApi) {
+    if let DialogOutcome::Selected(path) = prompt_file_dialog(
+        api,
+        false,
+        "Netscape Yer Imi HTML Dosyasi Sec (bookmarks.html)",
+        None,
+    ) && let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+        && let Ok(added) = app.state.import_bookmarks_html_file(&path)
+    {
+        let _ = app.state.start_navigate_async(
+            &format!("http://anka.local/yer-imleri?eklenen={added}"),
+            None,
+            true,
+        );
+        arayuzu_guncelle(api, app);
+    }
+}
+
+unsafe extern "C" fn on_ctx_import_bookmarks(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    gui_import_bookmarks_with_dialog(api);
 }
 
 unsafe extern "C" fn on_ctx_download_target(_widget: *mut GtkWidget, data: *mut c_void) {
@@ -4605,14 +4653,24 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         tag_chrome_widget(api, site_info_bar, Some("anka-siteinfo"), None, None);
         let site_info_label = (api.gtk_label_new)(to_cstr(&state.site_info_summary()).as_ptr());
         (api.gtk_widget_set_halign)(site_info_label, 1);
+        let btn_info_site_shield =
+            (api.gtk_button_new_with_label)(to_cstr(&state.site_shield_button_label()).as_ptr());
         let btn_info_settings = (api.gtk_button_new_with_label)(to_cstr("Ayarlar").as_ptr());
         let btn_info_close = (api.gtk_button_new_with_label)(to_cstr("×").as_ptr());
+        tag_chrome_widget(api, btn_info_site_shield, None, Some("anka-info-btn"), None);
         tag_chrome_widget(api, btn_info_settings, None, Some("anka-info-btn"), None);
         tag_chrome_widget(api, btn_info_close, None, Some("anka-info-btn"), None);
         (api.gtk_box_pack_start)(site_info_bar as *mut GtkBox, site_info_label, 1, 1, 2);
+        (api.gtk_box_pack_start)(site_info_bar as *mut GtkBox, btn_info_site_shield, 0, 0, 0);
         (api.gtk_box_pack_start)(site_info_bar as *mut GtkBox, btn_info_settings, 0, 0, 0);
         (api.gtk_box_pack_start)(site_info_bar as *mut GtkBox, btn_info_close, 0, 0, 0);
         (api.gtk_box_pack_start)(vbox as *mut GtkBox, site_info_bar, 0, 1, 0);
+        connect_signal(
+            api,
+            btn_info_site_shield,
+            "clicked",
+            on_site_info_shield_clicked as GCallback,
+        );
         connect_signal(
             api,
             btn_info_settings,
@@ -4780,6 +4838,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             sec_badge_label: sec_badge_label as usize,
             site_info_bar: site_info_bar as usize,
             site_info_label: site_info_label as usize,
+            btn_info_site_shield: btn_info_site_shield as usize,
             btn_reload: btn_reload as usize,
             btn_bookmark_toggle: btn_bookmark_toggle as usize,
             btn_reader: btn_reader as usize,

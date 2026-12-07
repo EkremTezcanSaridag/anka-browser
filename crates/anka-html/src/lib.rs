@@ -989,30 +989,73 @@ pub fn extract_styles(node: &DomNode) -> String {
     css
 }
 
-/// DOM ağacındaki tüm `<script>...</script>` bloklarının içindeki JavaScript kaynak kodlarını sırayla toplar.
-pub fn extract_scripts(node: &DomNode) -> Vec<String> {
-    let mut scripts = Vec::new();
-    collect_scripts(node, &mut scripts);
-    scripts
+/// DOM ağacından çıkarılan betik kaynağı (`Inline` veya harici `External(src)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptSource {
+    Inline(String),
+    External(String),
 }
 
-fn collect_scripts(node: &DomNode, out: &mut Vec<String>) {
+fn is_executable_script_type(node: &DomNode) -> bool {
+    let Some(raw) = node.get_attribute("type") else {
+        return true;
+    };
+    let t = raw.trim().to_ascii_lowercase();
+    matches!(
+        t.as_str(),
+        "" | "text/javascript"
+            | "application/javascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "module"
+    )
+}
+
+/// DOM ağacındaki çalıştırılabilir `<script>` ve `<script src="...">` öğelerini DOM sırasıyla toplar.
+pub fn extract_script_sources(node: &DomNode) -> Vec<ScriptSource> {
+    let mut out = Vec::new();
+    collect_script_sources(node, &mut out);
+    out
+}
+
+fn collect_script_sources(node: &DomNode, out: &mut Vec<ScriptSource>) {
     if let NodeType::Element(tag) = &node.node_type
         && tag == "script"
     {
+        if !is_executable_script_type(node) {
+            return;
+        }
+        if let Some(src) = node.get_attribute("src") {
+            let trimmed = src.trim();
+            if !trimmed.is_empty() {
+                out.push(ScriptSource::External(trimmed.to_string()));
+                return;
+            }
+        }
         for child in &node.children {
             if let NodeType::Text(code) = &child.node_type
                 && !code.trim().is_empty()
             {
-                out.push(code.clone());
+                out.push(ScriptSource::Inline(code.clone()));
             }
         }
         return;
     }
 
     for child in &node.children {
-        collect_scripts(child, out);
+        collect_script_sources(child, out);
     }
+}
+
+/// DOM ağacındaki tüm `<script>...</script>` bloklarının içindeki JavaScript kaynak kodlarını sırayla toplar.
+pub fn extract_scripts(node: &DomNode) -> Vec<String> {
+    extract_script_sources(node)
+        .into_iter()
+        .filter_map(|s| match s {
+            ScriptSource::Inline(code) => Some(code),
+            ScriptSource::External(_) => None,
+        })
+        .collect()
 }
 
 /// DOM ağacındaki `<link rel="stylesheet" href="...">` etiketlerinin `href` adreslerini toplar.
@@ -1400,5 +1443,29 @@ mod tests {
         let body = &kok.children[1];
         assert_eq!(body.children.len(), 2);
         assert_eq!(body.children[1].get_attribute("id"), Some("sonraki"));
+    }
+
+    #[test]
+    fn test_v052_harici_ve_filtreli_script_cikarma() {
+        let html = concat!(
+            "<html><head>",
+            "<script type=\"application/ld+json\">{\"@type\":\"WebPage\"}</script>",
+            "<script src=\"/app.js\"></script>",
+            "</head><body>",
+            "<script>let n = 1;</script>",
+            "<script type=\"module\" src=\"https://cdn.example/mod.js\"></script>",
+            "</body></html>"
+        );
+        let kok = parse_html(html);
+        let sources = extract_script_sources(&kok);
+        assert_eq!(
+            sources,
+            vec![
+                ScriptSource::External("/app.js".to_string()),
+                ScriptSource::Inline("let n = 1;".to_string()),
+                ScriptSource::External("https://cdn.example/mod.js".to_string()),
+            ]
+        );
+        assert_eq!(extract_scripts(&kok), vec!["let n = 1;".to_string()]);
     }
 }

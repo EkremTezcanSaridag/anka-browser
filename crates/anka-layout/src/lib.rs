@@ -7,6 +7,7 @@
 // - Otomatik satır kaydırma (`wrap_text`), `<li>`, `<hr>`, `<img src alt width height>` ve inline `<a>`/`<span>`
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -483,6 +484,9 @@ struct ResolvedStyle {
     text_transform: Option<u8>,
     letter_spacing: Option<i16>,
     white_space: Option<String>,
+    text_overflow_ellipsis: bool,
+    aspect_ratio_milli: Option<u32>,
+    content: Option<String>,
     css_vars: Rc<HashMap<String, String>>,
     hover_color: Option<String>,
     hover_bg_color: Option<String>,
@@ -559,6 +563,9 @@ impl Default for ResolvedStyle {
             text_transform: None,
             letter_spacing: None,
             white_space: None,
+            text_overflow_ellipsis: false,
+            aspect_ratio_milli: None,
+            content: None,
             css_vars: Rc::default(),
             hover_color: None,
             hover_bg_color: None,
@@ -670,6 +677,16 @@ struct NodeContext {
     visibility_hidden: bool,
     /// Sayfadaki `overflow: auto | scroll` iç kapsayıcılarının dikey kaydırma ofsetleri
     scroll_offsets: Rc<HashMap<String, i32>>,
+    /// `#fragment` atlama ve `scrollIntoView()` için kaydedilen DOM öğe kutu aralıkları
+    anchor_spans: Option<Rc<RefCell<Vec<AnchorSpan>>>>,
+}
+
+#[derive(Clone)]
+struct AnchorSpan {
+    key: String,
+    start: usize,
+    end: usize,
+    fallback_y: u32,
 }
 
 fn is_inline_html_tag(tag: &str) -> bool {
@@ -712,10 +729,19 @@ fn parse_compound_base(base: &str) -> (Option<&str>, Vec<&str>, Vec<&str>) {
     (tag_part, ids, classes)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum PseudoElement {
+    #[default]
+    None,
+    Before,
+    After,
+}
+
 #[derive(Clone, Copy, Default)]
 struct PseudoFlags {
     hover: bool,
     focus: bool,
+    pseudo_elem: PseudoElement,
 }
 
 fn split_top_level(s: &str, delim: char) -> Vec<&str> {
@@ -852,6 +878,7 @@ fn split_top_level_pseudos(s: &str) -> (&str, Vec<&str>) {
     let mut pdepth = 0usize;
     let mut bdepth = 0usize;
     let mut colons = Vec::new();
+    let mut prev_colon = false;
 
     for (idx, ch) in s.char_indices() {
         match ch {
@@ -859,9 +886,16 @@ fn split_top_level_pseudos(s: &str) -> (&str, Vec<&str>) {
             ')' => pdepth = pdepth.saturating_sub(1),
             '[' => bdepth += 1,
             ']' => bdepth = bdepth.saturating_sub(1),
-            ':' if pdepth == 0 && bdepth == 0 => colons.push(idx),
+            ':' if pdepth == 0 && bdepth == 0 => {
+                if !prev_colon {
+                    colons.push(idx);
+                }
+                prev_colon = true;
+                continue;
+            }
             _ => {}
         }
+        prev_colon = false;
     }
     if colons.is_empty() {
         return (s, Vec::new());
@@ -871,7 +905,10 @@ fn split_top_level_pseudos(s: &str) -> (&str, Vec<&str>) {
     for i in 0..colons.len() {
         let start = colons[i] + 1;
         let end = colons.get(i + 1).copied().unwrap_or(s.len());
-        pseudos.push(&s[start..end]);
+        let p = s[start..end].trim_start_matches(':');
+        if !p.is_empty() {
+            pseudos.push(p);
+        }
     }
     (base, pseudos)
 }
@@ -1005,6 +1042,8 @@ fn single_selector_matches_opts(
                 "focus" | "focus-visible" => flags.focus,
                 "first-child" => child_pos == 1,
                 "last-child" => sibling_count > 0 && child_pos == sibling_count,
+                "before" => flags.pseudo_elem == PseudoElement::Before,
+                "after" => flags.pseudo_elem == PseudoElement::After,
                 p if p.starts_with("nth-child(") && p.ends_with(')') => {
                     nth_child_matches(&p["nth-child(".len()..p.len() - 1], child_pos)
                 }
@@ -1298,6 +1337,7 @@ enum CompiledPseudo {
     Focus,
     FirstChild,
     LastChild,
+    PseudoElem(PseudoElement),
     NthChild(CompiledNth),
     Not(Vec<CompiledSimple>),
 }
@@ -1329,6 +1369,8 @@ impl CompiledSimple {
                 "focus" | "focus-visible" => CompiledPseudo::Focus,
                 "first-child" => CompiledPseudo::FirstChild,
                 "last-child" => CompiledPseudo::LastChild,
+                "before" => CompiledPseudo::PseudoElem(PseudoElement::Before),
+                "after" => CompiledPseudo::PseudoElem(PseudoElement::After),
                 p if p.starts_with("nth-child(") && p.ends_with(')') => {
                     CompiledPseudo::NthChild(CompiledNth::parse(&p["nth-child(".len()..p.len() - 1])?)
                 }
@@ -1400,6 +1442,7 @@ impl CompiledSimple {
                 CompiledPseudo::Focus => flags.focus,
                 CompiledPseudo::FirstChild => child_pos == 1,
                 CompiledPseudo::LastChild => sibling_count > 0 && child_pos == sibling_count,
+                CompiledPseudo::PseudoElem(pe) => flags.pseudo_elem == *pe,
                 CompiledPseudo::NthChild(nth) => nth.matches(child_pos),
                 CompiledPseudo::Not(negs) => !negs.iter().any(|neg| {
                     neg.matches(tag, id, classes, attrs, child_pos, sibling_count, flags)
@@ -1424,6 +1467,7 @@ struct CompiledPart {
     rule_idx: usize,
     specificity: (u16, u16, u16),
     kind: MatchKind,
+    pseudo: PseudoElement,
     subject: CompiledSimple,
     steps: Vec<(bool, CompiledSimple)>,
 }
@@ -1439,16 +1483,26 @@ impl CompiledPart {
         child_pos: usize,
         sibling_count: usize,
         ancestors: &[Rc<AncestorInfo>],
+        target_pseudo: PseudoElement,
     ) -> bool {
+        if self.pseudo != target_pseudo {
+            return false;
+        }
         let flags = match self.kind {
-            MatchKind::Normal => PseudoFlags::default(),
+            MatchKind::Normal => PseudoFlags {
+                hover: false,
+                focus: false,
+                pseudo_elem: target_pseudo,
+            },
             MatchKind::Hover => PseudoFlags {
                 hover: true,
                 focus: false,
+                pseudo_elem: target_pseudo,
             },
             MatchKind::Focus { also_hover } => PseudoFlags {
                 hover: also_hover,
                 focus: true,
+                pseudo_elem: target_pseudo,
             },
         };
         if !self
@@ -1461,6 +1515,10 @@ impl CompiledPart {
             return true;
         }
 
+        let anc_flags = PseudoFlags {
+            pseudo_elem: PseudoElement::None,
+            ..flags
+        };
         let mut a_idx = ancestors.len();
         for (is_child, anc_sel) in &self.steps {
             if *is_child {
@@ -1476,7 +1534,7 @@ impl CompiledPart {
                     &parent.attrs,
                     parent.child_pos,
                     parent.sibling_count,
-                    flags,
+                    anc_flags,
                 ) {
                     return false;
                 }
@@ -1492,7 +1550,7 @@ impl CompiledPart {
                         &anc.attrs,
                         anc.child_pos,
                         anc.sibling_count,
-                        flags,
+                        anc_flags,
                     ) {
                         matched = true;
                         break;
@@ -1514,6 +1572,8 @@ struct CompiledStyleSheet<'a> {
     by_class: HashMap<String, Vec<usize>>,
     by_tag: HashMap<String, Vec<usize>>,
     universal: Vec<usize>,
+    has_before: bool,
+    has_after: bool,
 }
 
 impl<'a> CompiledStyleSheet<'a> {
@@ -1525,12 +1585,15 @@ impl<'a> CompiledStyleSheet<'a> {
             by_class: HashMap::new(),
             by_tag: HashMap::new(),
             universal: Vec::new(),
+            has_before: false,
+            has_after: false,
         };
 
         for (rule_idx, rule) in rules.iter().enumerate() {
             if rule.declarations.is_empty() || !rule.matches_viewport(viewport_width) {
                 continue;
             }
+            let has_content_decl = rule.declarations.iter().any(|d| d.property == "content");
             for raw_part in split_top_level(&rule.selector, ',') {
                 let part = raw_part.trim();
                 if part.is_empty() {
@@ -1552,6 +1615,14 @@ impl<'a> CompiledStyleSheet<'a> {
                 let Some(subject) = CompiledSimple::compile(last_tok, 0) else {
                     continue;
                 };
+                let pseudo = subject
+                    .pseudos
+                    .iter()
+                    .find_map(|p| match p {
+                        CompiledPseudo::PseudoElem(pe) => Some(*pe),
+                        _ => None,
+                    })
+                    .unwrap_or(PseudoElement::None);
 
                 let mut steps = Vec::new();
                 let mut t_idx = tokens.len() - 1;
@@ -1574,6 +1645,14 @@ impl<'a> CompiledStyleSheet<'a> {
                 }
                 if !valid {
                     continue;
+                }
+
+                if has_content_decl {
+                    match pseudo {
+                        PseudoElement::Before => sheet.has_before = true,
+                        PseudoElement::After => sheet.has_after = true,
+                        PseudoElement::None => {}
+                    }
                 }
 
                 let specificity = selector_part_specificity(part);
@@ -1600,6 +1679,7 @@ impl<'a> CompiledStyleSheet<'a> {
                     rule_idx,
                     specificity,
                     kind,
+                    pseudo,
                     subject,
                     steps,
                 });
@@ -1648,6 +1728,74 @@ impl<'a> CompiledStyleSheet<'a> {
         viewport_width: u32,
         parent_vars: &Rc<HashMap<String, String>>,
     ) -> ResolvedStyle {
+        self.resolve_with_pseudo(
+            tag,
+            id,
+            classes,
+            attrs,
+            child_pos,
+            sibling_count,
+            ancestors,
+            inline_decls,
+            viewport_width,
+            parent_vars,
+            PseudoElement::None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_pseudo_element_style(
+        &self,
+        tag: &str,
+        id: Option<&str>,
+        classes: &[String],
+        attrs: &[(String, String)],
+        child_pos: usize,
+        sibling_count: usize,
+        ancestors: &[Rc<AncestorInfo>],
+        viewport_width: u32,
+        parent_vars: &Rc<HashMap<String, String>>,
+        target: PseudoElement,
+    ) -> Option<ResolvedStyle> {
+        let should_run = match target {
+            PseudoElement::Before => self.has_before,
+            PseudoElement::After => self.has_after,
+            PseudoElement::None => return None,
+        };
+        if !should_run {
+            return None;
+        }
+        let st = self.resolve_with_pseudo(
+            tag,
+            id,
+            classes,
+            attrs,
+            child_pos,
+            sibling_count,
+            ancestors,
+            &[],
+            viewport_width,
+            parent_vars,
+            target,
+        );
+        (st.content.is_some() && st.display != "none").then_some(st)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_with_pseudo(
+        &self,
+        tag: &str,
+        id: Option<&str>,
+        classes: &[String],
+        attrs: &[(String, String)],
+        child_pos: usize,
+        sibling_count: usize,
+        ancestors: &[Rc<AncestorInfo>],
+        inline_decls: &[Declaration],
+        viewport_width: u32,
+        parent_vars: &Rc<HashMap<String, String>>,
+        target_pseudo: PseudoElement,
+    ) -> ResolvedStyle {
         let mut normal_raw: Vec<(usize, (u16, u16, u16))> = Vec::new();
         let mut hover_raw: Vec<(usize, (u16, u16, u16))> = Vec::new();
         let mut focus_raw: Vec<(usize, (u16, u16, u16))> = Vec::new();
@@ -1655,7 +1803,16 @@ impl<'a> CompiledStyleSheet<'a> {
         let mut test_bucket = |bucket: &[usize]| {
             for &p_idx in bucket {
                 let p = &self.parts[p_idx];
-                if p.matches(tag, id, classes, attrs, child_pos, sibling_count, ancestors) {
+                if p.matches(
+                    tag,
+                    id,
+                    classes,
+                    attrs,
+                    child_pos,
+                    sibling_count,
+                    ancestors,
+                    target_pseudo,
+                ) {
                     match p.kind {
                         MatchKind::Normal => normal_raw.push((p.rule_idx, p.specificity)),
                         MatchKind::Hover => hover_raw.push((p.rule_idx, p.specificity)),
@@ -1686,8 +1843,13 @@ impl<'a> CompiledStyleSheet<'a> {
         let hover_matches = coalesce_rule_matches(hover_raw, self.rules);
         let focus_matches = coalesce_rule_matches(focus_raw, self.rules);
 
+        let eff_tag = if target_pseudo == PseudoElement::None {
+            tag
+        } else {
+            "span"
+        };
         finish_resolved_style(
-            tag,
+            eff_tag,
             viewport_width,
             parent_vars,
             inline_decls,
@@ -2009,20 +2171,83 @@ fn parse_grid_span(spec: Option<&str>) -> (Option<usize>, usize) {
     (None, 1)
 }
 
-/// CSS `grid-template-columns` kuralını (`repeat(3, 1fr)`, `200px 1fr 1fr`, `1fr 2fr`)
-/// gerçek sütun genişlikleri listesine çevirir.
+fn parse_grid_len_px(raw: &str, avail_w: u32) -> Option<u32> {
+    let t = raw.trim().to_ascii_lowercase();
+    if let Some(px) = t.strip_suffix("px") {
+        return px.trim().parse::<f32>().ok().map(|v| v.round().max(0.0) as u32);
+    }
+    if let Some(rem) = t.strip_suffix("rem").or_else(|| t.strip_suffix("em")) {
+        return rem
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .map(|v| (v * 16.0).round().max(0.0) as u32);
+    }
+    if let Some(pct) = t.strip_suffix('%') {
+        return pct
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .map(|v| ((avail_w as f32) * v.clamp(0.0, 100.0) / 100.0).round() as u32);
+    }
+    None
+}
+
+fn parse_grid_track_minmax(track: &str, avail_w: u32) -> (u32, bool, Option<u32>) {
+    let t = track.trim();
+    if let Some(inner) = t.strip_prefix("minmax(").and_then(|s| s.strip_suffix(')'))
+        && let Some((min_s, max_s)) = inner.split_once(',')
+    {
+        let min_px = parse_grid_len_px(min_s, avail_w).unwrap_or(120).max(40);
+        let max_trim = max_s.trim();
+        let is_fr = max_trim.ends_with("fr") || max_trim == "auto";
+        let max_px = if is_fr {
+            None
+        } else {
+            parse_grid_len_px(max_trim, avail_w).map(|v| v.max(min_px))
+        };
+        return (min_px, is_fr, max_px);
+    }
+    if let Some(px) = parse_grid_len_px(t, avail_w) {
+        let p = px.max(40);
+        return (p, false, Some(p));
+    }
+    (40, true, None)
+}
+
+/// CSS `grid-template-columns` kuralını (`repeat(auto-fit, minmax(180px, 1fr))`, `repeat(3, 1fr)`,
+/// `200px 1fr 1fr`, `1fr 2fr`) gerçek sütun genişlikleri listesine çevirir.
 fn parse_grid_column_widths(spec: Option<&str>, avail_w: u32, gap: u32) -> Vec<u32> {
     let raw = spec.unwrap_or("").trim().to_lowercase();
-    if let Some(inner) = raw
-        .strip_prefix("repeat(")
-        .and_then(|s| s.strip_suffix(')'))
-        && let Some((cnt_str, _)) = inner.split_once(',')
-        && let Ok(cnt) = cnt_str.trim().parse::<u32>()
-    {
-        let c = cnt.clamp(1, 8);
-        let total_gaps = gap.saturating_mul(c.saturating_sub(1));
-        let col_w = avail_w.saturating_sub(total_gaps) / c;
-        return vec![col_w.max(40); c as usize];
+    if let Some(inner) = raw.strip_prefix("repeat(").and_then(|s| s.strip_suffix(')')) {
+        let parts = split_top_level(inner, ',');
+        if parts.len() == 2 {
+            let cnt_str = parts[0].trim();
+            let track_str = parts[1].trim();
+            let (min_px, is_fr, max_px) = parse_grid_track_minmax(track_str, avail_w);
+            if matches!(cnt_str, "auto-fit" | "auto-fill") {
+                let step = min_px.saturating_add(gap).max(40);
+                let cols = (avail_w.saturating_add(gap) / step).clamp(1, 8);
+                if is_fr {
+                    let total_gaps = gap.saturating_mul(cols.saturating_sub(1));
+                    let col_w = avail_w.saturating_sub(total_gaps) / cols;
+                    return vec![col_w.max(min_px).min(avail_w.max(40)); cols as usize];
+                }
+                let col_w = max_px.unwrap_or(min_px).min(avail_w.max(40)).max(40);
+                return vec![col_w; cols as usize];
+            }
+            if let Ok(cnt) = cnt_str.parse::<u32>() {
+                let c = cnt.clamp(1, 8);
+                if is_fr || max_px.is_none() {
+                    let total_gaps = gap.saturating_mul(c.saturating_sub(1));
+                    let col_w = avail_w.saturating_sub(total_gaps) / c;
+                    return vec![col_w.max(40); c as usize];
+                }
+                if let Some(px) = max_px {
+                    return vec![px.min(avail_w.max(40)).max(40); c as usize];
+                }
+            }
+        }
     }
 
     let tokens: Vec<&str> = raw.split_whitespace().take(8).collect();
@@ -2585,6 +2810,46 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
                 "capitalize" => style.text_transform = Some(3),
                 _ => {}
             }
+        }
+        "text-overflow" => {
+            let clean = raw_val
+                .trim()
+                .strip_suffix("!important")
+                .unwrap_or(raw_val.trim())
+                .trim()
+                .to_lowercase();
+            if clean == "ellipsis" {
+                style.text_overflow_ellipsis = true;
+            } else if clean == "clip" {
+                style.text_overflow_ellipsis = false;
+            }
+        }
+        "aspect-ratio" => {
+            let clean = raw_val
+                .trim()
+                .strip_suffix("!important")
+                .unwrap_or(raw_val.trim())
+                .trim()
+                .to_lowercase();
+            if matches!(clean.as_str(), "auto" | "none" | "initial" | "unset") {
+                style.aspect_ratio_milli = None;
+            } else if let Some((w_s, h_s)) = clean.split_once('/') {
+                if let (Ok(w), Ok(h)) = (w_s.trim().parse::<f64>(), h_s.trim().parse::<f64>())
+                    && w > 0.0
+                    && h > 0.0
+                {
+                    style.aspect_ratio_milli =
+                        Some(((w / h) * 1000.0).round().clamp(50.0, 20_000.0) as u32);
+                }
+            } else if let Ok(r) = clean.parse::<f64>()
+                && r > 0.0
+            {
+                style.aspect_ratio_milli =
+                    Some((r * 1000.0).round().clamp(50.0, 20_000.0) as u32);
+            }
+        }
+        "content" => {
+            style.content = parse_css_content_value(raw_val);
         }
         "letter-spacing" => {
             let clean = raw_val
@@ -3289,6 +3554,7 @@ fn resolve_element_style_pos(
                     PseudoFlags {
                         hover: part.contains(":hover"),
                         focus: true,
+                        pseudo_elem: PseudoElement::None,
                     },
                 ) {
                     let spec = selector_part_specificity(part);
@@ -3307,6 +3573,7 @@ fn resolve_element_style_pos(
                     PseudoFlags {
                         hover: true,
                         focus: false,
+                        pseudo_elem: PseudoElement::None,
                     },
                 ) {
                     let spec = selector_part_specificity(part);
@@ -3699,6 +3966,122 @@ pub fn wrap_text(text: &str, max_width: u32, font_size: u32) -> Vec<String> {
     wrap_text_styled(text, max_width, font_size, None, 400, false)
 }
 
+fn parse_css_content_value(raw_val: &str) -> Option<String> {
+    let clean = raw_val
+        .trim()
+        .strip_suffix("!important")
+        .unwrap_or(raw_val.trim())
+        .trim();
+    let lower = clean.to_ascii_lowercase();
+    if lower.is_empty() || matches!(lower.as_str(), "none" | "normal" | "initial" | "unset") {
+        return None;
+    }
+    let first = clean.chars().next()?;
+    if first != '"' && first != '\'' {
+        return None;
+    }
+    let inner = clean.strip_prefix(first)?.strip_suffix(first)?;
+    let mut out = String::with_capacity(inner.len());
+    let chars: Vec<char> = inner.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next == 'n' {
+                out.push('\n');
+                i += 2;
+                continue;
+            }
+            if next == 't' {
+                out.push('\t');
+                i += 2;
+                continue;
+            }
+            if next.is_ascii_hexdigit() {
+                let mut hex = String::new();
+                let mut j = i + 1;
+                while j < chars.len() && hex.len() < 6 && chars[j].is_ascii_hexdigit() {
+                    hex.push(chars[j]);
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == ' ' {
+                    j += 1;
+                }
+                if let Ok(code) = u32::from_str_radix(&hex, 16)
+                    && let Some(c) = char::from_u32(code)
+                {
+                    out.push(c);
+                    i = j;
+                    continue;
+                }
+            }
+            out.push(next);
+            i += 2;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+fn truncate_with_ellipsis(
+    text: &str,
+    max_w: u32,
+    font_size: u32,
+    font_family: Option<&str>,
+    font_weight: u16,
+    is_italic: bool,
+    letter_spacing: i16,
+) -> String {
+    let full_w = measure_text_px_with_spacing(
+        text,
+        font_size,
+        font_family,
+        font_weight,
+        is_italic,
+        letter_spacing,
+    );
+    if full_w <= max_w || text.is_empty() {
+        return text.to_string();
+    }
+    let dots = "...";
+    let dots_w = measure_text_px_with_spacing(
+        dots,
+        font_size,
+        font_family,
+        font_weight,
+        is_italic,
+        letter_spacing,
+    );
+    if max_w <= dots_w {
+        return dots.to_string();
+    }
+    let char_indices: Vec<usize> = text.char_indices().map(|(idx, _)| idx).collect();
+    let mut lo = 0usize;
+    let mut hi = char_indices.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let end = char_indices.get(mid).copied().unwrap_or(text.len());
+        let cand = format!("{}{dots}", text[..end].trim_end());
+        let w = measure_text_px_with_spacing(
+            &cand,
+            font_size,
+            font_family,
+            font_weight,
+            is_italic,
+            letter_spacing,
+        );
+        if w <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let end = char_indices.get(lo).copied().unwrap_or(text.len());
+    format!("{}{dots}", text[..end].trim_end())
+}
+
 /// Bir HTML sayfasının `<body>` etiketine uygulanan arka plan rengini (`background-color` / `background`)
 /// CSS kurallarından, satır içi `style="..."` veya `bgcolor="..."` özelliğinden çözer.
 pub fn resolve_body_background(root: &DomNode, rules: &[CssRule]) -> Option<String> {
@@ -3798,6 +4181,18 @@ pub fn compute_layout_with_images_and_scrolls(
     image_sizes: &HashMap<String, (u32, u32)>,
     scroll_offsets: &HashMap<String, i32>,
 ) -> Vec<LayoutBox> {
+    compute_layout_full(root, rules, viewport_width, image_sizes, scroll_offsets).0
+}
+
+/// Yerleşim kutularıyla birlikte sayfadaki tüm `#id`, `<a name="...">` ve `data-anka-ref`
+/// hedeflerinin son dikey (`y`) konumlarını döndürür (`#fragment` atlama ve `scrollIntoView` için).
+pub fn compute_layout_full(
+    root: &DomNode,
+    rules: &[CssRule],
+    viewport_width: u32,
+    image_sizes: &HashMap<String, (u32, u32)>,
+    scroll_offsets: &HashMap<String, i32>,
+) -> (Vec<LayoutBox>, Vec<(String, u32)>) {
     let mut boxes = Vec::new();
     let mut current_y: u32 = 16;
     let base_x: u32 = 16;
@@ -3807,11 +4202,13 @@ pub fn compute_layout_with_images_and_scrolls(
 
     let root_vars = extract_root_css_vars(rules, viewport_width);
     let sheet = CompiledStyleSheet::compile(rules, viewport_width);
+    let anchor_spans = Rc::new(RefCell::new(Vec::<AnchorSpan>::new()));
     let initial_ctx = NodeContext {
         tag: "body".to_string(),
         viewport_width,
         inherited_css_vars: root_vars,
         scroll_offsets: Rc::new(scroll_offsets.clone()),
+        anchor_spans: Some(Rc::clone(&anchor_spans)),
         ..Default::default()
     };
 
@@ -3828,8 +4225,29 @@ pub fn compute_layout_with_images_and_scrolls(
         &mut boxes,
     );
 
+    let mut anchors: Vec<(String, u32)> = Vec::new();
+    let mut seen = HashMap::<String, usize>::new();
+    for span in anchor_spans.borrow().iter() {
+        let s = span.start.min(boxes.len());
+        let e = span.end.min(boxes.len());
+        let resolved_y = if s < e {
+            boxes[s..e]
+                .iter()
+                .filter(|b| !b.hidden_by_visibility)
+                .map(|b| b.y)
+                .min()
+                .unwrap_or(span.fallback_y)
+        } else {
+            span.fallback_y
+        };
+        if let std::collections::hash_map::Entry::Vacant(v) = seen.entry(span.key.clone()) {
+            v.insert(anchors.len());
+            anchors.push((span.key.clone(), resolved_y));
+        }
+    }
+
     boxes.retain(|b| !b.hidden_by_visibility);
-    boxes
+    (boxes, anchors)
 }
 
 fn find_option_info(node: &DomNode, selected_only: bool) -> Option<(String, String)> {
@@ -3855,8 +4273,236 @@ fn find_option_info(node: &DomNode, selected_only: bool) -> Option<(String, Stri
     None
 }
 
+fn aspect_height_for_width(w: u32, aspect_ratio_milli: Option<u32>) -> Option<u32> {
+    let ratio = aspect_ratio_milli?;
+    if ratio == 0 || w == 0 {
+        return None;
+    }
+    Some(((w as f64 * 1000.0) / ratio as f64).round().clamp(16.0, 2000.0) as u32)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_pseudo_element_box(
+    pseudo_style: &ResolvedStyle,
+    parent_ctx: &NodeContext,
+    base_x: u32,
+    avail_width: u32,
+    current_y: &mut u32,
+    inline_x: &mut u32,
+    last_inline_height: &mut u32,
+    boxes: &mut Vec<LayoutBox>,
+) {
+    let Some(raw_content) = &pseudo_style.content else {
+        return;
+    };
+    let ls = pseudo_style
+        .letter_spacing
+        .or(parent_ctx.inherited_letter_spacing)
+        .unwrap_or(0);
+    let tt = pseudo_style
+        .text_transform
+        .or(parent_ctx.inherited_text_transform)
+        .unwrap_or(0);
+    let rendered = apply_text_transform(raw_content, tt);
+    let weight = pseudo_style
+        .font_weight
+        .or(parent_ctx.inherited_font_weight)
+        .unwrap_or(if pseudo_style.font_bold.unwrap_or(false) { 700 } else { 400 });
+    let is_italic = pseudo_style
+        .font_italic
+        .or(parent_ctx.inherited_italic)
+        .unwrap_or(false);
+    let color = if pseudo_style.color == "black" {
+        parent_ctx
+            .inherited_color
+            .clone()
+            .unwrap_or_else(|| "black".to_string())
+    } else {
+        pseudo_style.color.clone()
+    };
+    let fam = pseudo_style
+        .font_family
+        .clone()
+        .or_else(|| parent_ctx.inherited_font_family.clone());
+    let pad_l = pseudo_style.padding_left;
+    let pad_r = pseudo_style.padding_right;
+    let pad_t = pseudo_style.padding_top;
+    let pad_b = pseudo_style.padding_bottom;
+    let pad = pseudo_style.padding;
+    let line_h = pseudo_style
+        .line_height
+        .map_or(pseudo_style.font_size + 10, |lh| lh.resolve(pseudo_style.font_size))
+        + pad_t
+        + pad_b;
+    let text_w = measure_text_px_with_spacing(
+        &rendered,
+        pseudo_style.font_size,
+        fam.as_deref(),
+        weight,
+        is_italic,
+        ls,
+    );
+    let box_w = pseudo_style
+        .width
+        .map(|s| s.resolve(avail_width))
+        .unwrap_or_else(|| {
+            if rendered.is_empty() {
+                (pad_l + pad_r).max(6)
+            } else {
+                text_w + pad_l + pad_r + 8
+            }
+        })
+        .clamp(6, avail_width.max(6));
+    let box_h = pseudo_style
+        .height
+        .map(|s| s.resolve(line_h))
+        .unwrap_or(line_h)
+        .max(6);
+
+    if pseudo_style.display == "block" {
+        if *inline_x > base_x {
+            *current_y += (*last_inline_height).max(line_h) + 8;
+            *inline_x = base_x;
+            *last_inline_height = 0;
+        }
+        boxes.push(LayoutBox {
+            tag: "pseudo".to_string(),
+            text: rendered,
+            x: base_x,
+            y: *current_y,
+            width: box_w.max(avail_width.min(box_w)),
+            height: box_h,
+            color,
+            bg_color: pseudo_style.bg_color.clone(),
+            border_color: pseudo_style.border_color.clone(),
+            border_sides: pseudo_style.border_sides,
+            border_radius: pseudo_style.border_radius,
+            font_size: pseudo_style.font_size,
+            padding: pad,
+            text_align: pseudo_style.text_align.clone(),
+            is_bold: weight >= 600,
+            font_weight: weight,
+            is_italic,
+            font_family: fam,
+            letter_spacing: ls,
+            z_index: pseudo_style.z_index.max(parent_ctx.inherited_z_index),
+            opacity_pct: pseudo_style
+                .opacity_pct
+                .or(parent_ctx.inherited_opacity_pct)
+                .unwrap_or(100),
+            hidden_by_visibility: parent_ctx.visibility_hidden,
+            ..Default::default()
+        });
+        *current_y += box_h + pseudo_style.margin_bottom.max(6);
+        return;
+    }
+
+    if *inline_x + box_w > base_x + avail_width && *inline_x > base_x {
+        *current_y += (*last_inline_height).max(box_h) + 6;
+        *inline_x = base_x;
+        *last_inline_height = 0;
+    }
+    boxes.push(LayoutBox {
+        tag: "pseudo".to_string(),
+        text: rendered,
+        x: *inline_x,
+        y: *current_y,
+        width: box_w,
+        height: box_h,
+        color,
+        bg_color: pseudo_style.bg_color.clone(),
+        border_color: pseudo_style.border_color.clone(),
+        border_sides: pseudo_style.border_sides,
+        border_radius: pseudo_style.border_radius,
+        font_size: pseudo_style.font_size,
+        padding: pad,
+        text_align: pseudo_style.text_align.clone(),
+        href: parent_ctx.href.clone(),
+        onclick: parent_ctx.onclick.clone(),
+        is_bold: weight >= 600,
+        font_weight: weight,
+        is_italic,
+        font_family: fam,
+        letter_spacing: ls,
+        z_index: pseudo_style.z_index.max(parent_ctx.inherited_z_index),
+        opacity_pct: pseudo_style
+            .opacity_pct
+            .or(parent_ctx.inherited_opacity_pct)
+            .unwrap_or(100),
+        hidden_by_visibility: parent_ctx.visibility_hidden,
+        ..Default::default()
+    });
+    *inline_x += box_w + 4;
+    *last_inline_height = (*last_inline_height).max(box_h);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn layout_node(
+    node: &DomNode,
+    ctx: &NodeContext,
+    sheet: &CompiledStyleSheet<'_>,
+    image_sizes: &HashMap<String, (u32, u32)>,
+    base_x: u32,
+    avail_width: u32,
+    current_y: &mut u32,
+    inline_x: &mut u32,
+    last_inline_height: &mut u32,
+    boxes: &mut Vec<LayoutBox>,
+) {
+    let start_idx = boxes.len();
+    let start_y = *current_y;
+    layout_node_inner(
+        node,
+        ctx,
+        sheet,
+        image_sizes,
+        base_x,
+        avail_width,
+        current_y,
+        inline_x,
+        last_inline_height,
+        boxes,
+    );
+    if let Some(spans) = &ctx.anchor_spans
+        && let NodeType::Element(tag) = &node.node_type
+        && !matches!(
+            tag.as_str(),
+            "head" | "style" | "script" | "title" | "noscript" | "template" | "datalist" | "option"
+        )
+        && node.get_attribute("hidden").is_none()
+    {
+        let end_idx = boxes.len();
+        let has_id = node
+            .get_attribute("id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_name = (tag == "a")
+            .then(|| {
+                node.get_attribute("name")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .flatten();
+        let has_ref = node
+            .get_attribute("data-anka-ref")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if has_id.is_some() || has_name.is_some() || has_ref.is_some() {
+            let mut list = spans.borrow_mut();
+            for key in [has_id, has_name, has_ref].into_iter().flatten() {
+                list.push(AnchorSpan {
+                    key: key.to_string(),
+                    start: start_idx,
+                    end: end_idx,
+                    fallback_y: start_y,
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_node_inner(
     node: &DomNode,
     ctx: &NodeContext,
     sheet: &CompiledStyleSheet<'_>,
@@ -4222,6 +4868,28 @@ fn layout_node(
 
                 let (img_w, img_h) = match (req_w, req_h, image_sizes.get(&src)) {
                     (Some(w), Some(h), _) => (w.clamp(16, max_img_w), h.clamp(16, 480)),
+                    (Some(w), None, _) if img_style.aspect_ratio_milli.is_some() => {
+                        let cw = w.clamp(16, max_img_w);
+                        let ch = aspect_height_for_width(cw, img_style.aspect_ratio_milli)
+                            .unwrap_or(140)
+                            .clamp(16, 480);
+                        (cw, ch)
+                    }
+                    (None, Some(h), _) if img_style.aspect_ratio_milli.is_some() => {
+                        let ch = h.clamp(16, 480);
+                        let ratio = img_style.aspect_ratio_milli.unwrap_or(1000);
+                        let cw = ((ch as f64 * ratio as f64) / 1000.0)
+                            .round()
+                            .clamp(16.0, max_img_w as f64) as u32;
+                        (cw, ch)
+                    }
+                    (None, None, None) if img_style.aspect_ratio_milli.is_some() => {
+                        let cw = 280.clamp(16, max_img_w);
+                        let ch = aspect_height_for_width(cw, img_style.aspect_ratio_milli)
+                            .unwrap_or(140)
+                            .clamp(16, 480);
+                        (cw, ch)
+                    }
                     (Some(w), None, Some(&(nat_w, nat_h))) if nat_w > 0 => {
                         let cw = w.clamp(16, max_img_w);
                         let ch = ((nat_h as u64 * cw as u64) / nat_w as u64) as u32;
@@ -4723,6 +5391,43 @@ fn layout_node(
             }
 
             // Ebeveyn bağlamını miras alarak çocuklara aktarılacak `next_ctx` oluştur:
+            let allow_pseudo = !matches!(
+                tag_name.as_str(),
+                "img" | "input" | "textarea" | "select" | "hr" | "br" | "svg" | "progress"
+            );
+            let before_style = if allow_pseudo {
+                sheet.resolve_pseudo_element_style(
+                    tag_name,
+                    own.id.as_deref(),
+                    &own.classes,
+                    &own.attrs,
+                    elem_pos,
+                    sib_count,
+                    &ctx.ancestors,
+                    ctx.viewport_width,
+                    &own_style.css_vars,
+                    PseudoElement::Before,
+                )
+            } else {
+                None
+            };
+            let after_style = if allow_pseudo {
+                sheet.resolve_pseudo_element_style(
+                    tag_name,
+                    own.id.as_deref(),
+                    &own.classes,
+                    &own.attrs,
+                    elem_pos,
+                    sib_count,
+                    &ctx.ancestors,
+                    ctx.viewport_width,
+                    &own_style.css_vars,
+                    PseudoElement::After,
+                )
+            } else {
+                None
+            };
+
             let own_id_for_scroll = own.id.clone();
             let mut next_ctx = ctx.clone();
             next_ctx.visibility_hidden = eff_hidden;
@@ -4903,9 +5608,13 @@ fn layout_node(
                 *flow_y += own_style.margin_top;
             }
 
-            next_ctx.parent_has_inline_children = node.children.iter().any(|ch| {
-                matches!(&ch.node_type, NodeType::Element(t) if is_inline_html_tag(t))
-            });
+            next_ctx.parent_has_inline_children = before_style
+                .as_ref()
+                .is_some_and(|s| s.display != "block")
+                || after_style.as_ref().is_some_and(|s| s.display != "block")
+                || node.children.iter().any(|ch| {
+                    matches!(&ch.node_type, NodeType::Element(t) if is_inline_html_tag(t))
+                });
 
             let is_table = tag_name == "table";
             let is_table_row = tag_name == "tr";
@@ -6187,6 +6896,18 @@ fn layout_node(
                     .filter(|c| matches!(c.node_type, NodeType::Element(_)))
                     .count()
                     .max(1);
+                if let Some(ref bs) = before_style {
+                    emit_pseudo_element_box(
+                        bs,
+                        &next_ctx,
+                        inner_x,
+                        inner_w,
+                        flow_y,
+                        &mut inner_inline_x,
+                        &mut inner_inline_h,
+                        boxes,
+                    );
+                }
                 let mut child_pos = 0usize;
                 for child in &node.children {
                     let mut child_ctx = next_ctx.clone();
@@ -6273,6 +6994,19 @@ fn layout_node(
                     );
                 }
 
+                if let Some(ref afs) = after_style {
+                    emit_pseudo_element_box(
+                        afs,
+                        &next_ctx,
+                        inner_x,
+                        inner_w,
+                        flow_y,
+                        &mut inner_inline_x,
+                        &mut inner_inline_h,
+                        boxes,
+                    );
+                }
+
                 if inner_inline_x > inner_x {
                     *flow_y += inner_inline_h + 8;
                 }
@@ -6285,6 +7019,11 @@ fn layout_node(
                 let mut total_h = natural_h;
                 if let Some(min_h_spec) = own_style.min_height {
                     total_h = total_h.max(min_h_spec.resolve(anchor.3).max(pad_t + pad_b + 12));
+                }
+                if own_style.height.is_none()
+                    && let Some(ah) = aspect_height_for_width(box_avail_w, own_style.aspect_ratio_milli)
+                {
+                    total_h = total_h.max(ah);
                 }
                 if let Some(h_spec) = own_style.height {
                     total_h = h_spec.resolve(anchor.3).max(pad_t + pad_b + 12);
@@ -6317,6 +7056,18 @@ fn layout_node(
                     .filter(|c| matches!(c.node_type, NodeType::Element(_)))
                     .count()
                     .max(1);
+                if let Some(ref bs) = before_style {
+                    emit_pseudo_element_box(
+                        bs,
+                        &next_ctx,
+                        flow_base_x,
+                        box_avail_w,
+                        flow_y,
+                        flow_inline_x,
+                        flow_inline_h,
+                        boxes,
+                    );
+                }
                 let mut child_pos = 0usize;
                 for child in &node.children {
                     let mut child_ctx = next_ctx.clone();
@@ -6339,6 +7090,19 @@ fn layout_node(
                     );
                 }
 
+                if let Some(ref afs) = after_style {
+                    emit_pseudo_element_box(
+                        afs,
+                        &next_ctx,
+                        flow_base_x,
+                        box_avail_w,
+                        flow_y,
+                        flow_inline_x,
+                        flow_inline_h,
+                        boxes,
+                    );
+                }
+
                 if !is_inline_tag && *flow_inline_x > flow_base_x {
                     *flow_y += *flow_inline_h + 12;
                     *flow_inline_x = flow_base_x;
@@ -6350,6 +7114,15 @@ fn layout_node(
                     let min_end = block_start_y + min_h_spec.resolve(anchor.3);
                     if *flow_y < min_end {
                         *flow_y = min_end;
+                    }
+                }
+                if !is_inline_tag
+                    && own_style.height.is_none()
+                    && let Some(ah) = aspect_height_for_width(box_avail_w, own_style.aspect_ratio_milli)
+                {
+                    let ar_end = block_start_y + ah;
+                    if *flow_y < ar_end {
+                        *flow_y = ar_end;
                     }
                 }
                 if !is_inline_tag
@@ -6566,7 +7339,23 @@ fn layout_node(
                 let words: Vec<&str> = text.split_whitespace().collect();
 
                 if is_nowrap && !words.is_empty() {
-                    let single_line = words.join(" ");
+                    let is_ellipsis =
+                        style.overflow == OverflowMode::Hidden && style.text_overflow_ellipsis;
+                    let raw_line = words.join(" ");
+                    let max_box_w = effective_box_width(avail_width, &style).max(40);
+                    let single_line = if is_ellipsis {
+                        truncate_with_ellipsis(
+                            &raw_line,
+                            max_box_w.saturating_sub(extra_w),
+                            style.font_size,
+                            style.font_family.as_deref(),
+                            text_font_weight,
+                            text_is_italic,
+                            ls,
+                        )
+                    } else {
+                        raw_line
+                    };
                     let single_w = (measure_text_px_with_spacing(
                         &single_line,
                         style.font_size,
@@ -6581,7 +7370,11 @@ fn layout_node(
                         *inline_x = base_x;
                         *last_inline_height = 0;
                     }
-                    let clamped_w = single_w.min(ctx.viewport_width.max(avail_width));
+                    let clamped_w = if is_ellipsis {
+                        single_w.min(max_box_w)
+                    } else {
+                        single_w.min(ctx.viewport_width.max(avail_width))
+                    };
                     boxes.push(LayoutBox {
                         tag: current_tag.to_string(),
                         text: single_line,
@@ -6787,6 +7580,8 @@ fn layout_node(
                 text.clone()
             };
 
+            let is_ellipsis =
+                is_nowrap && style.overflow == OverflowMode::Hidden && style.text_overflow_ellipsis;
             let inner_wrap_w = width.saturating_sub(pad * 2 + 12).max(60);
             let lines: Vec<String> = if is_pre {
                 let raw_lines: Vec<String> = formatted_text
@@ -6799,7 +7594,21 @@ fn layout_node(
                     raw_lines
                 }
             } else if is_nowrap {
-                vec![formatted_text.split_whitespace().collect::<Vec<_>>().join(" ")]
+                let single_raw = formatted_text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if is_ellipsis {
+                    let max_text_w = width.saturating_sub(pad * 2 + 12).max(20);
+                    vec![truncate_with_ellipsis(
+                        &single_raw,
+                        max_text_w,
+                        style.font_size,
+                        style.font_family.as_deref(),
+                        text_font_weight,
+                        text_is_italic,
+                        ls,
+                    )]
+                } else {
+                    vec![single_raw]
+                }
             } else {
                 wrap_text_styled_with_spacing(
                     &formatted_text,
@@ -6875,7 +7684,7 @@ fn layout_node(
             for (idx, line) in lines.into_iter().enumerate() {
                 let y = *current_y;
                 let h = if has_own_frame { base_line_h } else { line_height };
-                let box_w = if is_nowrap {
+                let box_w = if is_nowrap && !is_ellipsis {
                     (measure_text_px_with_spacing(
                         &line,
                         style.font_size,
@@ -9071,5 +9880,61 @@ mod tests {
                 .iter()
                 .any(|b| b.image_src.as_deref().is_some_and(|s| s.starts_with("data:image/svg+xml")))
         );
+    }
+
+    #[test]
+    fn test_v052_pseudo_ellipsis_autofit_grid_ve_aspect_ratio() {
+        let css = concat!(
+            ".etiket::before { content: \"[ON]\"; color: #2563eb; }",
+            ".etiket::after { content: \"!\"; color: #16a34a; }",
+            ".kisalt { width: 140px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }",
+            ".izgara { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; width: 600px; }",
+            ".oran { width: 200px; aspect-ratio: 2 / 1; background-color: #f8fafc; border: 1px solid #cbd5e1; }"
+        );
+        let html = concat!(
+            "<body>",
+            "<p class=\"etiket\">Anka</p>",
+            "<p class=\"kisalt\">Bu cok uzun bir baslik metnidir ve sigmaz</p>",
+            "<div class=\"izgara\"><div>K1</div><div>K2</div><div>K3</div><div>K4</div></div>",
+            "<img src=\"/video.png\" style=\"width: 320px; aspect-ratio: 16 / 9;\" />",
+            "<div class=\"oran\"><p>Oran</p></div>",
+            "</body>"
+        );
+        let dom = parse_html(html);
+        let rules = parse_css(css);
+        let boxes = compute_layout(&dom, &rules, 720);
+
+        let pos_before = boxes.iter().position(|b| b.text == "[ON]").expect("::before kutusu olmali");
+        let pos_main = boxes.iter().position(|b| b.text == "Anka").expect("Anka metni olmali");
+        let pos_after = boxes.iter().position(|b| b.text == "!").expect("::after kutusu olmali");
+        assert!(pos_before < pos_main && pos_main < pos_after);
+        assert_eq!(boxes[pos_before].color, "#2563eb");
+        assert_eq!(boxes[pos_after].color, "#16a34a");
+
+        let ell = boxes
+            .iter()
+            .find(|b| b.text.ends_with("..."))
+            .expect("text-overflow: ellipsis metni kisaltmali");
+        assert!(ell.width <= 140);
+        assert!(ell.text.len() < "Bu cok uzun bir baslik metnidir ve sigmaz".len());
+
+        let k1 = boxes.iter().find(|b| b.text == "K1").unwrap();
+        let k2 = boxes.iter().find(|b| b.text == "K2").unwrap();
+        let k3 = boxes.iter().find(|b| b.text == "K3").unwrap();
+        let k4 = boxes.iter().find(|b| b.text == "K4").unwrap();
+        assert_eq!(k1.y, k2.y);
+        assert_eq!(k2.y, k3.y);
+        assert!(k1.x < k2.x && k2.x < k3.x);
+        assert!(k4.y > k1.y, "4. kart alt satira inmeli (auto-fit 3 sutun)");
+
+        let vid = boxes.iter().find(|b| b.tag == "img").unwrap();
+        assert_eq!(vid.width, 320);
+        assert_eq!(vid.height, 180);
+
+        let oran_box = boxes
+            .iter()
+            .find(|b| b.tag == "div" && b.bg_color.as_deref() == Some("#f8fafc") && b.width == 200)
+            .expect(".oran kutusu olmali");
+        assert!(oran_box.height >= 100);
     }
 }

@@ -2,8 +2,8 @@
 // Çok Süreçli (Multi-Process) Sekme İzolasyonu, Anka Kalkan, Kalıcı Yer İmleri, Geçmiş & Çerezler,
 // DevTools, Sayfa İçi Arama (Ctrl+F), Yakınlaştırma (Zoom) ve Canlı HTML `<form>` / `<textarea>` Yönetimi (v0.3.4)
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -214,6 +214,8 @@ pub struct BrowserState {
     pub viewport_height: u32,
     /// Anka Kalkan (Reklam & İzleyici Engelleyici) açık mı?
     pub shield_enabled: bool,
+    /// Anka Kalkan site bazlı muafiyet listesi (`shield_exceptions.tsv`)
+    pub shield_exceptions: HashSet<String>,
     /// Tüm sekmeler arasında paylaşılan oturum ve HTTP çerez kavanozu
     pub cookies: CookieJar,
     /// Gizli sekmelere özgü yalnızca bellek içi çerez kavanozu (`cookies.tsv`'ye yazılmaz)
@@ -240,6 +242,8 @@ pub struct BrowserState {
     pub settings: BrowserSettings,
     /// Ayarların kaydedileceği TSV dosyası (`None` ise disk kaydı yapılmaz)
     settings_file: Option<PathBuf>,
+    /// Site bazlı Anka Kalkan muafiyet dosyası (`shield_exceptions.tsv`)
+    shield_exceptions_file: Option<PathBuf>,
     /// Açık ve kapalı sekmelerin kaydedileceği oturum kurtarma dosyası (`session.tsv`)
     session_file: Option<PathBuf>,
     suppress_session_persist: bool,
@@ -313,6 +317,199 @@ pub fn default_settings_path() -> Option<PathBuf> {
 /// Açık ve kapatılmış sekmelerin oturum kurtarma (`session.tsv`) dosya yolunu döndürür:
 pub fn default_session_path() -> Option<PathBuf> {
     default_config_file("session.tsv")
+}
+
+/// Site bazlı Anka Kalkan muafiyet (`shield_exceptions.tsv`) dosya yolunu döndürür:
+pub fn default_shield_exceptions_path() -> Option<PathBuf> {
+    default_config_file("shield_exceptions.tsv")
+}
+
+fn serialize_shield_exceptions(hosts: &HashSet<String>) -> String {
+    let mut sorted: Vec<&str> = hosts.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    let mut out = String::new();
+    for h in sorted {
+        let clean = h.trim().to_ascii_lowercase();
+        if !clean.is_empty() {
+            out.push_str(&clean);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn deserialize_shield_exceptions(raw: &str) -> HashSet<String> {
+    raw.lines()
+        .map(|l| l.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty() && !h.starts_with('#'))
+        .collect()
+}
+
+fn shield_host_key(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    if !matches!(parsed.scheme.as_str(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host.trim().to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+fn anchor_y_for_url(url: &str, anchors: &[(String, u32)]) -> Option<u32> {
+    let (_, raw_frag) = url.split_once('#')?;
+    let frag = raw_frag.trim();
+    if frag.is_empty() {
+        return None;
+    }
+    anchors
+        .iter()
+        .find(|(k, _)| k == frag)
+        .map(|(_, y)| *y)
+}
+
+fn extract_tag_attr_ci(tag_inner: &str, attr_name: &str) -> Option<String> {
+    let lower = tag_inner.to_ascii_lowercase();
+    let bytes = tag_inner.as_bytes();
+    let needle = format!("{attr_name}=");
+    let mut idx = 0usize;
+    while let Some(rel) = lower[idx..].find(&needle) {
+        let pos = idx + rel;
+        let prev_ok = pos == 0
+            || bytes[pos - 1].is_ascii_whitespace()
+            || bytes[pos - 1] == b'<';
+        if prev_ok {
+            let val_start = pos + needle.len();
+            let rest = tag_inner[val_start..].trim_start();
+            if let Some(after_q) = rest.strip_prefix('"') {
+                if let Some(end_q) = after_q.find('"') {
+                    return Some(anka_html::decode_html_entities(&after_q[..end_q]));
+                }
+            } else if let Some(after_q) = rest.strip_prefix('\'') {
+                if let Some(end_q) = after_q.find('\'') {
+                    return Some(anka_html::decode_html_entities(&after_q[..end_q]));
+                }
+            } else {
+                let end_u = rest
+                    .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                    .unwrap_or(rest.len());
+                return Some(anka_html::decode_html_entities(&rest[..end_u]));
+            }
+        }
+        idx = pos + 1;
+    }
+    None
+}
+
+/// Chrome/Firefox/Edge/Anka dışa aktarımlarındaki Netscape `bookmarks.html` dosyasını çözümler.
+pub fn parse_netscape_bookmarks_html(raw: &str) -> Vec<Bookmark> {
+    let mut out = Vec::new();
+    let mut folder_stack: Vec<String> = Vec::new();
+    let mut pending_folder: Option<String> = None;
+    let mut cur_href: Option<String> = None;
+    let mut cur_text = String::new();
+    let mut in_h3 = false;
+    let mut h3_text = String::new();
+
+    let mut pos = 0usize;
+    let bytes = raw.as_bytes();
+    while pos < raw.len() {
+        let Some(lt_rel) = raw[pos..].find('<') else {
+            let chunk = &raw[pos..];
+            if cur_href.is_some() {
+                cur_text.push_str(chunk);
+            } else if in_h3 {
+                h3_text.push_str(chunk);
+            }
+            break;
+        };
+        if lt_rel > 0 {
+            let chunk = &raw[pos..pos + lt_rel];
+            if cur_href.is_some() {
+                cur_text.push_str(chunk);
+            } else if in_h3 {
+                h3_text.push_str(chunk);
+            }
+        }
+        let tag_start = pos + lt_rel + 1;
+        let Some(gt_rel) = raw[tag_start..].find('>') else {
+            break;
+        };
+        let tag_inner = &raw[tag_start..tag_start + gt_rel];
+        pos = tag_start + gt_rel + 1;
+        // Skip comments if any
+        if tag_inner.starts_with("!--") {
+            continue;
+        }
+        let trimmed = tag_inner.trim();
+        let name = trimmed
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+
+        match name.as_str() {
+            "h3" => {
+                in_h3 = true;
+                h3_text.clear();
+            }
+            "/h3" => {
+                if in_h3 {
+                    let clean = anka_html::decode_html_entities(&h3_text).trim().to_string();
+                    if !clean.is_empty() {
+                        pending_folder = Some(clean);
+                    }
+                    in_h3 = false;
+                    h3_text.clear();
+                }
+            }
+            "dl" => {
+                folder_stack.push(pending_folder.take().unwrap_or_default());
+            }
+            "/dl" => {
+                folder_stack.pop();
+            }
+            "a" => {
+                if let Some(href) = extract_tag_attr_ci(tag_inner, "href") {
+                    let h = href.trim().to_string();
+                    if h.starts_with("http://")
+                        || h.starts_with("https://")
+                        || h.starts_with("file://")
+                    {
+                        cur_href = Some(h);
+                        cur_text.clear();
+                    }
+                }
+            }
+            "/a" => {
+                if let Some(href) = cur_href.take() {
+                    let title_decoded = anka_html::decode_html_entities(&cur_text)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let folder = folder_stack
+                        .iter()
+                        .rev()
+                        .find(|s| !s.trim().is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| "Genel".to_string());
+                    out.push(Bookmark {
+                        title: if title_decoded.is_empty() {
+                            href.clone()
+                        } else {
+                            title_decoded
+                        },
+                        url: href,
+                        folder,
+                    });
+                    cur_text.clear();
+                }
+            }
+            _ => {
+                let _ = bytes;
+            }
+        }
+    }
+    out
 }
 
 fn serialize_session(
@@ -825,12 +1022,25 @@ impl BrowserState {
             state.apply_settings_file_on_startup(sp);
         }
         if !cfg!(test)
+            && let Some(sh_p) = default_shield_exceptions_path()
+        {
+            state.apply_shield_exceptions_file(sh_p);
+        }
+        if !cfg!(test)
             && let Some(sess_p) = default_session_path()
         {
             let restore = initial_address == "http://anka.local/hosgeldiniz";
             state.apply_session_file_on_startup(sess_p, restore);
         }
         state
+    }
+
+    /// Site bazlı Anka Kalkan muafiyet dosyasını yükler ve kalıcı kayıt yolunu bağlar.
+    pub fn apply_shield_exceptions_file(&mut self, path: PathBuf) {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            self.shield_exceptions = deserialize_shield_exceptions(&raw);
+        }
+        self.shield_exceptions_file = Some(path);
     }
 
     /// Tarayıcı ayarlarını (`settings.tsv`) başlangıçta yükler ve `shield_enabled` bayrağına uygular.
@@ -1068,6 +1278,7 @@ impl BrowserState {
             viewport_width,
             viewport_height: 720,
             shield_enabled: true,
+            shield_exceptions: HashSet::new(),
             cookies,
             incognito_cookies: CookieJar::new(),
             local_storage,
@@ -1081,6 +1292,7 @@ impl BrowserState {
             local_storage_file,
             settings: BrowserSettings::default(),
             settings_file: None,
+            shield_exceptions_file: None,
             session_file: None,
             suppress_session_persist: false,
             pending_downloads: Vec::new(),
@@ -1147,6 +1359,12 @@ impl BrowserState {
     fn persist_settings(&self) {
         let content = serialize_settings(&self.settings);
         Self::write_config_file(&self.settings_file, &content);
+    }
+
+    /// Site bazlı Anka Kalkan muafiyetlerini `shield_exceptions.tsv` dosyasına yazar.
+    fn persist_shield_exceptions(&self) {
+        let content = serialize_shield_exceptions(&self.shield_exceptions);
+        Self::write_config_file(&self.shield_exceptions_file, &content);
     }
 
     #[allow(dead_code)]
@@ -1850,6 +2068,35 @@ impl BrowserState {
         )
     }
 
+    /// Netscape `bookmarks.html` içeriğinden tekil URL'leri (klasörleriyle) kalıcı yer imlerine aktarır.
+    pub fn import_bookmarks_html(&mut self, raw: &str) -> usize {
+        let parsed = parse_netscape_bookmarks_html(raw);
+        let mut added = 0usize;
+        for mut bm in parsed {
+            let clean_url = bm.url.trim().to_string();
+            if clean_url.is_empty() || self.bookmarks.iter().any(|b| b.url == clean_url) {
+                continue;
+            }
+            bm.url = clean_url;
+            if bm.folder.trim().is_empty() {
+                bm.folder = "Genel".to_string();
+            }
+            self.bookmarks.push(bm);
+            added += 1;
+        }
+        if added > 0 {
+            self.persist_bookmarks();
+        }
+        added
+    }
+
+    /// Diskten Netscape `bookmarks.html` dosyasını okuyup kalıcı yer imlerine aktarır.
+    pub fn import_bookmarks_html_file(&mut self, path: &Path) -> Result<usize, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("Yer imi HTML dosyasi okunamadi: {e}"))?;
+        Ok(self.import_bookmarks_html(&raw))
+    }
+
     /// Gezinme geçmişini açılabilir HTML raporu olarak `downloads/anka-gecmis.html` dosyasına aktarır.
     pub fn export_history_html(&mut self) -> Result<DownloadEntry, String> {
         let mut rows = String::new();
@@ -1942,6 +2189,9 @@ impl BrowserState {
             || url.starts_with("http://anka.local/okuma-modu")
             || url.starts_with("http://anka.local/gecmis")
             || url.starts_with("http://anka.local/yer-imleri-disa-aktar")
+            || url.starts_with("http://anka.local/yer-imleri-ice-aktar")
+            || url.starts_with("http://anka.local/kalkan-site-toggle")
+            || url.starts_with("http://anka.local/kalkan-muaf-")
             || url.starts_with("http://anka.local/indirilenler")
             || url == "http://anka.local/cerez-temizle"
             || url == "http://anka.local/cokme-testi"
@@ -2086,16 +2336,61 @@ impl BrowserState {
             _ => "Baglanti: UYARI — Sifresiz HTTP (SSL yok)",
         };
         let status = self.active().page.status_code;
-        let shield_txt = if self.shield_enabled {
-            format!("Acik ({} engellendi)", self.active().page.shield_blocked)
-        } else {
+        let cur_url = self.current_url();
+        let shield_txt = if !self.shield_enabled {
             "Kapali".to_string()
+        } else if self.is_site_shield_exception(cur_url) {
+            "Bu sitede muaf".to_string()
+        } else {
+            format!("Acik ({} engellendi)", self.active().page.shield_blocked)
         };
         let tema_txt = if self.is_dark_theme() { "Koyu" } else { "Acik" };
         let cookies_n = self.cookies.count();
         format!(
             "{conn} | HTTP {status} | Kalkan: {shield_txt} | Cerezler: {cookies_n} | Tema: {tema_txt}"
         )
+    }
+
+    pub fn is_site_shield_exception(&self, raw_url: &str) -> bool {
+        shield_host_key(raw_url).is_some_and(|h| self.shield_exceptions.contains(&h))
+    }
+
+    pub fn effective_shield_for_url(&self, raw_url: &str) -> bool {
+        self.shield_enabled && !self.is_site_shield_exception(raw_url)
+    }
+
+    pub fn is_current_site_shield_enabled(&self) -> bool {
+        self.effective_shield_for_url(self.current_url())
+    }
+
+    pub fn site_shield_button_label(&self) -> String {
+        if self.is_site_shield_exception(self.current_url()) {
+            "Bu Sitede Kalkan: Ac".to_string()
+        } else {
+            "Bu Sitede Kalkan: Kapat".to_string()
+        }
+    }
+
+    /// Aktif sitenin alan adını site bazlı Kalkan muafiyet listesine ekler/çıkarır ve sayfayı yeniler.
+    pub fn toggle_site_shield(&mut self) -> bool {
+        let Some(host) = shield_host_key(self.current_url()) else {
+            return self.is_current_site_shield_enabled();
+        };
+        if !self.shield_exceptions.remove(&host) {
+            self.shield_exceptions.insert(host);
+        }
+        self.persist_shield_exceptions();
+        let _ = self.reload_or_stop_async();
+        self.is_current_site_shield_enabled()
+    }
+
+    pub fn remove_site_shield_exception(&mut self, host: &str) -> bool {
+        let clean = host.trim().to_ascii_lowercase();
+        let removed = self.shield_exceptions.remove(&clean);
+        if removed {
+            self.persist_shield_exceptions();
+        }
+        removed
     }
 
     /// Adres çubuğuna yazılan sorgu için arama motoru kısayolları, yer imleri, geçmiş ve dahili sayfalardan otomatik tamamlama önerileri üretir.
@@ -2363,26 +2658,28 @@ impl BrowserState {
         let tab_info = format!("[Sekme {}/{}]{gizli}", self.active_tab + 1, self.tabs.len());
         if self.active().loading_url.is_some() {
             return format!(
-                "{} Yukleniyor... {tab_info} — Anka Browser v0.5.1",
+                "{} Yukleniyor... {tab_info} — Anka Browser v0.5.2",
                 self.loading_spinner_frame()
             );
         }
         match &self.active().page.page_title {
-            Some(t) => format!("{t} {tab_info} — Anka Browser v0.5.1"),
-            None => format!("Anka Browser v0.5.1 {tab_info} — Telek Engine"),
+            Some(t) => format!("{t} {tab_info} — Anka Browser v0.5.2"),
+            None => format!("Anka Browser v0.5.2 {tab_info} — Telek Engine"),
         }
     }
 
     pub fn shield_button_label(&self) -> String {
-        if self.shield_enabled {
-            let count = self.active().page.shield_blocked;
-            if count > 0 {
-                format!("🛡 Kalkan ({count})")
-            } else {
-                "🛡 Kalkan".to_string()
-            }
+        if !self.shield_enabled {
+            return "Kalkan: Kapali".to_string();
+        }
+        if self.is_site_shield_exception(self.current_url()) {
+            return "Kalkan: Site Muaf".to_string();
+        }
+        let count = self.active().page.shield_blocked;
+        if count > 0 {
+            format!("🛡 Kalkan ({count})")
         } else {
-            "Kalkan: Kapali".to_string()
+            "🛡 Kalkan".to_string()
         }
     }
 
@@ -2996,6 +3293,7 @@ impl BrowserState {
                 "<a class=\"pill\" href=\"http://anka.local/yer-imleri?tur=yerel\">Dahili (anka.local)</a>",
                 "<a class=\"pill\" href=\"http://anka.local/yer-imleri?tur=web\">Harici Web</a>",
                 "<a class=\"pill\" href=\"http://anka.local/yer-imleri-disa-aktar\">HTML Disa Aktar</a>",
+                "<a class=\"pill\" href=\"http://anka.local/yer-imleri-ice-aktar\">HTML Ice Aktar</a>",
                 "<a class=\"pill\" href=\"http://anka.local/indirilenler\">Indirilenler (Ctrl+J)</a>",
                 "</nav>",
                 "{}",
@@ -3014,6 +3312,39 @@ impl BrowserState {
             banner_html,
             safe_filter,
             html_items
+        )
+    }
+
+    fn build_bookmark_import_http_response(&self, banner: Option<&str>) -> String {
+        let banner_html = banner
+            .map(|msg| format!("<div id=\"duyuru\"><p>{}</p></div>", html_escape(msg)))
+            .unwrap_or_default();
+        format!(
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+                "<html><head><title>Yer Imleri HTML Ice Aktar</title><style>",
+                "h1 {{ color: #1e40af; background-color: #eff6ff; border: 1px solid #93c5fd; border-radius: 8px; padding: 8px; font-size: 26px; }}",
+                "p {{ color: #1e293b; font-size: 15px; }}",
+                ".pill {{ color: #1d4ed8; background-color: #dbeafe; border: 1px solid #60a5fa; border-radius: 6px; font-size: 14px; text-decoration: none; }}",
+                ".kart {{ background-color: #ecfdf5; border: 1px solid #6ee7b7; border-radius: 8px; padding: 10px; }}",
+                "#duyuru {{ color: #065f46; background-color: #d1fae5; border: 1px solid #34d399; border-radius: 8px; padding: 8px; }}",
+                "</style></head><body>",
+                "<h1>Netscape bookmarks.html Ice Aktarma</h1>",
+                "<nav><a class=\"pill\" href=\"http://anka.local/yer-imleri\">Yer Imlerine Don</a>",
+                "<a class=\"pill\" href=\"http://anka.local/hosgeldiniz\">Ana Sayfa</a></nav>",
+                "{}",
+                "<div class=\"kart\">",
+                "<p>Chrome, Firefox, Edge veya Anka Browser'dan disa aktarilan HTML dosyasinin yolunu girin veya HTML icerigini yapistirin (Toplam yer imi: {}):</p>",
+                "<form action=\"http://anka.local/yer-imleri-ice-aktar-yukle\" method=\"POST\">",
+                "<p>Dosya Yolu (.html):</p>",
+                "<input type=\"text\" name=\"dosya\" placeholder=\"/home/.../bookmarks.html\">",
+                "<p>Veya Netscape Bookmark HTML Icerigi:</p>",
+                "<textarea name=\"html\" placeholder=\"&lt;!DOCTYPE NETSCAPE-Bookmark-file-1&gt;...\"></textarea>",
+                "<input type=\"submit\" value=\"Yer Imlerini Ice Aktar\">",
+                "</form></div></body></html>"
+            ),
+            banner_html,
+            self.bookmarks.len()
         )
     }
 
@@ -3530,6 +3861,12 @@ impl BrowserState {
                 "<input type=\"text\" name=\"tema\" value=\"{}\" placeholder=\"light | dark\">",
                 "<input type=\"submit\" value=\"Ayarlari Kaydet\">",
                 "</form>",
+                "<h2>Site Bazli Anka Kalkan Muafiyetleri ({})</h2>",
+                "{}",
+                "<form action=\"http://anka.local/kalkan-muaf-ekle\">",
+                "<input type=\"text\" name=\"host\" placeholder=\"Muaf tutulacak alan adi (orn: example.com)\">",
+                "<input type=\"submit\" value=\"Siteyi Muaf Tut\">",
+                "</form>",
                 "</body></html>"
             ),
             h1_fg,
@@ -3548,12 +3885,37 @@ impl BrowserState {
             safe_engine,
             safe_home,
             shield_text,
-            safe_theme
+            safe_theme,
+            self.shield_exceptions.len(),
+            {
+                let mut ex_list: Vec<&str> = self.shield_exceptions.iter().map(String::as_str).collect();
+                ex_list.sort_unstable();
+                if ex_list.is_empty() {
+                    "<p>Henuz muaf tutulan site yok.</p>".to_string()
+                } else {
+                    let mut h = String::from("<div class=\"kart\">");
+                    for dom_host in ex_list {
+                        let safe_h = html_escape(dom_host);
+                        let enc_h = percent_encode_query(dom_host);
+                        h.push_str(&format!(
+                            "<p>{safe_h} <a class=\"cikis\" href=\"http://anka.local/kalkan-muaf-sil?host={enc_h}\">Muafiyeti Kaldir</a></p>"
+                        ));
+                    }
+                    h.push_str("</div>");
+                    h
+                }
+            }
         )
     }
 
     fn prepare_navigation(&mut self, raw_address: &str, push_history: bool) -> Option<String> {
-        let mut clean_url = normalize_address(raw_address);
+        let trimmed_raw = raw_address.trim();
+        let mut clean_url = if trimmed_raw.starts_with('#') {
+            self.resolve_target_url(trimmed_raw)
+                .unwrap_or_else(|| normalize_address(trimmed_raw))
+        } else {
+            normalize_address(trimmed_raw)
+        };
         if clean_url.is_empty() {
             return None;
         }
@@ -3563,7 +3925,7 @@ impl BrowserState {
             }
             return None;
         }
-        if self.shield_enabled {
+        if self.effective_shield_for_url(&clean_url) {
             let (cleaned, _) = anka_net::shield::strip_tracking_params(&clean_url);
             clean_url = cleaned;
         }
@@ -3589,6 +3951,45 @@ impl BrowserState {
         Some(clean_url)
     }
 
+    fn try_jump_same_document_fragment(&mut self, clean_url: &str) -> bool {
+        let current = self.active().current_url.clone();
+        if current.is_empty() || !clean_url.contains('#') {
+            return false;
+        }
+        let cur_base = current.split('#').next().unwrap_or("");
+        let Some((tgt_base, frag)) = clean_url.split_once('#') else {
+            return false;
+        };
+        if cur_base != tgt_base {
+            return false;
+        }
+        let frag_trimmed = frag.trim();
+        let target_y = if frag_trimmed.is_empty() || frag_trimmed == "top" {
+            Some(0)
+        } else {
+            self.active()
+                .page
+                .anchors
+                .iter()
+                .find(|(k, _)| k == frag_trimmed)
+                .map(|(_, y)| (*y as i32 - 16).max(0))
+        };
+        let Some(y) = target_y else {
+            return false;
+        };
+        let vh = self.viewport_height as i32;
+        {
+            let tab = self.active_mut();
+            tab.current_url = clean_url.to_string();
+            tab.scroll_y = y;
+            tab.loading_url = None;
+            tab.pending_load = None;
+        }
+        self.clamp_scroll(vh);
+        self.persist_session();
+        true
+    }
+
     fn open_request(&mut self, raw_address: &str, post_body: Option<&str>, push_history: bool) {
         let Some(clean_url) = self.prepare_navigation(raw_address, push_history) else {
             return;
@@ -3597,6 +3998,9 @@ impl BrowserState {
     }
 
     fn open_request_prepared(&mut self, clean_url: String, post_body: Option<&str>) {
+        if post_body.is_none() && self.try_jump_same_document_fragment(&clean_url) {
+            return;
+        }
         let current_url_before = self.active().current_url.clone();
 
         if let Ok(parsed_orig) = Url::parse(&clean_url) {
@@ -3608,9 +4012,44 @@ impl BrowserState {
         }
 
         let viewport_w = self.viewport_width;
-        let shield_on = self.shield_enabled;
+        let shield_on = self.effective_shield_for_url(&clean_url);
         let cookie_hdr = self.cookie_header_for_str(&clean_url);
-        let loaded = if let Some(body) = post_body {
+        let loaded = if clean_url == "http://anka.local/yer-imleri-ice-aktar"
+            || clean_url.starts_with("http://anka.local/yer-imleri-ice-aktar?")
+        {
+            let q = clean_url.split_once('?').map(|(_, s)| s).unwrap_or("");
+            let imported_n = extract_form_field(q, "eklenen");
+            let banner_str = (!imported_n.is_empty()).then(|| {
+                format!("{imported_n} yeni yer imi iceri aktarildi ve kalici kaydedildi!")
+            });
+            let raw_http = self.build_bookmark_import_http_response(banner_str.as_deref());
+            self.active_mut()
+                .worker
+                .load_html(&clean_url, &raw_http, viewport_w, shield_on)
+        } else if clean_url == "http://anka.local/yer-imleri-ice-aktar-yukle"
+            || clean_url.starts_with("http://anka.local/yer-imleri-ice-aktar-yukle?")
+        {
+            let form_raw = post_body
+                .or_else(|| clean_url.split_once('?').map(|(_, s)| s))
+                .unwrap_or("");
+            let path_str = extract_form_field(form_raw, "dosya");
+            let html_str = extract_form_field(form_raw, "html");
+            let outcome_msg = if !path_str.trim().is_empty() {
+                match self.import_bookmarks_html_file(Path::new(path_str.trim())) {
+                    Ok(n) => format!("{n} yeni yer imi dosyadan iceri aktarildi!"),
+                    Err(e) => e,
+                }
+            } else if !html_str.trim().is_empty() {
+                let n = self.import_bookmarks_html(&html_str);
+                format!("{n} yeni yer imi HTML iceriginden iceri aktarildi!")
+            } else {
+                "Lutfen bir dosya yolu veya HTML icerigi girin.".to_string()
+            };
+            let raw_http = self.build_bookmarks_http_response("", "", "", Some(&outcome_msg));
+            self.active_mut()
+                .worker
+                .load_html("http://anka.local/yer-imleri", &raw_http, viewport_w, shield_on)
+        } else if let Some(body) = post_body {
             self.active_mut().worker.post_url(
                 &clean_url,
                 body,
@@ -3625,8 +4064,16 @@ impl BrowserState {
             let filter_q = extract_form_field(query_str, "q");
             let kind_f = extract_form_field(query_str, "tur");
             let folder_f = extract_form_field(query_str, "klasor");
+            let eklenen_n = extract_form_field(query_str, "eklenen");
+            let banner = if !eklenen_n.is_empty() {
+                Some(format!(
+                    "{eklenen_n} yeni yer imi Netscape HTML dosyasindan iceri aktarildi!"
+                ))
+            } else {
+                None
+            };
             let raw_http =
-                self.build_bookmarks_http_response(&filter_q, &kind_f, &folder_f, None);
+                self.build_bookmarks_http_response(&filter_q, &kind_f, &folder_f, banner.as_deref());
             self.active_mut()
                 .worker
                 .load_html(&clean_url, &raw_http, viewport_w, shield_on)
@@ -3884,6 +4331,36 @@ impl BrowserState {
             self.active_mut()
                 .worker
                 .load_html(&clean_url, &raw_http, viewport_w, shield_now)
+        } else if clean_url.starts_with("http://anka.local/kalkan-muaf-ekle?") {
+            let q = clean_url.split_once('?').map(|(_, s)| s).unwrap_or("");
+            let raw_host = extract_form_field(q, "host").trim().to_ascii_lowercase();
+            let clean_host = shield_host_key(&format!("https://{raw_host}")).unwrap_or(raw_host);
+            let banner = if !clean_host.is_empty() {
+                self.shield_exceptions.insert(clean_host.clone());
+                self.persist_shield_exceptions();
+                format!("{clean_host} alani Anka Kalkan muafiyet listesine eklendi.")
+            } else {
+                "Gecerli bir alan adi girilmedi.".to_string()
+            };
+            let shield_now = self.shield_enabled;
+            let raw_http = self.build_settings_http_response(Some(&banner));
+            self.active_mut()
+                .worker
+                .load_html("http://anka.local/ayarlar", &raw_http, viewport_w, shield_now)
+        } else if clean_url.starts_with("http://anka.local/kalkan-muaf-sil?") {
+            let q = clean_url.split_once('?').map(|(_, s)| s).unwrap_or("");
+            let raw_host = extract_form_field(q, "host");
+            let removed = self.remove_site_shield_exception(&raw_host);
+            let banner = if removed {
+                "Site bazli Anka Kalkan muafiyeti kaldirildi."
+            } else {
+                "Belirtilen site muafiyet listesinde bulunamadi."
+            };
+            let shield_now = self.shield_enabled;
+            let raw_http = self.build_settings_http_response(Some(banner));
+            self.active_mut()
+                .worker
+                .load_html("http://anka.local/ayarlar", &raw_http, viewport_w, shield_now)
         } else {
             self.active_mut().worker.load_url(
                 &clean_url,
@@ -3911,6 +4388,17 @@ impl BrowserState {
         self.sync_snapshot_storage_for_tab(tab_idx, &loaded);
         let loaded_title = loaded.page_title.clone();
         let loaded_crashed = loaded.crashed;
+        let effective_url = loaded
+            .js_history_url
+            .clone()
+            .unwrap_or_else(|| clean_url.clone());
+        let initial_scroll_y = if let Some(sy) = loaded.js_scroll_y {
+            sy.max(0)
+        } else if let Some(anchor_y) = anchor_y_for_url(&effective_url, &loaded.anchors) {
+            (anchor_y as i32 - 16).max(0)
+        } else {
+            0
+        };
 
         if tab_idx == self.active_tab {
             self.site_info_open = false;
@@ -3920,15 +4408,15 @@ impl BrowserState {
         }
         {
             let tab = &mut self.tabs[tab_idx];
-            tab.current_url = clean_url.clone();
-            if clean_url != "http://anka.local/okuma-modu" {
+            tab.current_url = effective_url.clone();
+            if effective_url != "http://anka.local/okuma-modu" {
                 tab.reader_original_url = None;
             }
             tab.loading_url = None;
             tab.loading_tick = 0;
             tab.pending_load = None;
             tab.page = loaded;
-            tab.scroll_y = 0;
+            tab.scroll_y = initial_scroll_y;
             tab.focused_input = None;
             tab.focused_nav_cmd = None;
             tab.input_values.clear();
@@ -3942,9 +4430,13 @@ impl BrowserState {
             tab.hovered_cmd = None;
             tab.hovered_href = None;
         }
+        if tab_idx == self.active_tab && initial_scroll_y > 0 {
+            let vh = self.viewport_height as i32;
+            self.clamp_scroll(vh);
+        }
 
         if !loaded_crashed && !is_incognito {
-            self.record_history_visit(&clean_url, loaded_title.as_deref());
+            self.record_history_visit(&effective_url, loaded_title.as_deref());
         }
         self.persist_session();
     }
@@ -3960,13 +4452,16 @@ impl BrowserState {
         let Some(clean_url) = self.prepare_navigation(raw_address, push_history) else {
             return false;
         };
+        if post_body.is_none() && self.try_jump_same_document_fragment(&clean_url) {
+            return false;
+        }
         if clean_url == "http://anka.local" || clean_url.starts_with("http://anka.local/") {
             self.open_request_prepared(clean_url, post_body);
             return false;
         }
 
         let viewport_w = self.viewport_width;
-        let shield_on = self.shield_enabled;
+        let shield_on = self.effective_shield_for_url(&clean_url);
         let cookie_hdr = self.cookie_header_for_str(&clean_url);
         let orig_storage = Url::parse(&clean_url).ok().map(|parsed_orig| {
             let origin = storage_origin_from_url(&parsed_orig);
@@ -4533,6 +5028,8 @@ impl BrowserState {
             let new_snap = tab.worker.tick_async(vw, elapsed_ms);
             let changed = new_snap.display_list.len() != prev_len
                 || new_snap.js_logs.len() != prev_logs
+                || new_snap.js_scroll_y.is_some()
+                || new_snap.js_history_url.is_some()
                 || new_snap
                     .display_list
                     .iter()
@@ -4542,6 +5039,12 @@ impl BrowserState {
                         .map(|(x, y, r, g, b, t)| (*x, *y, *r, *g, *b, t.as_str())));
             if new_snap.local_storage_dirty {
                 dirty_snaps.push((idx, new_snap.clone()));
+            }
+            if let Some(hu) = new_snap.js_history_url.clone() {
+                tab.current_url = hu;
+            }
+            if let Some(sy) = new_snap.js_scroll_y {
+                tab.scroll_y = sy.max(0);
             }
             tab.page = new_snap;
             if idx == active_idx && changed {
@@ -4553,8 +5056,12 @@ impl BrowserState {
             self.sync_snapshot_storage_for_tab(*tab_idx, snap);
         }
 
-        if active_changed && self.active().find_open && !self.active().find_query.is_empty() {
-            self.recompute_find_matches();
+        if active_changed {
+            let vh = self.viewport_height as i32;
+            self.clamp_scroll(vh);
+            if self.active().find_open && !self.active().find_query.is_empty() {
+                self.recompute_find_matches();
+            }
         }
         active_changed
     }
@@ -4569,9 +5076,14 @@ impl BrowserState {
             .as_ref()
             .map(|q| format!("?{q}"))
             .unwrap_or_default();
+        let frag_part = resolved
+            .fragment
+            .as_ref()
+            .map(|f| format!("#{f}"))
+            .unwrap_or_default();
         Some(format!(
-            "{}://{}{}{}{}",
-            resolved.scheme, resolved.host, port_part, resolved.path, query_part
+            "{}://{}{}{}{}{}",
+            resolved.scheme, resolved.host, port_part, resolved.path, query_part, frag_part
         ))
     }
 
@@ -5652,12 +6164,22 @@ impl BrowserState {
 
     fn apply_onclick_js(&mut self, js_code: &str) {
         let vw = self.viewport_width;
+        let vh = self.viewport_height as i32;
         let eval_snap = {
             let tab = self.active_mut();
             let snap = tab.worker.eval_js(js_code, vw);
+            if let Some(hu) = snap.js_history_url.clone() {
+                tab.current_url = hu;
+            }
+            if let Some(sy) = snap.js_scroll_y {
+                tab.scroll_y = sy.max(0);
+            }
             tab.page = snap.clone();
             snap
         };
+        if eval_snap.js_scroll_y.is_some() {
+            self.clamp_scroll(vh);
+        }
         self.sync_snapshot_storage(&eval_snap);
         if self.active().find_open && !self.active().find_query.is_empty() {
             self.recompute_find_matches();
@@ -6087,21 +6609,9 @@ impl BrowserState {
         }
 
         if let Some(href) = found_href
-            && let Ok(base_url) = Url::parse(&self.active().current_url)
-            && let Ok(resolved) = base_url.resolve(&href)
+            && let Some(target) = self.resolve_target_url(&href)
         {
-            let port_part = resolved
-                .port
-                .map(|p| format!(":{p}"))
-                .unwrap_or_default();
-            let query_part = resolved
-                .query
-                .map(|q| format!("?{q}"))
-                .unwrap_or_default();
-            return ClickAction::Navigate(format!(
-                "{}://{}{}{}{}",
-                resolved.scheme, resolved.host, port_part, resolved.path, query_part
-            ));
+            return ClickAction::Navigate(target);
         }
 
         ClickAction::None
@@ -6452,7 +6962,7 @@ mod tests {
             state
                 .display_list()
                 .iter()
-                .any(|b| b.text.contains("Anka JS v0.5.1 baslatildi"))
+                .any(|b| b.text.contains("Anka JS v0.5.2 baslatildi"))
         );
 
         // view-source: sayfanin ham HTML kaynağını satır numaralarıyla göstermeli:
@@ -6992,15 +7502,15 @@ mod tests {
     #[test]
     fn test_v041_ozellik_vitrin_ve_svg_hover_kontrol() {
         let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 900);
-        assert!(state.window_title().contains("Anka Browser v0.5.1"));
+        assert!(state.window_title().contains("Anka Browser v0.5.2"));
 
         // `fetch("http://anka.local/durum-json")` + `res.json()` + `forEach` calismis olmali:
         assert!(state.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.5.1") && c.text.contains("CSS Tablo+SVG Path")
+            c.text.contains("Telek v0.5.2") && c.text.contains("CSS Tablo+SVG Path")
         }));
 
         // `[data-rol="rozet"]`, gradient, monospace ve `<svg>` bulunmali:
-        assert!(state.display_list().iter().any(|c| c.text == "v0.5.1"));
+        assert!(state.display_list().iter().any(|c| c.text == "v0.5.2"));
         assert!(state.display_list().iter().any(|c| c.bg_gradient.is_some()));
         assert!(
             state
@@ -7643,7 +8153,7 @@ mod tests {
         assert_eq!(st_reloaded.tab_favicon_badge(0), "⌂");
         assert!(st_reloaded.site_info_summary().contains("Tema: Koyu"));
         assert!(st_reloaded.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.5.1 (HTTP 200)")
+            c.text.contains("Telek v0.5.2 (HTTP 200)")
         }));
 
         st.navigate("http://anka.local/ayarlar-sifirla", true);
@@ -8848,5 +9358,194 @@ mod tests {
         reopened.navigate("http://anka.local/yer-imleri-sil?i=0", true);
         assert_eq!(reopened.bookmarks.len(), before_len - 1);
         let _ = std::fs::remove_file(&bm_path);
+    }
+
+    #[test]
+    fn test_v052_harici_script_ve_css_import() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (ct, body) = if first_line.contains(" /theme.css ") {
+                    (
+                        "text/css",
+                        "@import url('/base.css');\n#mesaj { font-size: 20px; }",
+                    )
+                } else if first_line.contains(" /base.css ") {
+                    ("text/css", "#mesaj { color: #dc2626; }")
+                } else if first_line.contains(" /app.js ") {
+                    (
+                        "application/javascript",
+                        "document.getElementById('mesaj').innerText = 'Harici JS Calisti';",
+                    )
+                } else {
+                    (
+                        "text/html",
+                        "<html><head><link rel=\"stylesheet\" href=\"/theme.css\"></head><body><p id=\"mesaj\">Ilk</p><script src=\"/app.js\"></script></body></html>",
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let state = BrowserState::new(&format!("http://127.0.0.1:{port}/index.html"), 900);
+        let msg_cmd = state
+            .display_list()
+            .iter()
+            .find(|c| c.text.contains("Harici JS Calisti"))
+            .expect("Harici <script src> DOM guncellemesi olmali");
+        assert_eq!(msg_cmd.color.r, 220);
+        assert_eq!(msg_cmd.font_size, 20);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn test_v052_fragment_atlama_site_kalkan_ve_yer_imi_ice_aktar() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Sayfa ici #fragment atlama + ilk yuklemede #fragment + JS pushState/scrollIntoView
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let req_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let req_count_srv = std::sync::Arc::clone(&req_count);
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut s = stream.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                req_count_srv.fetch_add(1, Ordering::SeqCst);
+                let body = concat!(
+                    "<html><head><title>Anchor Test</title></head><body>",
+                    "<h1 id=\"ust\">En Ust</h1>",
+                    "<a href=\"#bolum2\">Bolum 2'ye Git</a>",
+                    "<button onclick=\"history.pushState({}, '', '/sayfa#js-yol'); document.getElementById('hedef').scrollIntoView();\">JS Kaydir</button>",
+                    "<div style=\"height: 600px;\"><p>Ara bosluk 1</p></div>",
+                    "<section id=\"bolum2\"><h2>Ikinci Bolum</h2></section>",
+                    "<div style=\"height: 600px;\"><p>Ara bosluk 2</p></div>",
+                    "<section id=\"hedef\"><h2>JS Hedef</h2></section>",
+                    "<div style=\"height: 800px; background-color: #f8fafc;\"><p>Alt bosluk</p></div>",
+                    "<p>Sayfa Sonu</p>",
+                    "</body></html>"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let base_page_url = format!("http://127.0.0.1:{port}/sayfa");
+        let mut st = BrowserState::new(&base_page_url, 900);
+        assert_eq!(st.active().scroll_y, 0);
+        assert_eq!(req_count.load(Ordering::SeqCst), 1);
+
+        // Ayni belgede #bolum2 atlamasi ag istegi atmamali:
+        assert_eq!(
+            st.resolve_target_url("#bolum2").as_deref(),
+            Some(format!("{base_page_url}#bolum2").as_str())
+        );
+        st.navigate("#bolum2", true);
+        assert_eq!(req_count.load(Ordering::SeqCst), 1);
+        assert_eq!(st.current_url(), format!("{base_page_url}#bolum2"));
+        assert!(st.active().scroll_y > 400);
+
+        // Geri #ust baglantisina atlama da yukari donmeli ve ag istegi atmamali:
+        st.navigate("#ust", true);
+        assert_eq!(req_count.load(Ordering::SeqCst), 1);
+        assert!(st.active().scroll_y < 50);
+
+        // JS pushState + scrollIntoView butonu:
+        let js_btn = st
+            .display_list()
+            .iter()
+            .find(|c| c.text.contains("JS Kaydir") && c.onclick.is_some())
+            .cloned()
+            .expect("JS Kaydir butonu bulunmali");
+        let draw_y = js_btn.y as i32 - st.active().scroll_y;
+        let act = st.click_at(js_btn.x as i32 + 10, draw_y + 5);
+        assert_eq!(act, ClickAction::Redraw);
+        assert!(st.active().scroll_y > 800);
+        assert_eq!(st.current_url(), format!("{base_page_url}#js-yol"));
+
+        // Dogrudan #bolum2 ile acilan adres de otomatik kaydirmali:
+        let st_frag = BrowserState::new(&format!("{base_page_url}#bolum2"), 900);
+        assert_eq!(req_count.load(Ordering::SeqCst), 2);
+        assert!(st_frag.active().scroll_y > 400);
+        srv.join().unwrap();
+
+        // 2. Site bazli Anka Kalkan muafiyeti ve disk kaliciligi
+        let shield_tmp = std::env::temp_dir().join("anka_test_shield_ex_v052.tsv");
+        let _ = std::fs::remove_file(&shield_tmp);
+        {
+            let mut sh_state = BrowserState::new("http://anka.local/kalkan", 900);
+            sh_state.apply_shield_exceptions_file(shield_tmp.clone());
+            assert!(sh_state.is_current_site_shield_enabled());
+            assert!(sh_state.active().page.shield_blocked >= 5);
+
+            assert!(!sh_state.toggle_site_shield());
+            assert!(!sh_state.is_current_site_shield_enabled());
+            assert_eq!(sh_state.shield_button_label(), "Kalkan: Site Muaf");
+            assert_eq!(sh_state.active().page.shield_blocked, 0);
+            assert!(sh_state.effective_shield_for_url("https://example.com"));
+            assert!(!sh_state.effective_shield_for_url("http://anka.local/kalkan"));
+        }
+        {
+            let mut reloaded = BrowserState::new("http://anka.local/kalkan", 900);
+            reloaded.apply_shield_exceptions_file(shield_tmp.clone());
+            assert!(reloaded.is_site_shield_exception("http://anka.local/kalkan"));
+            assert!(!reloaded.is_current_site_shield_enabled());
+            assert!(reloaded.remove_site_shield_exception("anka.local"));
+            assert!(reloaded.effective_shield_for_url("http://anka.local/kalkan"));
+        }
+        let _ = std::fs::remove_file(&shield_tmp);
+
+        // 3. Netscape bookmarks.html ayrıştırma ve yinelenmeyen kalıcı içe aktarma
+        let bm_tmp = std::env::temp_dir().join("anka_test_bm_import_v052.tsv");
+        let _ = std::fs::remove_file(&bm_tmp);
+        let mut bm_state = BrowserState::with_bookmarks_path(
+            "http://anka.local/yer-imleri-ice-aktar",
+            900,
+            Some(bm_tmp.clone()),
+        );
+        let before_count = bm_state.bookmarks.len();
+        let netscape_html = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
+        <DL><p>
+            <DT><H3 ADD_DATE="1">Gelisme</H3>
+            <DL><p>
+                <DT><A HREF="https://rust-lang.org">Rust &amp; Sistem</A>
+                <DT><A HREF="https://example.com">Yinelenen</A>
+                <DT><A HREF="javascript:void(0)">Gecersiz</A>
+            </DL><p>
+            <DT><A HREF="https://mozilla.org">Mozilla</A>
+        </DL><p>"#;
+        let added = bm_state.import_bookmarks_html(netscape_html);
+        assert_eq!(added, 2);
+        assert_eq!(bm_state.bookmarks.len(), before_count + 2);
+        let rust_bm = bm_state
+            .bookmarks
+            .iter()
+            .find(|b| b.url == "https://rust-lang.org")
+            .unwrap();
+        assert_eq!(rust_bm.title, "Rust & Sistem");
+        assert_eq!(rust_bm.folder, "Gelisme");
+        assert_eq!(bm_state.import_bookmarks_html(netscape_html), 0);
+        let _ = std::fs::remove_file(&bm_tmp);
     }
 }

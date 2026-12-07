@@ -259,6 +259,54 @@ pub fn parse_inline_declarations(raw: &str) -> Vec<Declaration> {
     }
 }
 
+/// CSS içindeki `@import url(...)` / `@import "..."` yollarını sırayla çıkarır.
+pub fn extract_css_imports(raw: &str) -> Vec<String> {
+    let cleaned = strip_css_comments(raw);
+    let lower = cleaned.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'@' && lower[i..].starts_with("@import") {
+            let after_kw = i + "@import".len();
+            if after_kw < bytes.len() && bytes[after_kw].is_ascii_alphanumeric() {
+                i = after_kw;
+                continue;
+            }
+            let stmt_end = cleaned[after_kw..]
+                .find([';', '{'])
+                .map_or(cleaned.len(), |off| after_kw + off);
+            let stmt = cleaned[after_kw..stmt_end].trim();
+            let stmt_lower = stmt.to_ascii_lowercase();
+            let extracted = if let Some(u_idx) = stmt_lower.find("url(") {
+                let inner_start = u_idx + 4;
+                if let Some(close_rel) = stmt[inner_start..].find(')') {
+                    let arg = stmt[inner_start..inner_start + close_rel].trim();
+                    arg.trim_matches(|c| c == '"' || c == '\'').trim()
+                } else {
+                    ""
+                }
+            } else if let Some(q_char) = stmt.chars().find(|c| *c == '"' || *c == '\'') {
+                if let Some(s_idx) = stmt.find(q_char) {
+                    let after_q = &stmt[s_idx + 1..];
+                    after_q.split(q_char).next().unwrap_or("").trim()
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            };
+            if !extracted.is_empty() && !extracted.to_ascii_lowercase().starts_with("data:") {
+                out.push(extracted.to_string());
+            }
+            i = stmt_end.saturating_add(1);
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Verilen CSS metnini doğrayarak `CssRule` kutularının listesine çevirir.
 /// `/* yorum */` bloklarını temizler, `@media (min-width / max-width) { ... }` iç kurallarını
 /// medya koşuluyla çıkarır ve `@keyframes`/`@import` kurallarını güvenle atlar.
@@ -363,5 +411,26 @@ mod tests {
         assert_eq!(decls[0].value, "#1d4ed8");
         assert_eq!(decls[2].property, "display");
         assert_eq!(decls[2].value, "flex");
+    }
+
+    #[test]
+    fn test_v052_css_import_url_cikarma() {
+        let css = r#"
+            /* @import url('yorumlu-atlanmali.css'); */
+            @import url('base/reset.css');
+            @import "theme/dark.css";
+            @import url("/styles/print.css") screen;
+            @import url("data:text/css,body{}");
+            body { color: #0f172a; }
+        "#;
+        let imports = extract_css_imports(css);
+        assert_eq!(
+            imports,
+            vec![
+                "base/reset.css".to_string(),
+                "theme/dark.css".to_string(),
+                "/styles/print.css".to_string(),
+            ]
+        );
     }
 }

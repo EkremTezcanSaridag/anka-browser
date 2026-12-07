@@ -165,6 +165,22 @@ impl Url {
             return Url::parse(&format!("{}:{}", self.scheme, href));
         }
 
+        // 2.5. "#bolum" şeklinde sayfa içi fragment ise mevcut yol ve sorguyu koruyup fragmenti güncelle
+        if let Some(frag_raw) = href.strip_prefix('#') {
+            let mut updated = self.clone();
+            updated.fragment = Some(frag_raw.to_string());
+            return Ok(updated);
+        }
+
+        // 2.6. "?sorgu=1" şeklinde göreli sorgu ise mevcut yolu koru
+        if href.starts_with('?') {
+            let port_str = self.port.map_or_else(String::new, |p| format!(":{p}"));
+            return Url::parse(&format!(
+                "{}://{}{}{}{}",
+                self.scheme, self.host, port_str, self.path, href
+            ));
+        }
+
         // `file://` adreslerinde bağıl kaynakları (`bayrak.png` veya `/bayrak.png`) aynı klasörden çöz!
         if self.scheme == "file" {
             let base_dir = match self.path.rfind('/') {

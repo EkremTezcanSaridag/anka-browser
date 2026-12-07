@@ -141,6 +141,7 @@ const ID_BTN_SITEINFO_TEXT: usize = 125;
 const ID_BTN_SITEINFO_SETTINGS: usize = 126;
 const ID_BTN_SITEINFO_CLOSE: usize = 127;
 const ID_BTN_READER: usize = 128;
+const ID_BTN_SITEINFO_SHIELD: usize = 129;
 const ID_BTN_TAB_BASE: usize = 200;
 const ID_BTN_TAB_CLOSE_BASE: usize = 220;
 const ID_BTN_SUGGEST_BASE: usize = 240;
@@ -168,6 +169,7 @@ const ID_CTX_COPY_LINK: usize = 318;
 const ID_CTX_COPY_IMG: usize = 319;
 const ID_CTX_COPY_TEXT: usize = 320;
 const ID_CTX_READER: usize = 321;
+const ID_CTX_IMPORT_BOOKMARKS: usize = 322;
 const ID_SELECT_OPT_BASE: usize = 400;
 
 const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
@@ -554,6 +556,28 @@ fn win32_open_file_with_dialog(hwnd: HWND) {
     }
 }
 
+fn win32_import_bookmarks_with_dialog(hwnd: HWND) {
+    let Some(path) = win32_prompt_file_dialog(
+        hwnd,
+        false,
+        "Netscape Yer Imi HTML Dosyasi Sec (bookmarks.html)",
+        None,
+    ) else {
+        return;
+    };
+    if let Ok(mut guard) = DURUM.lock()
+        && let Some(st) = guard.as_mut()
+        && let Ok(added) = st.state.import_bookmarks_html_file(&path)
+    {
+        let _ = st.state.start_navigate_async(
+            &format!("http://anka.local/yer-imleri?eklenen={added}"),
+            None,
+            true,
+        );
+        pencereyi_yenile(hwnd, st);
+    }
+}
+
 struct PencereDurumu {
     tab_buttons: [usize; MAX_TAB_SLOTS],
     tab_close_buttons: [usize; MAX_TAB_SLOTS],
@@ -580,6 +604,7 @@ struct PencereDurumu {
     btn_dl_toast: usize,
     btn_dl_dismiss: usize,
     btn_siteinfo_text: usize,
+    btn_siteinfo_shield: usize,
     btn_siteinfo_settings: usize,
     btn_siteinfo_close: usize,
     state: BrowserState,
@@ -680,7 +705,8 @@ unsafe fn win32_relayout_bars(hwnd: HWND, st: &PencereDurumu) {
     let site_show = if site_open { 5 } else { 0 };
     if site_open {
         let summary_w = to_wide(&st.state.site_info_summary());
-        let text_w = (width - 124).max(160);
+        let shield_lbl_w = to_wide(&st.state.site_shield_button_label());
+        let text_w = (width - 276).max(160);
         if st.btn_siteinfo_text != 0 {
             unsafe {
                 SetWindowTextW(st.btn_siteinfo_text as HWND, summary_w.as_ptr());
@@ -695,11 +721,25 @@ unsafe fn win32_relayout_bars(hwnd: HWND, st: &PencereDurumu) {
                 InvalidateRect(st.btn_siteinfo_text as HWND, null(), 0);
             }
         }
+        if st.btn_siteinfo_shield != 0 {
+            unsafe {
+                SetWindowTextW(st.btn_siteinfo_shield as HWND, shield_lbl_w.as_ptr());
+                MoveWindow(
+                    st.btn_siteinfo_shield as HWND,
+                    8 + text_w + 6,
+                    cur_y + 3,
+                    144,
+                    SITE_INFO_BAR_HEIGHT - 6,
+                    1,
+                );
+                InvalidateRect(st.btn_siteinfo_shield as HWND, null(), 0);
+            }
+        }
         if st.btn_siteinfo_settings != 0 {
             unsafe {
                 MoveWindow(
                     st.btn_siteinfo_settings as HWND,
-                    8 + text_w + 6,
+                    8 + text_w + 156,
                     cur_y + 3,
                     72,
                     SITE_INFO_BAR_HEIGHT - 6,
@@ -725,6 +765,7 @@ unsafe fn win32_relayout_bars(hwnd: HWND, st: &PencereDurumu) {
     }
     for &ptr in &[
         st.btn_siteinfo_text,
+        st.btn_siteinfo_shield,
         st.btn_siteinfo_settings,
         st.btn_siteinfo_close,
     ] {
@@ -1066,6 +1107,7 @@ fn win32_execute_menu_cmd(
         }
         ID_CTX_SAVE_PAGE => win32_save_page_with_dialog(hwnd),
         ID_CTX_OPEN_FILE => win32_open_file_with_dialog(hwnd),
+        ID_CTX_IMPORT_BOOKMARKS => win32_import_bookmarks_with_dialog(hwnd),
         ID_BTN_BOOKMARKS_PAGE => {
             sayfayi_yukle_ve_yenile(hwnd, "http://anka.local/yer-imleri", true);
         }
@@ -1115,7 +1157,7 @@ unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
                 (
                     st.state.active_tab,
                     st.state.is_current_bookmarked(),
-                    st.state.shield_enabled,
+                    st.state.is_current_site_shield_enabled(),
                     st.state.is_reader_mode(),
                     st.state.security_badge().1,
                     st.state.is_dark_theme(),
@@ -1136,6 +1178,7 @@ unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
         || (is_tab_close && (ctl_id - ID_BTN_TAB_CLOSE_BASE) == active_tab_idx);
     let is_tab_action = ctl_id == ID_BTN_NEW_TAB;
     let is_siteinfo = ctl_id == ID_BTN_SITEINFO_TEXT
+        || ctl_id == ID_BTN_SITEINFO_SHIELD
         || ctl_id == ID_BTN_SITEINFO_SETTINGS
         || ctl_id == ID_BTN_SITEINFO_CLOSE;
     let is_suggest =
@@ -1274,7 +1317,7 @@ unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
         } else {
             (rgb(239, 246, 255), None, rgb(30, 64, 175), 6)
         }
-    } else if ctl_id == ID_BTN_SITEINFO_SETTINGS {
+    } else if ctl_id == ID_BTN_SITEINFO_SETTINGS || ctl_id == ID_BTN_SITEINFO_SHIELD {
         if is_dark {
             (
                 if is_pressed { rgb(51, 65, 85) } else { rgb(30, 41, 59) },
@@ -1962,6 +2005,22 @@ unsafe extern "system" fn wnd_proc(
                 );
                 SendMessageW(btn_siteinfo_text, WM_SETFONT, ui_font as WPARAM, 1);
 
+                let btn_siteinfo_shield = CreateWindowExW(
+                    0,
+                    to_wide("BUTTON").as_ptr(),
+                    to_wide("Bu Sitede Kalkan: Kapat").as_ptr(),
+                    WS_CHILD | BS_OWNERDRAW,
+                    624,
+                    TOOLBAR_HEIGHT + 3,
+                    144,
+                    SITE_INFO_BAR_HEIGHT - 6,
+                    hwnd,
+                    ID_BTN_SITEINFO_SHIELD as HMENU,
+                    hinst,
+                    null_mut(),
+                );
+                SendMessageW(btn_siteinfo_shield, WM_SETFONT, ui_font as WPARAM, 1);
+
                 let btn_siteinfo_settings = CreateWindowExW(
                     0,
                     to_wide("BUTTON").as_ptr(),
@@ -2021,6 +2080,7 @@ unsafe extern "system" fn wnd_proc(
                     st.btn_dl_toast = btn_dl_toast as usize;
                     st.btn_dl_dismiss = btn_dl_dismiss as usize;
                     st.btn_siteinfo_text = btn_siteinfo_text as usize;
+                    st.btn_siteinfo_shield = btn_siteinfo_shield as usize;
                     st.btn_siteinfo_settings = btn_siteinfo_settings as usize;
                     st.btn_siteinfo_close = btn_siteinfo_close as usize;
                     pencereyi_yenile(hwnd, st);
@@ -2162,6 +2222,7 @@ unsafe extern "system" fn wnd_proc(
                         AppendMenuW(menu, MF_STRING, ID_CTX_NEW_INCOGNITO_TAB, to_wide("Yeni Gizli Sekme (Ctrl+Shift+N)").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_READER, to_wide("Okuma Modu (F9)").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_BTN_BOOKMARKS_PAGE, to_wide("Yer Imlerim").as_ptr());
+                        AppendMenuW(menu, MF_STRING, ID_CTX_IMPORT_BOOKMARKS, to_wide("Yer Imi HTML Ice Aktar...").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_HISTORY, to_wide("Gecmis (Ctrl+H)").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_DOWNLOADS, to_wide("Indirilenler (Ctrl+J)").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_SETTINGS, to_wide("Ayarlar").as_ptr());
@@ -2392,6 +2453,14 @@ unsafe extern "system" fn wnd_proc(
                         && let Some(st) = guard.as_mut()
                     {
                         st.state.toggle_site_info();
+                        pencereyi_yenile(hwnd, st);
+                    }
+                }
+                ID_BTN_SITEINFO_SHIELD => {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        st.state.toggle_site_shield();
                         pencereyi_yenile(hwnd, st);
                     }
                 }
@@ -4169,6 +4238,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
             btn_dl_toast: 0,
             btn_dl_dismiss: 0,
             btn_siteinfo_text: 0,
+            btn_siteinfo_shield: 0,
             btn_siteinfo_settings: 0,
             btn_siteinfo_close: 0,
             state,
