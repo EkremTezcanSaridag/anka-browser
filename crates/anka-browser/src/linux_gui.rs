@@ -91,6 +91,7 @@ const CAIRO_FORMAT_ARGB32: c_int = 0;
 // Sekme çubuğunda aynı anda gösterilecek maksimum hızlı sekme butonu sayısı:
 const MAX_TAB_SLOTS: usize = 5;
 const MAX_OMNIBOX_SUGGESTIONS: usize = 4;
+const MAX_BOOKMARK_BAR_ITEMS: usize = 8;
 
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -447,6 +448,34 @@ const ANKA_CHROME_CSS_LIGHT: &str = r#"
     border-radius: 999px;
     padding: 4px 10px;
     font-weight: 700;
+}
+#anka-toolbar button.anka-zoom-active {
+    background-image: none;
+    background-color: #dbeafe;
+    color: #1d4ed8;
+    border: 1px solid #93c5fd;
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-weight: 700;
+}
+#anka-bookmarks-bar {
+    background-color: #f8fafc;
+    border-bottom: 1px solid #e2e8f0;
+    padding: 3px 10px;
+}
+#anka-bookmarks-bar button.anka-bm-btn {
+    background-image: none;
+    background-color: transparent;
+    color: #334155;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 12px;
+    box-shadow: none;
+}
+#anka-bookmarks-bar button.anka-bm-btn:hover {
+    background-color: #e2e8f0;
+    color: #0f172a;
 }
 entry#anka-omnibox {
     background-image: none;
@@ -817,6 +846,34 @@ entry#anka-omnibox:focus {
     font-size: 11px;
     box-shadow: none;
 }
+#anka-toolbar button.anka-zoom-active {
+    background-image: none;
+    background-color: #1e3a8a;
+    color: #bae6fd;
+    border: 1px solid #38bdf8;
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-weight: 700;
+}
+#anka-bookmarks-bar {
+    background-color: #111827;
+    border-bottom: 1px solid #334155;
+    padding: 3px 10px;
+}
+#anka-bookmarks-bar button.anka-bm-btn {
+    background-image: none;
+    background-color: transparent;
+    color: #cbd5e1;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 12px;
+    box-shadow: none;
+}
+#anka-bookmarks-bar button.anka-bm-btn:hover {
+    background-color: #1e293b;
+    color: #ffffff;
+}
 #anka-statusbar {
     background-color: #0f172a;
     border-top: 1px solid #334155;
@@ -1104,6 +1161,8 @@ struct LinuxGuiApp {
     btn_shield: usize,
     btn_zoom_reset: usize,
     url_entry: usize,
+    bookmarks_bar: usize,
+    bookmark_bar_buttons: [usize; MAX_BOOKMARK_BAR_ITEMS],
     suggest_bar: usize,
     suggest_buttons: [usize; MAX_OMNIBOX_SUGGESTIONS],
     dl_toast: usize,
@@ -1324,6 +1383,35 @@ fn arayuzu_guncelle(api: &GtkCairoApi, app: &LinuxGuiApp) {
             !eff_shield,
         );
         (api.gtk_button_set_label)(app.btn_zoom_reset as *mut GtkButton, zoom_c.as_ptr());
+        set_widget_class(
+            api,
+            app.btn_zoom_reset as *mut GtkWidget,
+            "anka-zoom-active",
+            app.state.zoom_percent() != 100,
+        );
+        let bm_bar_w = app.bookmarks_bar as *mut GtkWidget;
+        let bm_items = app.state.bookmarks_bar_items(MAX_BOOKMARK_BAR_ITEMS);
+        if app.state.is_bookmarks_bar_open() && !bm_items.is_empty() {
+            for (idx, &btn_ptr) in app.bookmark_bar_buttons.iter().enumerate() {
+                let w = btn_ptr as *mut GtkWidget;
+                if let Some((title, _url)) = bm_items.get(idx) {
+                    let short: String = if title.chars().count() > 22 {
+                        let s: String = title.chars().take(20).collect();
+                        format!("★ {s}…")
+                    } else {
+                        format!("★ {title}")
+                    };
+                    let lbl_c = to_cstr(&short);
+                    (api.gtk_button_set_label)(w as *mut GtkButton, lbl_c.as_ptr());
+                    (api.gtk_widget_show)(w);
+                } else {
+                    (api.gtk_widget_hide)(w);
+                }
+            }
+            (api.gtk_widget_show)(bm_bar_w);
+        } else {
+            (api.gtk_widget_hide)(bm_bar_w);
+        }
         (api.gtk_label_set_text)(
             app.find_info_label as *mut GtkLabel,
             find_info_c.as_ptr(),
@@ -1950,6 +2038,34 @@ unsafe extern "C" fn on_reader_toggle_clicked(_widget: *mut GtkWidget, _data: *m
     }
 }
 
+unsafe extern "C" fn on_bookmarks_bar_toggle_clicked(
+    _widget: *mut GtkWidget,
+    _data: *mut c_void,
+) {
+    let Some(api) = gtk_api() else { return };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        app.state.toggle_bookmarks_bar();
+        arayuzu_guncelle(api, app);
+    }
+}
+
+unsafe extern "C" fn on_bookmark_bar_item_clicked(_widget: *mut GtkWidget, data: *mut c_void) {
+    let idx = data as usize;
+    let url_opt = LINUX_APP.lock().ok().and_then(|g| {
+        g.as_ref().and_then(|app| {
+            app.state
+                .bookmarks_bar_items(MAX_BOOKMARK_BAR_ITEMS)
+                .get(idx)
+                .map(|(_, u)| (*u).to_string())
+        })
+    });
+    if let Some(url) = url_opt {
+        adres_yukle(&url, true);
+    }
+}
+
 unsafe extern "C" fn on_chrome_menu_clicked(widget: *mut GtkWidget, _data: *mut c_void) {
     let Some(api) = gtk_api() else { return };
     unsafe {
@@ -1966,6 +2082,13 @@ unsafe extern "C" fn on_chrome_menu_clicked(widget: *mut GtkWidget, _data: *mut 
             menu,
             "Okuma Modu (F9)",
             on_reader_toggle_clicked as GCallback,
+            0,
+        );
+        append_context_item(
+            api,
+            menu,
+            "Yer Imleri Cubugu (Ctrl+Shift+B)",
+            on_bookmarks_bar_toggle_clicked as GCallback,
             0,
         );
         append_context_item(
@@ -3191,6 +3314,16 @@ unsafe extern "C" fn on_window_key_press(
             && let Some(app) = guard.as_mut()
             && app.state.toggle_reader_mode_async()
         {
+            arayuzu_guncelle(api, app);
+        }
+        return 1;
+    }
+
+    if ctrl && (mod_state & GDK_SHIFT_MASK) != 0 && matches!(keyval, 0x0062 | 0x0042) {
+        if let Ok(mut guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_mut()
+        {
+            app.state.toggle_bookmarks_bar();
             arayuzu_guncelle(api, app);
         }
         return 1;
@@ -4669,6 +4802,25 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
         );
         connect_signal(api, btn_zoom_in, "clicked", on_zoom_in_clicked as GCallback);
 
+        // AÇILIR / KAPANIR YER İMLERİ ÇUBUĞU (Ctrl+Shift+B)
+        let bookmarks_bar = (api.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 4);
+        tag_chrome_widget(api, bookmarks_bar, Some("anka-bookmarks-bar"), None, None);
+        let mut bookmark_bar_buttons = [0usize; MAX_BOOKMARK_BAR_ITEMS];
+        for (idx, slot) in bookmark_bar_buttons.iter_mut().enumerate() {
+            let bbtn = (api.gtk_button_new_with_label)(to_cstr("").as_ptr());
+            tag_chrome_widget(api, bbtn, None, Some("anka-bm-btn"), None);
+            (api.gtk_box_pack_start)(bookmarks_bar as *mut GtkBox, bbtn, 0, 0, 0);
+            connect_signal_with_data(
+                api,
+                bbtn,
+                "clicked",
+                on_bookmark_bar_item_clicked as GCallback,
+                idx,
+            );
+            *slot = bbtn as usize;
+        }
+        (api.gtk_box_pack_start)(vbox as *mut GtkBox, bookmarks_bar, 0, 1, 0);
+
         // TIKLANABİLİR SİTE & BAĞLANTI BİLGİ ÖZET ÇUBUĞU
         let site_info_bar = (api.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 6);
         tag_chrome_widget(api, site_info_bar, Some("anka-siteinfo"), None, None);
@@ -4866,6 +5018,8 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             btn_shield: btn_shield as usize,
             btn_zoom_reset: btn_zoom_reset as usize,
             url_entry: url_entry as usize,
+            bookmarks_bar: bookmarks_bar as usize,
+            bookmark_bar_buttons,
             suggest_bar: suggest_bar as usize,
             suggest_buttons,
             dl_toast: dl_toast as usize,

@@ -144,6 +144,7 @@ pub struct BrowserSettings {
     pub home_url: String,
     pub default_shield: bool,
     pub theme: String,
+    pub show_bookmarks_bar: bool,
 }
 
 impl Default for BrowserSettings {
@@ -153,6 +154,7 @@ impl Default for BrowserSettings {
             home_url: "http://anka.local/hosgeldiniz".to_string(),
             default_shield: true,
             theme: "light".to_string(),
+            show_bookmarks_bar: true,
         }
     }
 }
@@ -602,11 +604,12 @@ fn deserialize_session(raw: &str) -> (usize, Vec<(String, bool, u32)>, Vec<Close
 
 pub fn serialize_settings(s: &BrowserSettings) -> String {
     format!(
-        "search_engine\t{}\nhome_url\t{}\ndefault_shield\t{}\ntheme\t{}\n",
+        "search_engine\t{}\nhome_url\t{}\ndefault_shield\t{}\ntheme\t{}\nbookmarks_bar\t{}\n",
         s.search_engine.replace(['\t', '\r', '\n'], ""),
         s.home_url.replace(['\t', '\r', '\n'], ""),
         u8::from(s.default_shield),
         s.theme.replace(['\t', '\r', '\n'], ""),
+        u8::from(s.show_bookmarks_bar),
     )
 }
 
@@ -629,6 +632,9 @@ pub fn deserialize_settings(raw: &str) -> BrowserSettings {
             }
             "theme" if matches!(val, "light" | "dark") => {
                 s.theme = val.to_string();
+            }
+            "bookmarks_bar" => {
+                s.show_bookmarks_bar = val != "0" && !val.eq_ignore_ascii_case("false");
             }
             _ => {}
         }
@@ -1442,6 +1448,7 @@ impl BrowserState {
             home_url: norm_home,
             default_shield,
             theme: norm_theme,
+            show_bookmarks_bar: self.settings.show_bookmarks_bar,
         };
         self.shield_enabled = default_shield;
         self.persist_settings();
@@ -2696,18 +2703,106 @@ impl BrowserState {
         self.active().incognito
     }
 
+    pub fn is_bookmarks_bar_open(&self) -> bool {
+        self.settings.show_bookmarks_bar
+    }
+
+    /// Yer İmleri Çubuğu görünürlüğünü (`Ctrl+Shift+B`) açar/kapatır ve `settings.tsv` üzerine kaydeder.
+    pub fn toggle_bookmarks_bar(&mut self) -> bool {
+        self.settings.show_bookmarks_bar = !self.settings.show_bookmarks_bar;
+        self.persist_settings();
+        self.settings.show_bookmarks_bar
+    }
+
+    /// Yer İmleri Çubuğunda gösterilecek en fazla `max_items` yer imi `(baslik, url)` çiftini döndürür.
+    pub fn bookmarks_bar_items(&self, max_items: usize) -> Vec<(&str, &str)> {
+        self.bookmarks
+            .iter()
+            .take(max_items)
+            .map(|b| (b.title.as_str(), b.url.as_str()))
+            .collect()
+    }
+
+    pub fn resolve_download_folder_target(&self, index: usize) -> Option<PathBuf> {
+        let entry = self.downloads.get(index)?;
+        let trimmed = entry.saved_path.trim();
+        if !trimmed.is_empty() {
+            let p = Path::new(trimmed);
+            if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                return Some(parent.to_path_buf());
+            }
+            return Some(p.to_path_buf());
+        }
+        self.downloads_dir.clone()
+    }
+
+    /// İndirme kaydının bulunduğu klasörü işletim sistemi dosya yöneticisinde (`xdg-open` / `explorer`) açar.
+    pub fn open_download_in_folder(&mut self, index: usize) -> String {
+        let Some(folder) = self.resolve_download_folder_target(index) else {
+            return "Indirilen dosyanin klasor yolu bulunamadi.".to_string();
+        };
+        let folder_disp = folder.display().to_string();
+        #[cfg(not(test))]
+        {
+            if let Some(entry) = self.downloads.get(index) {
+                let raw_file = entry.saved_path.trim();
+                #[cfg(windows)]
+                {
+                    let mut cmd = std::process::Command::new("explorer.exe");
+                    if !raw_file.is_empty() && Path::new(raw_file).exists() {
+                        cmd.arg(format!("/select,{raw_file}"));
+                    } else {
+                        cmd.arg(&folder);
+                    }
+                    let _ = cmd
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
+                #[cfg(all(unix, not(target_os = "macos")))]
+                {
+                    let _ = raw_file;
+                    let _ = std::process::Command::new("xdg-open")
+                        .arg(&folder)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let mut cmd = std::process::Command::new("open");
+                    if !raw_file.is_empty() && Path::new(raw_file).exists() {
+                        cmd.arg("-R").arg(raw_file);
+                    } else {
+                        cmd.arg(&folder);
+                    }
+                    let _ = cmd
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
+            }
+        }
+        let msg = format!("Klasor acildi: {folder_disp}");
+        self.download_notice = Some(msg.clone());
+        msg
+    }
+
     pub fn window_title(&self) -> String {
         let gizli = if self.is_incognito() { " [Gizli]" } else { "" };
         let tab_info = format!("[Sekme {}/{}]{gizli}", self.active_tab + 1, self.tabs.len());
         if self.active().loading_url.is_some() {
             return format!(
-                "{} Yukleniyor... {tab_info} — Anka Browser v0.5.3",
+                "{} Yukleniyor... {tab_info} — Anka Browser v0.5.4",
                 self.loading_spinner_frame()
             );
         }
         match &self.active().page.page_title {
-            Some(t) => format!("{t} {tab_info} — Anka Browser v0.5.3"),
-            None => format!("Anka Browser v0.5.3 {tab_info} — Telek Engine"),
+            Some(t) => format!("{t} {tab_info} — Anka Browser v0.5.4"),
+            None => format!("Anka Browser v0.5.4 {tab_info} — Telek Engine"),
         }
     }
 
@@ -3454,6 +3549,15 @@ impl BrowserState {
     }
 
     fn build_downloads_http_response(&self, filter_query: &str, status_filter: &str) -> String {
+        self.build_downloads_http_response_with_notice(filter_query, status_filter, None)
+    }
+
+    fn build_downloads_http_response_with_notice(
+        &self,
+        filter_query: &str,
+        status_filter: &str,
+        notice: Option<&str>,
+    ) -> String {
         let needle = filter_query.trim().to_lowercase();
         let mut items_html = String::new();
         let mut matched_count = 0usize;
@@ -3492,6 +3596,11 @@ impl BrowserState {
                 let file_url = html_escape(&Self::path_to_file_url(&d.saved_path));
                 action_btns.push_str(&format!(
                     "<a class=\"pill\" href=\"{file_url}\">Dosyayi Tarayicida Ac</a> "
+                ));
+            }
+            if !d.saved_path.is_empty() || self.downloads_dir.is_some() {
+                action_btns.push_str(&format!(
+                    "<a class=\"pill\" href=\"http://anka.local/indirilenler-klasor?i={orig_idx}\">Klasorde Ac</a> "
                 ));
             }
             if is_active {
@@ -3606,6 +3715,9 @@ impl BrowserState {
             };
         }
 
+        let notice_html = notice
+            .map(|msg| format!("<div id=\"duyuru\"><p>{}</p></div>", html_escape(msg)))
+            .unwrap_or_default();
         let safe_filter = html_escape(filter_query);
         format!(
             concat!(
@@ -3632,6 +3744,7 @@ impl BrowserState {
                 "<a class=\"pill\" href=\"http://anka.local/indirilenler-tamamlananlari-temizle\">Tamamlananlari Temizle</a>",
                 "<a class=\"cikis\" href=\"http://anka.local/indirilenler-temizle\">Listeyi Temizle</a>",
                 "</nav>",
+                "{}",
                 "<form action=\"http://anka.local/indirilenler\">",
                 "<input type=\"text\" name=\"q\" value=\"{}\" placeholder=\"Dosya adi, URL veya durum filtrele...\">",
                 "<input type=\"submit\" value=\"Indirmelerde Ara\">",
@@ -3641,6 +3754,7 @@ impl BrowserState {
             ),
             matched_count,
             self.downloads.len(),
+            notice_html,
             safe_filter,
             items_html
         )
@@ -4205,6 +4319,17 @@ impl BrowserState {
                 let _ = self.delete_download(idx);
             }
             let raw_http = self.build_downloads_http_response("", "");
+            self.active_mut()
+                .worker
+                .load_html(&clean_url, &raw_http, viewport_w, shield_on)
+        } else if clean_url.starts_with("http://anka.local/indirilenler-klasor?") {
+            let q = clean_url.split_once('?').map(|(_, s)| s).unwrap_or("");
+            let msg = if let Ok(idx) = extract_form_field(q, "i").parse::<usize>() {
+                self.open_download_in_folder(idx)
+            } else {
+                "Gecersiz indirme kaydi indeksi.".to_string()
+            };
+            let raw_http = self.build_downloads_http_response_with_notice("", "", Some(&msg));
             self.active_mut()
                 .worker
                 .load_html(&clean_url, &raw_http, viewport_w, shield_on)
@@ -7026,7 +7151,7 @@ mod tests {
             state
                 .display_list()
                 .iter()
-                .any(|b| b.text.contains("Anka JS v0.5.3 baslatildi"))
+                .any(|b| b.text.contains("Anka JS v0.5.4 baslatildi"))
         );
 
         // view-source: sayfanin ham HTML kaynağını satır numaralarıyla göstermeli:
@@ -7566,15 +7691,15 @@ mod tests {
     #[test]
     fn test_v041_ozellik_vitrin_ve_svg_hover_kontrol() {
         let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 900);
-        assert!(state.window_title().contains("Anka Browser v0.5.3"));
+        assert!(state.window_title().contains("Anka Browser v0.5.4"));
 
         // `fetch("http://anka.local/durum-json")` + `res.json()` + `forEach` calismis olmali:
         assert!(state.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.5.3") && c.text.contains("CSS Tablo+SVG Path")
+            c.text.contains("Telek v0.5.4") && c.text.contains("CSS Tablo+SVG Path")
         }));
 
         // `[data-rol="rozet"]`, gradient, monospace ve `<svg>` bulunmali:
-        assert!(state.display_list().iter().any(|c| c.text == "v0.5.3"));
+        assert!(state.display_list().iter().any(|c| c.text == "v0.5.4"));
         assert!(state.display_list().iter().any(|c| c.bg_gradient.is_some()));
         assert!(
             state
@@ -8217,7 +8342,7 @@ mod tests {
         assert_eq!(st_reloaded.tab_favicon_badge(0), "⌂");
         assert!(st_reloaded.site_info_summary().contains("Tema: Koyu"));
         assert!(st_reloaded.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.5.3 (HTTP 200)")
+            c.text.contains("Telek v0.5.4 (HTTP 200)")
         }));
 
         st.navigate("http://anka.local/ayarlar-sifirla", true);
@@ -9677,5 +9802,152 @@ mod tests {
             "2.00 MB/sn | ~1dk 35sn"
         );
         assert_eq!(format_speed_and_eta(512, None), "512 B/sn");
+    }
+
+    #[test]
+    fn test_v054_csp_enforcement() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let blocked_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let blocked_port = blocked_listener.local_addr().unwrap().port();
+        let blocked_hits = Arc::new(AtomicUsize::new(0));
+        let stop_blocked = Arc::new(AtomicBool::new(false));
+        let _ = blocked_listener.set_nonblocking(true);
+        let bh_srv = Arc::clone(&blocked_hits);
+        let sb_srv = Arc::clone(&stop_blocked);
+        let blocked_srv = std::thread::spawn(move || {
+            while !sb_srv.load(Ordering::SeqCst) {
+                if let Ok((mut s, _)) = blocked_listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    bh_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+
+        let main_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = main_listener.local_addr().unwrap().port();
+        let main_hits = Arc::new(AtomicUsize::new(0));
+        let mh_srv = Arc::clone(&main_hits);
+        let main_srv = std::thread::spawn(move || {
+            for stream in main_listener.incoming().take(3) {
+                let Ok(mut s) = stream else {
+                    continue;
+                };
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                mh_srv.fetch_add(1, Ordering::SeqCst);
+
+                let (ctype, headers_extra, body) = if first_line.starts_with("GET /ok.js") {
+                    let js = format!(
+                        "document.getElementById('self-out').innerText = 'self-js-ok';\n\
+                         fetch('http://127.0.0.1:{blocked_port}/api');\n\
+                         fetch('/api').then(function(r) {{\n\
+                           document.getElementById('api-out').innerText = 'api:' + r.text();\n\
+                         }});\n"
+                    );
+                    ("application/javascript", "", js)
+                } else if first_line.starts_with("GET /api") {
+                    ("text/plain", "", "csp-same-origin".to_string())
+                } else {
+                    let html = format!(
+                        "<html><head><title>CSP Test</title></head><body>\
+                         <p id=\"inline-out\">inline-intact</p>\
+                         <p id=\"self-out\">self-pending</p>\
+                         <p id=\"api-out\">api-pending</p>\
+                         <script>document.getElementById('inline-out').innerText = 'pwned';</script>\
+                         <script src=\"http://127.0.0.1:{blocked_port}/evil.js\"></script>\
+                         <script src=\"/ok.js\"></script>\
+                         </body></html>"
+                    );
+                    (
+                        "text/html",
+                        "Content-Security-Policy: default-src 'self'; script-src 'self'; connect-src 'self'\r\n",
+                        html,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n{headers_extra}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/");
+        let mut st = BrowserState::new(&url, 900);
+        let _ = st.tick_async(100);
+
+        let texts: Vec<&str> = st.display_list().iter().map(|c| c.text.as_str()).collect();
+        assert!(texts.iter().any(|t| t.contains("inline-intact")));
+        assert!(!texts.iter().any(|t| t.contains("pwned")));
+        assert!(texts.iter().any(|t| t.contains("self-js-ok")));
+        assert!(texts.iter().any(|t| t.contains("api:csp-same-origin")));
+        assert_eq!(blocked_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(main_hits.load(Ordering::SeqCst), 3);
+
+        stop_blocked.store(true, Ordering::SeqCst);
+        main_srv.join().unwrap();
+        blocked_srv.join().unwrap();
+    }
+
+    #[test]
+    fn test_v054_yer_imi_cubugu_ve_indirme_klasorde_ac() {
+        let base_dir = std::env::temp_dir().join("anka_test_v054_ux");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let settings_path = base_dir.join("settings.tsv");
+        let saved_file = base_dir.join("rapor.txt");
+        std::fs::write(&saved_file, "test").unwrap();
+
+        let mut st = BrowserState::with_settings_path(
+            "http://anka.local/hosgeldiniz",
+            900,
+            Some(settings_path.clone()),
+        );
+        assert!(st.is_bookmarks_bar_open());
+        assert!(!st.bookmarks_bar_items(8).is_empty());
+
+        // Ctrl+Shift+B toggle durumu settings.tsv uzerine kalici olmali:
+        assert!(!st.toggle_bookmarks_bar());
+        assert!(!st.is_bookmarks_bar_open());
+
+        let reopened = BrowserState::with_settings_path(
+            "http://anka.local/hosgeldiniz",
+            900,
+            Some(settings_path.clone()),
+        );
+        assert!(!reopened.is_bookmarks_bar_open());
+
+        // Indirme yoneticisinde Klasorde Ac dugmesi ve rotasi calismali:
+        st.save_bytes_download_to(
+            "rapor.txt",
+            "https://example.com/rapor.txt",
+            b"test",
+            Some(saved_file.clone()),
+        )
+        .expect("ornek indirme kaydedilebilmeli");
+        st.navigate("http://anka.local/indirilenler", false);
+        assert!(st.display_list().iter().any(|c| {
+            c.text == "Klasorde Ac"
+                && c.href.as_deref() == Some("http://anka.local/indirilenler-klasor?i=0")
+        }));
+        st.navigate("http://anka.local/indirilenler-klasor?i=0", false);
+        assert!(
+            st.display_list()
+                .iter()
+                .any(|c| c.text.contains("Klasor acildi:"))
+        );
+        assert_eq!(st.resolve_download_folder_target(0), Some(base_dir.clone()));
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }
