@@ -15,6 +15,7 @@ use anka_url::Url;
 pub mod cookies;
 pub mod csp;
 mod gzip;
+pub mod hsts;
 pub mod shield;
 
 use cookies::CookieJar;
@@ -456,7 +457,7 @@ pub(crate) fn build_http_request_with_conn(
         None => url.path.clone(),
     };
     let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.5.4 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.5.5 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
         method, request_path, url.host
     );
     if accept_gzip {

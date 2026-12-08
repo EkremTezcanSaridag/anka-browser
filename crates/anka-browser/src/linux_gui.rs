@@ -509,19 +509,22 @@ entry#anka-omnibox:focus {
     font-size: 11px;
     box-shadow: none;
 }
-#anka-findbar {
+#anka-findbar,
+#anka-tab-search-bar {
     background-color: #f8fafc;
     border-bottom: 1px solid #cbd5e1;
     padding: 4px 10px;
 }
-#anka-find-entry {
+#anka-find-entry,
+#anka-tab-search-entry {
     background-color: #ffffff;
     color: #0f172a;
     border: 1px solid #cbd5e1;
     border-radius: 6px;
     padding: 4px 8px;
 }
-#anka-find-entry:focus {
+#anka-find-entry:focus,
+#anka-tab-search-entry:focus {
     border-color: #2563eb;
 }
 #anka-suggest-bar {
@@ -776,22 +779,26 @@ entry#anka-omnibox:focus {
     font-size: 11px;
     box-shadow: none;
 }
-#anka-findbar {
+#anka-findbar,
+#anka-tab-search-bar {
     background-color: #0f172a;
     border-bottom: 1px solid #334155;
     color: #e2e8f0;
     padding: 4px 10px;
 }
-#anka-findbar label {
+#anka-findbar label,
+#anka-tab-search-bar label {
     color: #cbd5e1;
 }
-#anka-findbar button {
+#anka-findbar button,
+#anka-tab-search-bar button {
     background-color: #1e293b;
     color: #e2e8f0;
     border: 1px solid #334155;
     border-radius: 6px;
 }
-#anka-find-entry {
+#anka-find-entry,
+#anka-tab-search-entry {
     background-color: #1e293b;
     color: #f8fafc;
     caret-color: #38bdf8;
@@ -799,7 +806,8 @@ entry#anka-omnibox:focus {
     border-radius: 6px;
     padding: 4px 8px;
 }
-#anka-find-entry:focus {
+#anka-find-entry:focus,
+#anka-tab-search-entry:focus {
     border-color: #38bdf8;
 }
 #anka-find-entry selection {
@@ -1170,6 +1178,12 @@ struct LinuxGuiApp {
     find_bar: usize,
     find_entry: usize,
     find_info_label: usize,
+    tab_search_open: bool,
+    tab_search_query: String,
+    tab_search_selected: usize,
+    tab_search_bar: usize,
+    tab_search_entry: usize,
+    tab_search_info_label: usize,
     canvas: usize,
     status_label: usize,
     load_pill_label: usize,
@@ -1433,6 +1447,29 @@ fn arayuzu_guncelle(api: &GtkCairoApi, app: &LinuxGuiApp) {
             (api.gtk_widget_show_all)(find_bar);
         } else {
             (api.gtk_widget_hide)(find_bar);
+        }
+
+        let tab_search_bar = app.tab_search_bar as *mut GtkWidget;
+        if app.tab_search_open {
+            let entry = app.tab_search_entry as *mut GtkEntry;
+            let raw_cur = (api.gtk_entry_get_text)(entry);
+            let cur_text = if raw_cur.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(raw_cur).to_string_lossy().into_owned()
+            };
+            if cur_text != app.tab_search_query {
+                let q_c = to_cstr(&app.tab_search_query);
+                (api.gtk_entry_set_text)(entry, q_c.as_ptr());
+            }
+            let ts_info_c = to_cstr(&format_tab_search_status(app));
+            (api.gtk_label_set_text)(
+                app.tab_search_info_label as *mut GtkLabel,
+                ts_info_c.as_ptr(),
+            );
+            (api.gtk_widget_show_all)(tab_search_bar);
+        } else {
+            (api.gtk_widget_hide)(tab_search_bar);
         }
 
         let show_close_x = app.state.tabs.len() > 1;
@@ -2038,6 +2075,21 @@ unsafe extern "C" fn on_reader_toggle_clicked(_widget: *mut GtkWidget, _data: *m
     }
 }
 
+unsafe extern "C" fn on_tab_search_menu_clicked(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        app.tab_search_open = true;
+        app.tab_search_query.clear();
+        app.tab_search_selected = 0;
+        arayuzu_guncelle(api, app);
+        unsafe {
+            (api.gtk_widget_grab_focus)(app.tab_search_entry as *mut GtkWidget);
+        }
+    }
+}
+
 unsafe extern "C" fn on_bookmarks_bar_toggle_clicked(
     _widget: *mut GtkWidget,
     _data: *mut c_void,
@@ -2089,6 +2141,13 @@ unsafe extern "C" fn on_chrome_menu_clicked(widget: *mut GtkWidget, _data: *mut 
             menu,
             "Yer Imleri Cubugu (Ctrl+Shift+B)",
             on_bookmarks_bar_toggle_clicked as GCallback,
+            0,
+        );
+        append_context_item(
+            api,
+            menu,
+            "Sekmelerde Ara (Ctrl+Shift+A)",
+            on_tab_search_menu_clicked as GCallback,
             0,
         );
         append_context_item(
@@ -2175,6 +2234,23 @@ unsafe extern "C" fn on_ctx_open_new_tab(_widget: *mut GtkWidget, _data: *mut c_
             app.state.new_tab_async(&url);
         } else {
             let _ = app.state.start_navigate_async(&url, None, true);
+        }
+        arayuzu_guncelle(api, app);
+    }
+}
+
+unsafe extern "C" fn on_ctx_open_image_new_tab(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    let target = CONTEXT_MENU_TARGET.lock().ok().and_then(|g| g.1.clone());
+    if let Some(raw_url) = target
+        && let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        let resolved = app.state.resolve_target_url(&raw_url).unwrap_or(raw_url);
+        if app.state.tabs.len() < MAX_TAB_SLOTS {
+            app.state.new_tab_async(&resolved);
+        } else {
+            let _ = app.state.start_navigate_async(&resolved, None, true);
         }
         arayuzu_guncelle(api, app);
     }
@@ -2452,6 +2528,13 @@ unsafe fn show_canvas_context_menu(
             );
         }
         if has_img {
+            append_context_item(
+                api,
+                menu,
+                "Resmi Yeni Sekmede Ac",
+                on_ctx_open_image_new_tab as GCallback,
+                0,
+            );
             append_context_item(
                 api,
                 menu,
@@ -2903,7 +2986,7 @@ unsafe extern "C" fn on_canvas_key_press(
             }
             return 1;
         }
-        if matches!(keyval, 0x0061 | 0x0041 | 0x0063 | 0x0043 | 0x0078 | 0x0058) {
+        if !shift && matches!(keyval, 0x0061 | 0x0041 | 0x0063 | 0x0043 | 0x0078 | 0x0058) {
             let mut copy_out: Option<String> = None;
             let mut redraw = false;
             let intercepted = if let Ok(mut guard) = LINUX_APP.lock()
@@ -3053,6 +3136,192 @@ fn arama_durumu_yenile(api: &GtkCairoApi, app: &LinuxGuiApp) {
         (api.gtk_label_set_text)(app.find_info_label as *mut GtkLabel, find_info_c.as_ptr());
         (api.gtk_label_set_text)(app.status_label as *mut GtkLabel, status_c.as_ptr());
         (api.gtk_widget_queue_draw)(app.canvas as *mut GtkWidget);
+    }
+}
+
+fn truncate_tab_search_label(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            out.push_str("...");
+            return out;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_tab_search_status(app: &LinuxGuiApp) -> String {
+    let hits = app.state.search_open_tabs(&app.tab_search_query);
+    if hits.is_empty() {
+        return "0 eslesme".to_string();
+    }
+    let sel = app.tab_search_selected % hits.len();
+    let hit = &hits[sel];
+    let title = truncate_tab_search_label(&hit.title, 26);
+    let short_url = truncate_tab_search_label(&hit.url, 32);
+    let mut flags = String::new();
+    if hit.pinned {
+        flags.push_str("[Sabit] ");
+    }
+    if hit.incognito {
+        flags.push_str("[Gizli] ");
+    }
+    let badge = if hit.is_active { " (aktif)" } else { "" };
+    format!(
+        "[{}/{}] #{}: {}{}{} — {}",
+        sel + 1,
+        hits.len(),
+        hit.index + 1,
+        flags,
+        title,
+        badge,
+        short_url
+    )
+}
+
+unsafe fn tab_arama_durumu_yenile(api: &GtkCairoApi, app: &LinuxGuiApp) {
+    let info_c = to_cstr(&format_tab_search_status(app));
+    unsafe {
+        (api.gtk_label_set_text)(app.tab_search_info_label as *mut GtkLabel, info_c.as_ptr());
+    }
+}
+
+unsafe extern "C" fn on_tab_search_entry_changed(widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    let query = unsafe {
+        let raw = (api.gtk_entry_get_text)(widget as *mut GtkEntry);
+        if raw.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(raw).to_string_lossy().into_owned()
+        }
+    };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        app.tab_search_query = query;
+        app.tab_search_selected = 0;
+        unsafe {
+            tab_arama_durumu_yenile(api, app);
+        }
+    }
+}
+
+unsafe extern "C" fn activate_selected_tab_search(api: &GtkCairoApi) {
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        let hits = app.state.search_open_tabs(&app.tab_search_query);
+        if !hits.is_empty() {
+            let sel = app.tab_search_selected % hits.len();
+            let _ = app.state.switch_tab(hits[sel].index);
+        }
+        app.tab_search_open = false;
+        app.tab_search_query.clear();
+        app.tab_search_selected = 0;
+        arayuzu_guncelle(api, app);
+        unsafe {
+            (api.gtk_widget_grab_focus)(app.canvas as *mut GtkWidget);
+        }
+    }
+}
+
+unsafe extern "C" fn on_tab_search_entry_activate(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    unsafe {
+        activate_selected_tab_search(api);
+    }
+}
+
+unsafe extern "C" fn on_tab_search_entry_key_press(
+    _widget: *mut GtkWidget,
+    event: *const GdkEvent,
+    _data: *mut c_void,
+) -> c_int {
+    let Some(api) = gtk_api() else { return 0 };
+    let mut keyval: u32 = 0;
+    if unsafe { (api.gdk_event_get_keyval)(event, &mut keyval) } == 0 {
+        return 0;
+    }
+    if matches!(keyval, GDK_KEY_UP | GDK_KEY_DOWN) {
+        if let Ok(mut guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_mut()
+        {
+            let count = app.state.search_open_tabs(&app.tab_search_query).len();
+            if count > 0 {
+                let cur = app.tab_search_selected % count;
+                app.tab_search_selected = if keyval == GDK_KEY_UP {
+                    (cur + count - 1) % count
+                } else {
+                    (cur + 1) % count
+                };
+            } else {
+                app.tab_search_selected = 0;
+            }
+            unsafe {
+                tab_arama_durumu_yenile(api, app);
+            }
+        }
+        return 1;
+    }
+    if keyval == GDK_KEY_ESCAPE {
+        if let Ok(mut guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_mut()
+        {
+            app.tab_search_open = false;
+            app.tab_search_query.clear();
+            app.tab_search_selected = 0;
+            arayuzu_guncelle(api, app);
+            unsafe {
+                (api.gtk_widget_grab_focus)(app.canvas as *mut GtkWidget);
+            }
+        }
+        return 1;
+    }
+    0
+}
+
+unsafe extern "C" fn on_tab_search_step_clicked(_widget: *mut GtkWidget, data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    let prev = (data as usize) == 1;
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        let count = app.state.search_open_tabs(&app.tab_search_query).len();
+        if count > 0 {
+            let cur = app.tab_search_selected % count;
+            app.tab_search_selected = if prev {
+                (cur + count - 1) % count
+            } else {
+                (cur + 1) % count
+            };
+        }
+        unsafe {
+            tab_arama_durumu_yenile(api, app);
+        }
+    }
+}
+
+unsafe extern "C" fn on_tab_search_go_clicked(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    unsafe {
+        activate_selected_tab_search(api);
+    }
+}
+
+unsafe extern "C" fn on_tab_search_close_clicked(_widget: *mut GtkWidget, _data: *mut c_void) {
+    let Some(api) = gtk_api() else { return };
+    if let Ok(mut guard) = LINUX_APP.lock()
+        && let Some(app) = guard.as_mut()
+    {
+        app.tab_search_open = false;
+        app.tab_search_query.clear();
+        app.tab_search_selected = 0;
+        arayuzu_guncelle(api, app);
+        unsafe {
+            (api.gtk_widget_grab_focus)(app.canvas as *mut GtkWidget);
+        }
     }
 }
 
@@ -3315,6 +3584,31 @@ unsafe extern "C" fn on_window_key_press(
             && app.state.toggle_reader_mode_async()
         {
             arayuzu_guncelle(api, app);
+        }
+        return 1;
+    }
+
+    if ctrl && (mod_state & GDK_SHIFT_MASK) != 0 && matches!(keyval, 0x0061 | 0x0041) {
+        if let Ok(mut guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_mut()
+        {
+            if app.tab_search_open {
+                app.tab_search_open = false;
+                app.tab_search_query.clear();
+                app.tab_search_selected = 0;
+                arayuzu_guncelle(api, app);
+                unsafe {
+                    (api.gtk_widget_grab_focus)(app.canvas as *mut GtkWidget);
+                }
+            } else {
+                app.tab_search_open = true;
+                app.tab_search_query.clear();
+                app.tab_search_selected = 0;
+                arayuzu_guncelle(api, app);
+                unsafe {
+                    (api.gtk_widget_grab_focus)(app.tab_search_entry as *mut GtkWidget);
+                }
+            }
         }
         return 1;
     }
@@ -3663,44 +3957,97 @@ unsafe extern "C" fn on_canvas_draw(
                     (api.cairo_translate)(cr, -cx, -cy);
                 }
 
-                // 1.5. Kutunun CSS `box-shadow` gölgesi varsa çok katmanlı yumuşak gölge çiz
+                // 1.5. Kutunun CSS `box-shadow` gölgesi varsa ofset, bulanıklık ve renge göre yumuşak halka çiz
                 if komut.has_shadow {
-                    if komut.shadow_layers >= 2 {
-                        (api.cairo_set_source_rgba)(cr, 0.06, 0.09, 0.16, 0.045);
+                    let (sr, sg, sb) = komut.shadow_color.map_or((0.06, 0.09, 0.16), |c| {
+                        (
+                            f64::from(c.r) / 255.0,
+                            f64::from(c.g) / 255.0,
+                            f64::from(c.b) / 255.0,
+                        )
+                    });
+                    let base_a = if komut.shadow_alpha > 0 {
+                        f64::from(komut.shadow_alpha) / 255.0
+                    } else {
+                        0.16
+                    };
+                    if komut.shadow_blur > 0 || komut.shadow_dx != 0 || komut.shadow_dy != 0 {
+                        let s_dx = f64::from(komut.shadow_dx);
+                        let s_dy = f64::from(komut.shadow_dy);
+                        if komut.shadow_blur > 0 {
+                            let blur = f64::from(komut.shadow_blur);
+                            let mut rings = (usize::from(komut.shadow_blur) / 3).clamp(2, 6);
+                            if komut.shadow_layers >= 2 {
+                                rings = rings.max(3);
+                            }
+                            for ring_i in 0..rings {
+                                let t = (rings - 1 - ring_i) as f64 / (rings as f64 - 1.0);
+                                let expand = blur * 0.5 * t;
+                                let alpha =
+                                    (base_a / rings as f64) * (1.4 - 0.9 * t).max(0.15);
+                                (api.cairo_set_source_rgba)(cr, sr, sg, sb, alpha);
+                                cairo_draw_box_path(
+                                    api,
+                                    cr,
+                                    (draw_x - 4.0) + s_dx - expand,
+                                    (draw_y - 2.0) + s_dy - expand,
+                                    box_w + expand * 2.0,
+                                    box_h + expand * 2.0,
+                                    komut.border_radius + expand.round() as u32 / 2,
+                                );
+                                (api.cairo_fill)(cr);
+                            }
+                        } else {
+                            (api.cairo_set_source_rgba)(cr, sr, sg, sb, base_a);
+                            cairo_draw_box_path(
+                                api,
+                                cr,
+                                (draw_x - 4.0) + s_dx,
+                                (draw_y - 2.0) + s_dy,
+                                box_w,
+                                box_h,
+                                komut.border_radius,
+                            );
+                            (api.cairo_fill)(cr);
+                        }
+                    } else {
+                        if komut.shadow_layers >= 2 {
+                            (api.cairo_set_source_rgba)(cr, sr, sg, sb, 0.045);
+                            cairo_draw_box_path(
+                                api,
+                                cr,
+                                draw_x - 4.0 + 6.0,
+                                draw_y - 2.0 + 10.0,
+                                box_w,
+                                box_h,
+                                komut.border_radius,
+                            );
+                            (api.cairo_fill)(cr);
+                        }
+                        (api.cairo_set_source_rgba)(cr, sr, sg, sb, 0.07);
                         cairo_draw_box_path(
                             api,
                             cr,
-                            draw_x - 4.0 + 6.0,
-                            draw_y - 2.0 + 10.0,
+                            draw_x - 4.0 + 4.0,
+                            draw_y - 2.0 + 6.0,
+                            box_w,
+                            box_h,
+                            komut.border_radius,
+                        );
+                        (api.cairo_fill)(cr);
+
+                        (api.cairo_set_source_rgba)(cr, sr, sg, sb, 0.14);
+                        cairo_draw_box_path(
+                            api,
+                            cr,
+                            draw_x - 4.0 + 2.0,
+                            draw_y - 2.0 + 3.0,
                             box_w,
                             box_h,
                             komut.border_radius,
                         );
                         (api.cairo_fill)(cr);
                     }
-                    (api.cairo_set_source_rgba)(cr, 0.06, 0.09, 0.16, 0.07);
-                    cairo_draw_box_path(
-                        api,
-                        cr,
-                        draw_x - 4.0 + 4.0,
-                        draw_y - 2.0 + 6.0,
-                        box_w,
-                        box_h,
-                        komut.border_radius,
-                    );
-                    (api.cairo_fill)(cr);
-
-                    (api.cairo_set_source_rgba)(cr, 0.06, 0.09, 0.16, 0.14);
-                    cairo_draw_box_path(
-                        api,
-                        cr,
-                        draw_x - 4.0 + 2.0,
-                        draw_y - 2.0 + 3.0,
-                        box_w,
-                        box_h,
-                        komut.border_radius,
-                    );
-                    (api.cairo_fill)(cr);
                 }
 
                 let is_hovered = app.state.is_cmd_hovered(cmd_idx);
@@ -4938,6 +5285,78 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             on_find_close_clicked as GCallback,
         );
 
+        // HIZLI SEKME ARAMA VE GECIS CUBUGU (`Ctrl+Shift+A`, varsayilan olarak gizli)
+        let tab_search_bar = (api.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 6);
+        tag_chrome_widget(api, tab_search_bar, Some("anka-tab-search-bar"), None, None);
+        let tab_search_prompt = (api.gtk_label_new)(to_cstr("Sekmeler (Ctrl+Shift+A):").as_ptr());
+        let tab_search_entry = (api.gtk_entry_new)();
+        tag_chrome_widget(
+            api,
+            tab_search_entry,
+            Some("anka-tab-search-entry"),
+            None,
+            Some("Acik sekmelerde baslik veya URL ara"),
+        );
+        let btn_tab_prev = (api.gtk_button_new_with_label)(to_cstr("< Onceki").as_ptr());
+        let btn_tab_next = (api.gtk_button_new_with_label)(to_cstr("Sonraki >").as_ptr());
+        let btn_tab_go = (api.gtk_button_new_with_label)(to_cstr("Sekmeye Gec").as_ptr());
+        let tab_search_info_label = (api.gtk_label_new)(to_cstr("").as_ptr());
+        let btn_tab_close = (api.gtk_button_new_with_label)(to_cstr("X Kapat").as_ptr());
+
+        (api.gtk_box_pack_start)(tab_search_bar as *mut GtkBox, tab_search_prompt, 0, 0, 2);
+        (api.gtk_box_pack_start)(tab_search_bar as *mut GtkBox, tab_search_entry, 1, 1, 2);
+        (api.gtk_box_pack_start)(tab_search_bar as *mut GtkBox, btn_tab_prev, 0, 0, 0);
+        (api.gtk_box_pack_start)(tab_search_bar as *mut GtkBox, btn_tab_next, 0, 0, 0);
+        (api.gtk_box_pack_start)(tab_search_bar as *mut GtkBox, btn_tab_go, 0, 0, 2);
+        (api.gtk_box_pack_start)(tab_search_bar as *mut GtkBox, tab_search_info_label, 0, 0, 6);
+        (api.gtk_box_pack_start)(tab_search_bar as *mut GtkBox, btn_tab_close, 0, 0, 0);
+        (api.gtk_box_pack_start)(vbox as *mut GtkBox, tab_search_bar, 0, 1, 0);
+
+        connect_signal(
+            api,
+            tab_search_entry,
+            "changed",
+            on_tab_search_entry_changed as GCallback,
+        );
+        connect_signal(
+            api,
+            tab_search_entry,
+            "activate",
+            on_tab_search_entry_activate as GCallback,
+        );
+        connect_signal(
+            api,
+            tab_search_entry,
+            "key-press-event",
+            on_tab_search_entry_key_press as GCallback,
+        );
+        connect_signal_with_data(
+            api,
+            btn_tab_prev,
+            "clicked",
+            on_tab_search_step_clicked as GCallback,
+            1,
+        );
+        connect_signal_with_data(
+            api,
+            btn_tab_next,
+            "clicked",
+            on_tab_search_step_clicked as GCallback,
+            0,
+        );
+        connect_signal(
+            api,
+            btn_tab_go,
+            "clicked",
+            on_tab_search_go_clicked as GCallback,
+        );
+        connect_signal(
+            api,
+            btn_tab_close,
+            "clicked",
+            on_tab_search_close_clicked as GCallback,
+        );
+
         // ORTA WEB TUVALİ
         let canvas = (api.gtk_drawing_area_new)();
         (api.gtk_widget_set_can_focus)(canvas, 1);
@@ -5027,6 +5446,12 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) -> bool {
             find_bar: find_bar as usize,
             find_entry: find_entry as usize,
             find_info_label: find_info_label as usize,
+            tab_search_open: false,
+            tab_search_query: String::new(),
+            tab_search_selected: 0,
+            tab_search_bar: tab_search_bar as usize,
+            tab_search_entry: tab_search_entry as usize,
+            tab_search_info_label: tab_search_info_label as usize,
             canvas: canvas as usize,
             status_label: status_label as usize,
             load_pill_label: load_pill_label as usize,
