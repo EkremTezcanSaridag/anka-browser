@@ -632,6 +632,7 @@ struct ResolvedStyle {
     border_color: Option<String>,
     border_sides: u8,
     border_radius: u32,
+    border_radius_pct: Option<u32>,
     has_shadow: bool,
     shadow_layers: u8,
     font_bold: Option<bool>,
@@ -689,6 +690,7 @@ struct ResolvedStyle {
     visibility: Option<String>,
     opacity_pct: Option<u8>,
     text_align: String,
+    vertical_align: Option<String>,
     position: String,
     top: Option<OffsetSpec>,
     left: Option<OffsetSpec>,
@@ -713,6 +715,7 @@ impl Default for ResolvedStyle {
             border_color: None,
             border_sides: 0,
             border_radius: 0,
+            border_radius_pct: None,
             has_shadow: false,
             shadow_layers: 0,
             font_bold: None,
@@ -770,6 +773,7 @@ impl Default for ResolvedStyle {
             visibility: None,
             opacity_pct: None,
             text_align: "left".to_string(),
+            vertical_align: None,
             position: "static".to_string(),
             top: None,
             left: None,
@@ -788,15 +792,63 @@ impl Default for ResolvedStyle {
     }
 }
 
-/// Birleştirici (combinator: `.menu a`, `div > p`) eşleştirme için ata düğüm kimliği:
+fn resolve_border_radius(style: &ResolvedStyle, w: u32, h: u32) -> u32 {
+    if let Some(pct) = style.border_radius_pct {
+        let dim = w.min(h);
+        let px = (dim.saturating_mul(pct.min(50))) / 100;
+        return if pct > 0 && dim >= 2 { px.max(1) } else { px };
+    }
+    style.border_radius
+}
+
+#[derive(Clone, Copy)]
+struct SiblingPos {
+    child_pos: usize,
+    sibling_count: usize,
+    type_pos: usize,
+    type_count: usize,
+}
+
+impl Default for SiblingPos {
+    fn default() -> Self {
+        Self {
+            child_pos: 1,
+            sibling_count: 1,
+            type_pos: 1,
+            type_count: 1,
+        }
+    }
+}
+
 #[derive(Clone)]
-struct AncestorInfo {
+struct SiblingInfo {
     tag: String,
     id: Option<String>,
     classes: Vec<String>,
     attrs: Vec<(String, String)>,
     child_pos: usize,
     sibling_count: usize,
+    type_pos: usize,
+    type_count: usize,
+}
+
+impl SiblingInfo {
+    fn sibling_pos(&self) -> SiblingPos {
+        SiblingPos {
+            child_pos: self.child_pos.max(1),
+            sibling_count: self.sibling_count.max(1),
+            type_pos: self.type_pos.max(1),
+            type_count: self.type_count.max(1),
+        }
+    }
+}
+
+/// Birleştirici (combinator: `.menu a`, `div > p`, `h2 + p`, `div ~ p`) eşleştirme için ata ve kardeş kimliği:
+#[derive(Clone)]
+struct AncestorInfo {
+    info: SiblingInfo,
+    siblings: Rc<Vec<SiblingInfo>>,
+    sibling_idx: usize,
 }
 
 /// Ağaçta yukarıdan aşağıya inerken ebeveyn etiketlerden miras alınan bağlam bilgisi:
@@ -833,6 +885,10 @@ struct NodeContext {
     /// Ebeveyn elementin doğrudan çocukları arasında 1-tabanlı öğe konumu ve toplam kardeş sayısı
     current_child_pos: usize,
     current_sibling_count: usize,
+    current_type_pos: usize,
+    current_type_count: usize,
+    parent_siblings: Rc<Vec<SiblingInfo>>,
+    current_elem_idx: usize,
     /// Üst kapsayıcı (örn: `.kart` veya `#duyuru`) zaten arka plan/çerçeve çizdiyse çocuk metinler tekrar çerçeve çizmez!
     container_painted_bg: bool,
     /// Ebeveyn düğümün doğrudan çocukları arasında inline HTML öğesi (`<a>`, `<b>`, `<span>`...) var mı?
@@ -843,6 +899,25 @@ struct NodeContext {
     scroll_offsets: Rc<HashMap<String, i32>>,
     /// `#fragment` atlama ve `scrollIntoView()` için kaydedilen DOM öğe kutu aralıkları
     anchor_spans: Option<Rc<RefCell<Vec<AnchorSpan>>>>,
+}
+
+impl NodeContext {
+    fn sibling_pos(&self) -> SiblingPos {
+        SiblingPos {
+            child_pos: self.current_child_pos.max(1),
+            sibling_count: self.current_sibling_count.max(1),
+            type_pos: self.current_type_pos.max(1),
+            type_count: self.current_type_count.max(1),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Combinator {
+    Descendant,
+    Child,
+    AdjacentSibling,
+    GeneralSibling,
 }
 
 #[derive(Clone)]
@@ -975,12 +1050,12 @@ fn split_combinator_tokens(part: &str) -> Vec<String> {
                 bdepth = bdepth.saturating_sub(1);
                 cur.push(ch);
             }
-            '>' if pdepth == 0 && bdepth == 0 => {
+            '>' | '+' | '~' if pdepth == 0 && bdepth == 0 => {
                 if !cur.trim().is_empty() {
                     tokens.push(cur.trim().to_string());
                 }
                 cur.clear();
-                tokens.push(">".to_string());
+                tokens.push(ch.to_string());
             }
             c if c.is_ascii_whitespace() && pdepth == 0 && bdepth == 0 => {
                 if !cur.trim().is_empty() {
@@ -1088,7 +1163,7 @@ pub fn selector_part_specificity(part: &str) -> (u16, u16, u16) {
         let mut tag_cnt = 0u16;
 
         for tok in split_combinator_tokens(part) {
-            if tok == ">" || tok == "*" {
+            if matches!(tok.as_str(), ">" | "+" | "~" | "*") {
                 continue;
             }
             let (base_buf, attrs) = split_top_level_attr_clauses(&tok);
@@ -1173,7 +1248,7 @@ fn single_selector_matches_opts(
     id: Option<&str>,
     classes: &[String],
     attrs: &[(String, String)],
-    sibling_pos: (usize, usize),
+    sibling_pos: SiblingPos,
     flags: PseudoFlags,
 ) -> bool {
     fn inner_match(
@@ -1182,21 +1257,20 @@ fn single_selector_matches_opts(
         id: Option<&str>,
         classes: &[String],
         attrs: &[(String, String)],
-        sibling_pos: (usize, usize),
+        sibling_pos: SiblingPos,
         flags: PseudoFlags,
         depth: u8,
     ) -> bool {
         if depth > 4 {
             return false;
         }
-        let (child_pos, sibling_count) = sibling_pos;
         // 1. Öznitelik seçicilerini (`[attr]`, `[attr="val"]`, `^=`, `$=`, `*=`) ayır (`:not(...)` dışı):
         let (base_buf, attr_clauses) = split_top_level_attr_clauses(token);
         if token.contains('[') && attr_clauses.is_empty() && !base_buf.contains(':') {
             return false;
         }
 
-        // 2. Sözde sınıflar (`:link`, `:visited`, `:hover`, `:focus`, `:first-child`, `:last-child`, `:nth-child(...)`, `:not(...)`):
+        // 2. Sözde sınıflar (`:link`, `:visited`, `:hover`, `:focus`, `:first-child`, `:last-child`, `:nth-child(...)`, `:nth-of-type(...)`, `:not(...)`):
         let (base, pseudos) = split_top_level_pseudos(&base_buf);
         for pseudo in pseudos {
             let ok = match pseudo {
@@ -1204,13 +1278,24 @@ fn single_selector_matches_opts(
                 "link" | "visited" => true,
                 "hover" => flags.hover,
                 "focus" | "focus-visible" => flags.focus,
-                "first-child" => child_pos == 1,
-                "last-child" => sibling_count > 0 && child_pos == sibling_count,
+                "first-child" => sibling_pos.child_pos == 1,
+                "last-child" => {
+                    sibling_pos.sibling_count > 0
+                        && sibling_pos.child_pos == sibling_pos.sibling_count
+                }
+                "first-of-type" => sibling_pos.type_pos == 1,
+                "last-of-type" => {
+                    sibling_pos.type_count > 0 && sibling_pos.type_pos == sibling_pos.type_count
+                }
                 "before" => flags.pseudo_elem == PseudoElement::Before,
                 "after" => flags.pseudo_elem == PseudoElement::After,
                 p if p.starts_with("nth-child(") && p.ends_with(')') => {
-                    nth_child_matches(&p["nth-child(".len()..p.len() - 1], child_pos)
+                    nth_child_matches(&p["nth-child(".len()..p.len() - 1], sibling_pos.child_pos)
                 }
+                p if p.starts_with("nth-of-type(") && p.ends_with(')') => nth_child_matches(
+                    &p["nth-of-type(".len()..p.len() - 1],
+                    sibling_pos.type_pos,
+                ),
                 p if p.starts_with("not(") && p.ends_with(')') => {
                     let inner_list = &p["not(".len()..p.len() - 1];
                     !split_top_level(inner_list, ',')
@@ -1290,8 +1375,9 @@ fn selector_part_matches_with_attrs(
     id: Option<&str>,
     classes: &[String],
     attrs: &[(String, String)],
-    child_pos: usize,
-    sibling_count: usize,
+    sibling_pos: SiblingPos,
+    siblings: &[SiblingInfo],
+    elem_idx: usize,
     ancestors: &[Rc<AncestorInfo>],
     flags: PseudoFlags,
 ) -> bool {
@@ -1299,63 +1385,120 @@ fn selector_part_matches_with_attrs(
     let Some(last) = tokens.last() else {
         return false;
     };
-    if last == ">"
-        || !single_selector_matches_opts(
-            last,
-            tag,
-            id,
-            classes,
-            attrs,
-            (child_pos, sibling_count),
-            flags,
-        )
+    if matches!(last.as_str(), ">" | "+" | "~")
+        || !single_selector_matches_opts(last, tag, id, classes, attrs, sibling_pos, flags)
     {
         return false;
     }
 
+    let anc_flags = PseudoFlags {
+        pseudo_elem: PseudoElement::None,
+        ..flags
+    };
     let mut t_idx = tokens.len() - 1;
     let mut a_idx = ancestors.len();
+    let mut cur_sibs = siblings;
+    let mut cur_sib_idx = elem_idx;
 
     while t_idx > 0 {
         t_idx -= 1;
-        if tokens[t_idx] == ">" {
-            if t_idx == 0 || a_idx == 0 {
+        let comb = match tokens[t_idx].as_str() {
+            ">" => Combinator::Child,
+            "+" => Combinator::AdjacentSibling,
+            "~" => Combinator::GeneralSibling,
+            _ => Combinator::Descendant,
+        };
+        if comb != Combinator::Descendant {
+            if t_idx == 0 {
                 return false;
             }
             t_idx -= 1;
-            a_idx -= 1;
-            let parent = &ancestors[a_idx];
-            if !single_selector_matches_opts(
-                &tokens[t_idx],
-                &parent.tag,
-                parent.id.as_deref(),
-                &parent.classes,
-                &parent.attrs,
-                (parent.child_pos, parent.sibling_count),
-                flags,
-            ) {
-                return false;
-            }
-        } else {
-            let mut matched = false;
-            while a_idx > 0 {
+        }
+        match comb {
+            Combinator::Child => {
+                if a_idx == 0 {
+                    return false;
+                }
                 a_idx -= 1;
-                let anc = &ancestors[a_idx];
-                if single_selector_matches_opts(
+                let parent = &ancestors[a_idx];
+                if !single_selector_matches_opts(
                     &tokens[t_idx],
-                    &anc.tag,
-                    anc.id.as_deref(),
-                    &anc.classes,
-                    &anc.attrs,
-                    (anc.child_pos, anc.sibling_count),
-                    flags,
+                    &parent.info.tag,
+                    parent.info.id.as_deref(),
+                    &parent.info.classes,
+                    &parent.info.attrs,
+                    parent.info.sibling_pos(),
+                    anc_flags,
                 ) {
-                    matched = true;
-                    break;
+                    return false;
+                }
+                cur_sibs = parent.siblings.as_slice();
+                cur_sib_idx = parent.sibling_idx;
+            }
+            Combinator::Descendant => {
+                let mut matched = false;
+                while a_idx > 0 {
+                    a_idx -= 1;
+                    let anc = &ancestors[a_idx];
+                    if single_selector_matches_opts(
+                        &tokens[t_idx],
+                        &anc.info.tag,
+                        anc.info.id.as_deref(),
+                        &anc.info.classes,
+                        &anc.info.attrs,
+                        anc.info.sibling_pos(),
+                        anc_flags,
+                    ) {
+                        cur_sibs = anc.siblings.as_slice();
+                        cur_sib_idx = anc.sibling_idx;
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    return false;
                 }
             }
-            if !matched {
-                return false;
+            Combinator::AdjacentSibling => {
+                if cur_sib_idx == 0 || cur_sib_idx > cur_sibs.len() {
+                    return false;
+                }
+                cur_sib_idx -= 1;
+                let prev = &cur_sibs[cur_sib_idx];
+                if !single_selector_matches_opts(
+                    &tokens[t_idx],
+                    &prev.tag,
+                    prev.id.as_deref(),
+                    &prev.classes,
+                    &prev.attrs,
+                    prev.sibling_pos(),
+                    anc_flags,
+                ) {
+                    return false;
+                }
+            }
+            Combinator::GeneralSibling => {
+                let mut matched = false;
+                cur_sib_idx = cur_sib_idx.min(cur_sibs.len());
+                while cur_sib_idx > 0 {
+                    cur_sib_idx -= 1;
+                    let prev = &cur_sibs[cur_sib_idx];
+                    if single_selector_matches_opts(
+                        &tokens[t_idx],
+                        &prev.tag,
+                        prev.id.as_deref(),
+                        &prev.classes,
+                        &prev.attrs,
+                        prev.sibling_pos(),
+                        anc_flags,
+                    ) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    return false;
+                }
             }
         }
     }
@@ -1381,8 +1524,9 @@ fn selector_matches_with_ancestors(
                 id,
                 classes,
                 &[],
-                1,
-                1,
+                SiblingPos::default(),
+                &[],
+                0,
                 ancestors,
                 PseudoFlags::default(),
             )
@@ -1501,8 +1645,11 @@ enum CompiledPseudo {
     Focus,
     FirstChild,
     LastChild,
+    FirstOfType,
+    LastOfType,
     PseudoElem(PseudoElement),
     NthChild(CompiledNth),
+    NthOfType(CompiledNth),
     Not(Vec<CompiledSimple>),
 }
 
@@ -1516,7 +1663,7 @@ struct CompiledSimple {
 
 impl CompiledSimple {
     fn compile(token: &str, depth: u8) -> Option<Self> {
-        if depth > 4 || token == ">" {
+        if depth > 4 || matches!(token, ">" | "+" | "~") {
             return None;
         }
         let (base_buf, raw_attrs) = split_top_level_attr_clauses(token);
@@ -1533,11 +1680,16 @@ impl CompiledSimple {
                 "focus" | "focus-visible" => CompiledPseudo::Focus,
                 "first-child" => CompiledPseudo::FirstChild,
                 "last-child" => CompiledPseudo::LastChild,
+                "first-of-type" => CompiledPseudo::FirstOfType,
+                "last-of-type" => CompiledPseudo::LastOfType,
                 "before" => CompiledPseudo::PseudoElem(PseudoElement::Before),
                 "after" => CompiledPseudo::PseudoElem(PseudoElement::After),
                 p if p.starts_with("nth-child(") && p.ends_with(')') => {
                     CompiledPseudo::NthChild(CompiledNth::parse(&p["nth-child(".len()..p.len() - 1])?)
                 }
+                p if p.starts_with("nth-of-type(") && p.ends_with(')') => CompiledPseudo::NthOfType(
+                    CompiledNth::parse(&p["nth-of-type(".len()..p.len() - 1])?,
+                ),
                 p if p.starts_with("not(") && p.ends_with(')') => {
                     let inner_list = &p["not(".len()..p.len() - 1];
                     let negs = split_top_level(inner_list, ',')
@@ -1578,8 +1730,7 @@ impl CompiledSimple {
         id: Option<&str>,
         classes: &[String],
         attrs: &[(String, String)],
-        child_pos: usize,
-        sibling_count: usize,
+        sibling_pos: SiblingPos,
         flags: PseudoFlags,
     ) -> bool {
         if let Some(t) = &self.tag
@@ -1604,13 +1755,21 @@ impl CompiledSimple {
                 CompiledPseudo::LinkOrVisited => true,
                 CompiledPseudo::Hover => flags.hover,
                 CompiledPseudo::Focus => flags.focus,
-                CompiledPseudo::FirstChild => child_pos == 1,
-                CompiledPseudo::LastChild => sibling_count > 0 && child_pos == sibling_count,
+                CompiledPseudo::FirstChild => sibling_pos.child_pos == 1,
+                CompiledPseudo::LastChild => {
+                    sibling_pos.sibling_count > 0
+                        && sibling_pos.child_pos == sibling_pos.sibling_count
+                }
+                CompiledPseudo::FirstOfType => sibling_pos.type_pos == 1,
+                CompiledPseudo::LastOfType => {
+                    sibling_pos.type_count > 0 && sibling_pos.type_pos == sibling_pos.type_count
+                }
                 CompiledPseudo::PseudoElem(pe) => flags.pseudo_elem == *pe,
-                CompiledPseudo::NthChild(nth) => nth.matches(child_pos),
-                CompiledPseudo::Not(negs) => !negs.iter().any(|neg| {
-                    neg.matches(tag, id, classes, attrs, child_pos, sibling_count, flags)
-                }),
+                CompiledPseudo::NthChild(nth) => nth.matches(sibling_pos.child_pos),
+                CompiledPseudo::NthOfType(nth) => nth.matches(sibling_pos.type_pos),
+                CompiledPseudo::Not(negs) => !negs
+                    .iter()
+                    .any(|neg| neg.matches(tag, id, classes, attrs, sibling_pos, flags)),
             };
             if !ok {
                 return false;
@@ -1633,7 +1792,7 @@ struct CompiledPart {
     kind: MatchKind,
     pseudo: PseudoElement,
     subject: CompiledSimple,
-    steps: Vec<(bool, CompiledSimple)>,
+    steps: Vec<(Combinator, CompiledSimple)>,
 }
 
 impl CompiledPart {
@@ -1644,8 +1803,9 @@ impl CompiledPart {
         id: Option<&str>,
         classes: &[String],
         attrs: &[(String, String)],
-        child_pos: usize,
-        sibling_count: usize,
+        sibling_pos: SiblingPos,
+        siblings: &[SiblingInfo],
+        elem_idx: usize,
         ancestors: &[Rc<AncestorInfo>],
         target_pseudo: PseudoElement,
     ) -> bool {
@@ -1671,7 +1831,7 @@ impl CompiledPart {
         };
         if !self
             .subject
-            .matches(tag, id, classes, attrs, child_pos, sibling_count, flags)
+            .matches(tag, id, classes, attrs, sibling_pos, flags)
         {
             return false;
         }
@@ -1684,44 +1844,90 @@ impl CompiledPart {
             ..flags
         };
         let mut a_idx = ancestors.len();
-        for (is_child, anc_sel) in &self.steps {
-            if *is_child {
-                if a_idx == 0 {
-                    return false;
-                }
-                a_idx -= 1;
-                let parent = &ancestors[a_idx];
-                if !anc_sel.matches(
-                    &parent.tag,
-                    parent.id.as_deref(),
-                    &parent.classes,
-                    &parent.attrs,
-                    parent.child_pos,
-                    parent.sibling_count,
-                    anc_flags,
-                ) {
-                    return false;
-                }
-            } else {
-                let mut matched = false;
-                while a_idx > 0 {
+        let mut cur_sibs = siblings;
+        let mut cur_sib_idx = elem_idx;
+        for (comb, step_sel) in &self.steps {
+            match comb {
+                Combinator::Child => {
+                    if a_idx == 0 {
+                        return false;
+                    }
                     a_idx -= 1;
-                    let anc = &ancestors[a_idx];
-                    if anc_sel.matches(
-                        &anc.tag,
-                        anc.id.as_deref(),
-                        &anc.classes,
-                        &anc.attrs,
-                        anc.child_pos,
-                        anc.sibling_count,
+                    let parent = &ancestors[a_idx];
+                    if !step_sel.matches(
+                        &parent.info.tag,
+                        parent.info.id.as_deref(),
+                        &parent.info.classes,
+                        &parent.info.attrs,
+                        parent.info.sibling_pos(),
                         anc_flags,
                     ) {
-                        matched = true;
-                        break;
+                        return false;
+                    }
+                    cur_sibs = parent.siblings.as_slice();
+                    cur_sib_idx = parent.sibling_idx;
+                }
+                Combinator::Descendant => {
+                    let mut matched = false;
+                    while a_idx > 0 {
+                        a_idx -= 1;
+                        let anc = &ancestors[a_idx];
+                        if step_sel.matches(
+                            &anc.info.tag,
+                            anc.info.id.as_deref(),
+                            &anc.info.classes,
+                            &anc.info.attrs,
+                            anc.info.sibling_pos(),
+                            anc_flags,
+                        ) {
+                            cur_sibs = anc.siblings.as_slice();
+                            cur_sib_idx = anc.sibling_idx;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched {
+                        return false;
                     }
                 }
-                if !matched {
-                    return false;
+                Combinator::AdjacentSibling => {
+                    if cur_sib_idx == 0 || cur_sib_idx > cur_sibs.len() {
+                        return false;
+                    }
+                    cur_sib_idx -= 1;
+                    let prev = &cur_sibs[cur_sib_idx];
+                    if !step_sel.matches(
+                        &prev.tag,
+                        prev.id.as_deref(),
+                        &prev.classes,
+                        &prev.attrs,
+                        prev.sibling_pos(),
+                        anc_flags,
+                    ) {
+                        return false;
+                    }
+                }
+                Combinator::GeneralSibling => {
+                    let mut matched = false;
+                    cur_sib_idx = cur_sib_idx.min(cur_sibs.len());
+                    while cur_sib_idx > 0 {
+                        cur_sib_idx -= 1;
+                        let prev = &cur_sibs[cur_sib_idx];
+                        if step_sel.matches(
+                            &prev.tag,
+                            prev.id.as_deref(),
+                            &prev.classes,
+                            &prev.attrs,
+                            prev.sibling_pos(),
+                            anc_flags,
+                        ) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched {
+                        return false;
+                    }
                 }
             }
         }
@@ -1793,8 +1999,13 @@ impl<'a> CompiledStyleSheet<'a> {
                 let mut valid = true;
                 while t_idx > 0 {
                     t_idx -= 1;
-                    let is_child = tokens[t_idx] == ">";
-                    if is_child {
+                    let comb = match tokens[t_idx].as_str() {
+                        ">" => Combinator::Child,
+                        "+" => Combinator::AdjacentSibling,
+                        "~" => Combinator::GeneralSibling,
+                        _ => Combinator::Descendant,
+                    };
+                    if comb != Combinator::Descendant {
                         if t_idx == 0 {
                             valid = false;
                             break;
@@ -1805,7 +2016,7 @@ impl<'a> CompiledStyleSheet<'a> {
                         valid = false;
                         break;
                     };
-                    steps.push((is_child, anc_sel));
+                    steps.push((comb, anc_sel));
                 }
                 if !valid {
                     continue;
@@ -1869,8 +2080,9 @@ impl<'a> CompiledStyleSheet<'a> {
             id,
             classes,
             attrs,
-            1,
-            1,
+            SiblingPos::default(),
+            &[],
+            0,
             ancestors,
             inline_decls,
             viewport_width,
@@ -1885,8 +2097,9 @@ impl<'a> CompiledStyleSheet<'a> {
         id: Option<&str>,
         classes: &[String],
         attrs: &[(String, String)],
-        child_pos: usize,
-        sibling_count: usize,
+        sibling_pos: SiblingPos,
+        siblings: &[SiblingInfo],
+        elem_idx: usize,
         ancestors: &[Rc<AncestorInfo>],
         inline_decls: &[Declaration],
         viewport_width: u32,
@@ -1897,8 +2110,9 @@ impl<'a> CompiledStyleSheet<'a> {
             id,
             classes,
             attrs,
-            child_pos,
-            sibling_count,
+            sibling_pos,
+            siblings,
+            elem_idx,
             ancestors,
             inline_decls,
             viewport_width,
@@ -1914,8 +2128,9 @@ impl<'a> CompiledStyleSheet<'a> {
         id: Option<&str>,
         classes: &[String],
         attrs: &[(String, String)],
-        child_pos: usize,
-        sibling_count: usize,
+        sibling_pos: SiblingPos,
+        siblings: &[SiblingInfo],
+        elem_idx: usize,
         ancestors: &[Rc<AncestorInfo>],
         viewport_width: u32,
         parent_vars: &Rc<HashMap<String, String>>,
@@ -1934,8 +2149,9 @@ impl<'a> CompiledStyleSheet<'a> {
             id,
             classes,
             attrs,
-            child_pos,
-            sibling_count,
+            sibling_pos,
+            siblings,
+            elem_idx,
             ancestors,
             &[],
             viewport_width,
@@ -1952,8 +2168,9 @@ impl<'a> CompiledStyleSheet<'a> {
         id: Option<&str>,
         classes: &[String],
         attrs: &[(String, String)],
-        child_pos: usize,
-        sibling_count: usize,
+        sibling_pos: SiblingPos,
+        siblings: &[SiblingInfo],
+        elem_idx: usize,
         ancestors: &[Rc<AncestorInfo>],
         inline_decls: &[Declaration],
         viewport_width: u32,
@@ -1972,8 +2189,9 @@ impl<'a> CompiledStyleSheet<'a> {
                     id,
                     classes,
                     attrs,
-                    child_pos,
-                    sibling_count,
+                    sibling_pos,
+                    siblings,
+                    elem_idx,
                     ancestors,
                     target_pseudo,
                 ) {
@@ -2949,8 +3167,33 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             }
         }
         "border-radius" => {
-            if let Some(px) = parse_px_ctx(raw_val, style.font_size, style.viewport_w) {
-                style.border_radius = px.min(32);
+            let clean = raw_val
+                .trim()
+                .strip_suffix("!important")
+                .unwrap_or(raw_val.trim())
+                .trim();
+            let first_tok = clean.split_whitespace().next().unwrap_or("");
+            if let Some(pct_s) = first_tok.strip_suffix('%') {
+                if let Ok(pct) = pct_s.trim().parse::<f32>()
+                    && pct.is_finite()
+                {
+                    style.border_radius_pct = Some((pct.clamp(0.0, 100.0)).round() as u32);
+                    style.border_radius = 0;
+                }
+            } else if let Some(px) = parse_px_ctx(raw_val, style.font_size, style.viewport_w) {
+                style.border_radius = px.min(128);
+                style.border_radius_pct = None;
+            }
+        }
+        "vertical-align" => {
+            let clean = raw_val
+                .trim()
+                .strip_suffix("!important")
+                .unwrap_or(raw_val.trim())
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(clean.as_str(), "top" | "middle" | "bottom" | "baseline") {
+                style.vertical_align = Some(clean);
             }
         }
         "font-size" => {
@@ -3863,8 +4106,9 @@ fn resolve_element_style(
         id,
         classes,
         attrs,
-        1,
-        1,
+        SiblingPos::default(),
+        &[],
+        0,
         ancestors,
         inline_decls,
         rules,
@@ -3879,8 +4123,9 @@ fn resolve_element_style_pos(
     id: Option<&str>,
     classes: &[String],
     attrs: &[(String, String)],
-    child_pos: usize,
-    sibling_count: usize,
+    sibling_pos: SiblingPos,
+    siblings: &[SiblingInfo],
+    elem_idx: usize,
     ancestors: &[Rc<AncestorInfo>],
     inline_decls: &[Declaration],
     rules: &[CssRule],
@@ -3911,8 +4156,9 @@ fn resolve_element_style_pos(
                     id,
                     classes,
                     attrs,
-                    child_pos,
-                    sibling_count,
+                    sibling_pos,
+                    siblings,
+                    elem_idx,
                     ancestors,
                     PseudoFlags {
                         hover: part.contains(":hover"),
@@ -3930,8 +4176,9 @@ fn resolve_element_style_pos(
                     id,
                     classes,
                     attrs,
-                    child_pos,
-                    sibling_count,
+                    sibling_pos,
+                    siblings,
+                    elem_idx,
                     ancestors,
                     PseudoFlags {
                         hover: true,
@@ -3948,8 +4195,9 @@ fn resolve_element_style_pos(
                 id,
                 classes,
                 attrs,
-                child_pos,
-                sibling_count,
+                sibling_pos,
+                siblings,
+                elem_idx,
                 ancestors,
                 PseudoFlags::default(),
             ) {
@@ -4104,7 +4352,7 @@ struct OwnNodeAttrs {
 }
 
 /// Bir element düğümünün doğrudan `id`, `class`, `attrs` ve satır içi `style` özelliklerini ayıklar.
-fn extract_own_attrs(node: &DomNode) -> OwnNodeAttrs {
+fn extract_selector_meta(node: &DomNode) -> (Option<String>, Vec<String>, Vec<(String, String)>) {
     let id = node
         .get_attribute("id")
         .map(|v| v.trim().to_lowercase())
@@ -4125,6 +4373,11 @@ fn extract_own_attrs(node: &DomNode) -> OwnNodeAttrs {
             (key, v.clone())
         })
         .collect();
+    (id, classes, attrs)
+}
+
+fn extract_own_attrs(node: &DomNode) -> OwnNodeAttrs {
+    let (id, classes, attrs) = extract_selector_meta(node);
     let inline_decls = node
         .get_attribute("style")
         .map(parse_inline_declarations)
@@ -4135,6 +4388,45 @@ fn extract_own_attrs(node: &DomNode) -> OwnNodeAttrs {
         attrs,
         inline_decls,
     }
+}
+
+fn build_element_list_siblings(elems: &[&DomNode]) -> Rc<Vec<SiblingInfo>> {
+    let mut tag_totals: HashMap<&str, usize> = HashMap::new();
+    for ch in elems {
+        if let NodeType::Element(tag) = &ch.node_type {
+            *tag_totals.entry(tag.as_str()).or_insert(0) += 1;
+        }
+    }
+    let sib_count = elems.len().max(1);
+    let mut tag_seen: HashMap<&str, usize> = HashMap::new();
+    let mut out = Vec::with_capacity(elems.len());
+    for ch in elems {
+        let NodeType::Element(tag) = &ch.node_type else {
+            continue;
+        };
+        let (id, classes, attrs) = extract_selector_meta(ch);
+        let tp = tag_seen.entry(tag.as_str()).or_insert(0);
+        *tp += 1;
+        out.push(SiblingInfo {
+            tag: tag.clone(),
+            id,
+            classes,
+            attrs,
+            child_pos: out.len() + 1,
+            sibling_count: sib_count,
+            type_pos: *tp,
+            type_count: *tag_totals.get(tag.as_str()).unwrap_or(&1),
+        });
+    }
+    Rc::new(out)
+}
+
+fn build_children_siblings(children: &[DomNode]) -> Rc<Vec<SiblingInfo>> {
+    let elems: Vec<&DomNode> = children
+        .iter()
+        .filter(|c| matches!(c.node_type, NodeType::Element(_)))
+        .collect();
+    build_element_list_siblings(&elems)
 }
 
 pub fn apply_text_transform(text: &str, mode: u8) -> String {
@@ -4550,13 +4842,20 @@ pub fn resolve_body_background_for_viewport(
     viewport_width: u32,
 ) -> Option<String> {
     let root_vars = extract_root_css_vars(rules, viewport_width);
-    let html_ancestors = vec![Rc::new(AncestorInfo {
+    let html_info = SiblingInfo {
         tag: "html".to_string(),
         id: None,
         classes: Vec::new(),
         attrs: Vec::new(),
         child_pos: 1,
         sibling_count: 1,
+        type_pos: 1,
+        type_count: 1,
+    };
+    let html_ancestors = vec![Rc::new(AncestorInfo {
+        info: html_info.clone(),
+        siblings: Rc::new(vec![html_info]),
+        sibling_idx: 0,
     })];
     if let Some(body) = find_body_node(root) {
         let own = extract_own_attrs(body);
@@ -4867,7 +5166,7 @@ fn emit_pseudo_element_box(
         bg_color: pseudo_style.bg_color.clone(),
         border_color: pseudo_style.border_color.clone(),
         border_sides: pseudo_style.border_sides,
-        border_radius: pseudo_style.border_radius,
+        border_radius: resolve_border_radius(pseudo_style, box_w, box_h),
         font_size: pseudo_style.font_size,
         padding: pad,
         text_align: pseudo_style.text_align.clone(),
@@ -4888,6 +5187,21 @@ fn emit_pseudo_element_box(
     });
     *inline_x += box_w + 4;
     *last_inline_height = (*last_inline_height).max(box_h);
+}
+
+fn assign_child_sibling_ctx(
+    ctx: &mut NodeContext,
+    siblings: &Rc<Vec<SiblingInfo>>,
+    elem_idx: usize,
+) {
+    if let Some(info) = siblings.get(elem_idx) {
+        ctx.current_child_pos = info.child_pos;
+        ctx.current_sibling_count = info.sibling_count;
+        ctx.current_type_pos = info.type_pos;
+        ctx.current_type_count = info.type_count;
+        ctx.parent_siblings = Rc::clone(siblings);
+        ctx.current_elem_idx = elem_idx;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5196,8 +5510,9 @@ fn layout_node_inner(
                     p_own.id.as_deref(),
                     &p_own.classes,
                     &p_own.attrs,
-                    ctx.current_child_pos.max(1),
-                    ctx.current_sibling_count.max(1),
+                    ctx.sibling_pos(),
+                    &ctx.parent_siblings,
+                    ctx.current_elem_idx,
                     &ctx.ancestors,
                     &p_own.inline_decls,
                     ctx.viewport_width,
@@ -5287,8 +5602,9 @@ fn layout_node_inner(
                     img_own.id.as_deref(),
                     &img_own.classes,
                     &img_own.attrs,
-                    ctx.current_child_pos.max(1),
-                    ctx.current_sibling_count.max(1),
+                    ctx.sibling_pos(),
+                    &ctx.parent_siblings,
+                    ctx.current_elem_idx,
                     &ctx.ancestors,
                     &img_own.inline_decls,
                     ctx.viewport_width,
@@ -5397,7 +5713,7 @@ fn layout_node_inner(
                     href: ctx.href.clone(),
                     image_src: if src.is_empty() { None } else { Some(src) },
                     onclick: ctx.onclick.clone(),
-                    border_radius: img_style.border_radius,
+                    border_radius: resolve_border_radius(&img_style, img_w, img_h),
                     z_index: ctx.inherited_z_index,
                     opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
                     border_sides: 15,
@@ -5516,8 +5832,9 @@ fn layout_node_inner(
                     ctrl_own.id.as_deref(),
                     &ctrl_own.classes,
                     &ctrl_own.attrs,
-                    ctx.current_child_pos.max(1),
-                    ctx.current_sibling_count.max(1),
+                    ctx.sibling_pos(),
+                    &ctx.parent_siblings,
+                    ctx.current_elem_idx,
                     &ctx.ancestors,
                     &ctrl_own.inline_decls,
                     ctx.viewport_width,
@@ -5692,8 +6009,9 @@ fn layout_node_inner(
                     ctrl_own.id.as_deref(),
                     &ctrl_own.classes,
                     &ctrl_own.attrs,
-                    ctx.current_child_pos.max(1),
-                    ctx.current_sibling_count.max(1),
+                    ctx.sibling_pos(),
+                    &ctx.parent_siblings,
+                    ctx.current_elem_idx,
                     &ctx.ancestors,
                     &ctrl_own.inline_decls,
                     ctx.viewport_width,
@@ -5771,16 +6089,16 @@ fn layout_node_inner(
             }
 
             // Elementin kendi doğrudan CSS özelliklerini (`display`, `position`, `line-height`, `z-index`, `margin`) çöz:
-            let elem_pos = ctx.current_child_pos.max(1);
-            let sib_count = ctx.current_sibling_count.max(1);
+            let elem_sib_pos = ctx.sibling_pos();
             let own = extract_own_attrs(node);
             let mut own_style = sheet.resolve_element_style_pos(
                 tag_name,
                 own.id.as_deref(),
                 &own.classes,
                 &own.attrs,
-                elem_pos,
-                sib_count,
+                elem_sib_pos,
+                &ctx.parent_siblings,
+                ctx.current_elem_idx,
                 &ctx.ancestors,
                 &own.inline_decls,
                 ctx.viewport_width,
@@ -5855,8 +6173,9 @@ fn layout_node_inner(
                     own.id.as_deref(),
                     &own.classes,
                     &own.attrs,
-                    elem_pos,
-                    sib_count,
+                    elem_sib_pos,
+                    &ctx.parent_siblings,
+                    ctx.current_elem_idx,
                     &ctx.ancestors,
                     ctx.viewport_width,
                     &own_style.css_vars,
@@ -5871,8 +6190,9 @@ fn layout_node_inner(
                     own.id.as_deref(),
                     &own.classes,
                     &own.attrs,
-                    elem_pos,
-                    sib_count,
+                    elem_sib_pos,
+                    &ctx.parent_siblings,
+                    ctx.current_elem_idx,
                     &ctx.ancestors,
                     ctx.viewport_width,
                     &own_style.css_vars,
@@ -5886,13 +6206,20 @@ fn layout_node_inner(
             let mut next_ctx = ctx.clone();
             next_ctx.visibility_hidden = eff_hidden;
             next_ctx.tag = tag_name.clone();
-            next_ctx.ancestors.push(Rc::new(AncestorInfo {
+            let anc_info = SiblingInfo {
                 tag: tag_name.clone(),
                 id: own.id,
                 classes: own.classes,
                 attrs: own.attrs,
-                child_pos: elem_pos,
-                sibling_count: sib_count,
+                child_pos: elem_sib_pos.child_pos,
+                sibling_count: elem_sib_pos.sibling_count,
+                type_pos: elem_sib_pos.type_pos,
+                type_count: elem_sib_pos.type_count,
+            };
+            next_ctx.ancestors.push(Rc::new(AncestorInfo {
+                info: anc_info,
+                siblings: Rc::clone(&ctx.parent_siblings),
+                sibling_idx: ctx.current_elem_idx,
             }));
             if let Some(href_val) = node.get_attribute("href") {
                 next_ctx.href = Some(href_val.to_string());
@@ -6077,15 +6404,15 @@ fn layout_node_inner(
             let is_table = tag_name == "table";
             let is_table_row = tag_name == "tr";
             let is_grid = own_style.display == "grid";
+            let child_sibs_rc = build_children_siblings(&node.children);
             let is_inline_flex = own_style.display == "inline-flex";
             let is_flex_like = own_style.display == "flex" || is_inline_flex;
-            let flex_items: Vec<&DomNode> = if is_flex_like || is_grid || is_table_row {
+            let flex_items: Vec<(usize, &DomNode)> = if is_flex_like || is_grid || is_table_row {
                 let raw_elems: Vec<&DomNode> = node
                     .children
                     .iter()
                     .filter(|ch| matches!(ch.node_type, NodeType::Element(_)))
                     .collect();
-                let raw_sibs = raw_elems.len().max(1);
                 raw_elems
                     .into_iter()
                     .enumerate()
@@ -6094,13 +6421,17 @@ fn layout_node_inner(
                             return false;
                         };
                         let co = extract_own_attrs(ch);
+                        let pos = child_sibs_rc
+                            .get(*idx)
+                            .map_or_else(SiblingPos::default, |s| s.sibling_pos());
                         let cs = sheet.resolve_element_style_pos(
                             ctag,
                             co.id.as_deref(),
                             &co.classes,
                             &co.attrs,
-                            idx + 1,
-                            raw_sibs,
+                            pos,
+                            &child_sibs_rc,
+                            *idx,
                             &next_ctx.ancestors,
                             &co.inline_decls,
                             ctx.viewport_width,
@@ -6108,7 +6439,6 @@ fn layout_node_inner(
                         );
                         cs.display != "none"
                     })
-                    .map(|(_, ch)| ch)
                     .collect()
             } else {
                 Vec::new()
@@ -6224,24 +6554,20 @@ fn layout_node_inner(
                     let body_w = box_avail_w.saturating_sub(12).max(60);
                     let mut body_inline_x = body_x;
                     let mut body_inline_h = 0u32;
-                    let child_sibs = node
-                        .children
-                        .iter()
-                        .filter(|c| matches!(c.node_type, NodeType::Element(_)))
-                        .count()
-                        .max(1);
-                    let mut child_pos = 0usize;
+                    let mut elem_idx = 0usize;
                     for child in &node.children {
+                        let mut child_idx = None;
                         if let NodeType::Element(ct) = &child.node_type {
-                            child_pos += 1;
+                            let idx_now = elem_idx;
+                            elem_idx += 1;
                             if ct == "summary" {
                                 continue;
                             }
+                            child_idx = Some(idx_now);
                         }
                         let mut c_ctx = next_ctx.clone();
-                        if matches!(child.node_type, NodeType::Element(_)) {
-                            c_ctx.current_child_pos = child_pos;
-                            c_ctx.current_sibling_count = child_sibs;
+                        if let Some(idx_now) = child_idx {
+                            assign_child_sibling_ctx(&mut c_ctx, &child_sibs_rc, idx_now);
                         }
                         layout_node(
                             child,
@@ -6294,9 +6620,12 @@ fn layout_node_inner(
                 let gap = own_style.gap.min(24);
                 let item_widths: Vec<u32> = flex_items
                     .iter()
-                    .map(|item| {
+                    .map(|&(elem_idx, item)| {
                         let c_own = extract_own_attrs(item);
-                        let c_style = sheet.resolve_element_style(
+                        let pos = child_sibs_rc
+                            .get(elem_idx)
+                            .map_or_else(SiblingPos::default, |s| s.sibling_pos());
+                        let c_style = sheet.resolve_element_style_pos(
                             match &item.node_type {
                                 NodeType::Element(t) => t.as_str(),
                                 _ => "div",
@@ -6304,6 +6633,9 @@ fn layout_node_inner(
                             c_own.id.as_deref(),
                             &c_own.classes,
                             &c_own.attrs,
+                            pos,
+                            &child_sibs_rc,
+                            elem_idx,
                             &next_ctx.ancestors,
                             &c_own.inline_decls,
                             ctx.viewport_width,
@@ -6386,18 +6718,16 @@ fn layout_node_inner(
                 };
 
                 next_ctx.current_style = Rc::new(own_style.clone());
-                let flex_sibs = flex_items.len().max(1);
                 let mut col_x = start_x + pad_l;
                 let inner_y = start_y + pad_t;
                 let mut max_bottom_y = inner_y + 18;
                 let limit_x = flow_base_x + box_avail_w;
 
-                for (idx, item) in flex_items.iter().enumerate() {
+                for (idx, &(elem_idx, item)) in flex_items.iter().enumerate() {
                     let avail_rem = limit_x.saturating_sub(col_x + pad_r).max(24);
                     let cw = item_widths[idx].min(avail_rem);
                     let mut item_ctx = next_ctx.clone();
-                    item_ctx.current_child_pos = idx + 1;
-                    item_ctx.current_sibling_count = flex_sibs;
+                    assign_child_sibling_ctx(&mut item_ctx, &child_sibs_rc, elem_idx);
                     let mut col_y = inner_y;
                     let mut col_inline_x = col_x;
                     let mut col_inline_h = 0;
@@ -6438,6 +6768,7 @@ fn layout_node_inner(
                 if let Some(ci) = container_idx {
                     boxes[ci].width = final_w;
                     boxes[ci].height = final_h;
+                    boxes[ci].border_radius = resolve_border_radius(&own_style, final_w, final_h);
                 }
                 *flow_inline_x = start_x + final_w + own_style.gap.max(6);
                 *flow_inline_h = (*flow_inline_h).max(final_h);
@@ -6533,13 +6864,12 @@ fn layout_node_inner(
 
                 struct GridPlacement<'a> {
                     item: &'a DomNode,
-                    pos_idx: usize,
+                    elem_idx: usize,
                     row: usize,
                     col: usize,
                     row_span: usize,
                     col_span: usize,
                 }
-                let grid_sibs = flex_items.len().max(1);
                 let mut occupied: Vec<Vec<bool>> = Vec::new();
                 let mut cursor_r = 0usize;
                 let mut cursor_c = 0usize;
@@ -6562,17 +6892,23 @@ fn layout_node_inner(
                     true
                 };
 
-                for (pos_idx, item) in flex_items.iter().enumerate() {
+                for &(elem_idx, item) in &flex_items {
                     let i_tag = match &item.node_type {
                         NodeType::Element(t) => t.clone(),
                         _ => "div".to_string(),
                     };
                     let i_own = extract_own_attrs(item);
-                    let i_style = sheet.resolve_element_style(
+                    let pos = child_sibs_rc
+                        .get(elem_idx)
+                        .map_or_else(SiblingPos::default, |s| s.sibling_pos());
+                    let i_style = sheet.resolve_element_style_pos(
                         &i_tag,
                         i_own.id.as_deref(),
                         &i_own.classes,
                         &i_own.attrs,
+                        pos,
+                        &child_sibs_rc,
+                        elem_idx,
                         &next_ctx.ancestors,
                         &i_own.inline_decls,
                         ctx.viewport_width,
@@ -6633,7 +6969,7 @@ fn layout_node_inner(
                     }
                     placements.push(GridPlacement {
                         item,
-                        pos_idx: pos_idx + 1,
+                        elem_idx,
                         row: placed_r,
                         col: placed_c,
                         row_span: rs,
@@ -6676,8 +7012,7 @@ fn layout_node_inner(
                         + gap.saturating_mul((p.col_span - 1) as u32);
                     let cw = span_w.min(inner_w).max(24);
                     let mut item_ctx = next_ctx.clone();
-                    item_ctx.current_child_pos = p.pos_idx;
-                    item_ctx.current_sibling_count = grid_sibs;
+                    assign_child_sibling_ctx(&mut item_ctx, &child_sibs_rc, p.elem_idx);
                     let mut col_y = row_top_y[p.row];
                     let mut col_inline_x = col_x;
                     let mut col_inline_h = 0;
@@ -6745,6 +7080,7 @@ fn layout_node_inner(
                         total_h = total_h.min(mh_spec.resolve(anchor.3).max(pad_t + pad_b + 12));
                     }
                     boxes[ci].height = total_h;
+                    boxes[ci].border_radius = resolve_border_radius(&own_style, box_avail_w, total_h);
                     finalize_container_overflow(
                         boxes,
                         Some(ci),
@@ -6867,17 +7203,23 @@ fn layout_node_inner(
                 }
                 let item_meta: Vec<FlexItemMeta> = flex_items
                     .iter()
-                    .map(|item| {
+                    .map(|&(elem_idx, item)| {
                         let c_tag = match &item.node_type {
                             NodeType::Element(t) => t.clone(),
                             _ => "div".to_string(),
                         };
                         let c_own = extract_own_attrs(item);
-                        let c_style = sheet.resolve_element_style(
+                        let pos = child_sibs_rc
+                            .get(elem_idx)
+                            .map_or_else(SiblingPos::default, |s| s.sibling_pos());
+                        let c_style = sheet.resolve_element_style_pos(
                             &c_tag,
                             c_own.id.as_deref(),
                             &c_own.classes,
                             &c_own.attrs,
+                            pos,
+                            &child_sibs_rc,
+                            elem_idx,
                             &next_ctx.ancestors,
                             &c_own.inline_decls,
                             ctx.viewport_width,
@@ -6924,7 +7266,6 @@ fn layout_node_inner(
                 let start_y = *flow_y + pad_t;
                 let flex_child_start = container_idx.map_or(elem_box_start, |(ci, _)| ci + 1);
                 next_ctx.current_style = Rc::new(own_style.clone());
-                let flex_sibs = flex_items.len().max(1);
 
                 struct FlexPlaced {
                     start: usize,
@@ -6938,7 +7279,7 @@ fn layout_node_inner(
                 let max_bottom_y = if is_col {
                     let mut placed_cols: Vec<FlexPlaced> = Vec::with_capacity(flex_items.len());
                     let mut cur_y = start_y;
-                    for (idx, item) in flex_items.iter().enumerate() {
+                    for (idx, &(elem_idx, item)) in flex_items.iter().enumerate() {
                         let cw = if let Some(ew) = item_meta[idx].explicit_w {
                             ew
                         } else if align == "stretch" {
@@ -6947,8 +7288,7 @@ fn layout_node_inner(
                             item_meta[idx].intrinsic_w
                         };
                         let mut item_ctx = next_ctx.clone();
-                        item_ctx.current_child_pos = idx + 1;
-                        item_ctx.current_sibling_count = flex_sibs;
+                        assign_child_sibling_ctx(&mut item_ctx, &child_sibs_rc, elem_idx);
                         let mut col_y = cur_y;
                         let mut col_inline_x = inner_x;
                         let mut col_inline_h = 0;
@@ -7168,15 +7508,15 @@ fn layout_node_inner(
                     for (line_idx, line) in flex_lines.iter().enumerate() {
                         let mut placed: Vec<FlexPlaced> = Vec::with_capacity(line.len());
                         for &(idx, cw) in line {
+                            let (elem_idx, item_node) = flex_items[idx];
                             let mut item_ctx = next_ctx.clone();
-                            item_ctx.current_child_pos = idx + 1;
-                            item_ctx.current_sibling_count = flex_sibs;
+                            assign_child_sibling_ctx(&mut item_ctx, &child_sibs_rc, elem_idx);
                             let mut col_y = cur_line_y;
                             let mut col_inline_x = inner_x;
                             let mut col_inline_h = 0;
                             let before = boxes.len();
                             layout_node(
-                                flex_items[idx],
+                                item_node,
                                 &item_ctx,
                                 sheet,
                                 image_sizes,
@@ -7277,6 +7617,7 @@ fn layout_node_inner(
                         total_h = total_h.min(mh_spec.resolve(anchor.3).max(pad_t + pad_b + 12));
                     }
                     boxes[ci].height = total_h;
+                    boxes[ci].border_radius = resolve_border_radius(&own_style, box_avail_w, total_h);
                     finalize_container_overflow(
                         boxes,
                         Some(ci),
@@ -7366,12 +7707,6 @@ fn layout_node_inner(
                 let mut inner_inline_x = inner_x;
                 let mut inner_inline_h = 0;
 
-                let child_sibs = node
-                    .children
-                    .iter()
-                    .filter(|c| matches!(c.node_type, NodeType::Element(_)))
-                    .count()
-                    .max(1);
                 if let Some(ref bs) = before_style {
                     emit_pseudo_element_box(
                         bs,
@@ -7384,13 +7719,13 @@ fn layout_node_inner(
                         boxes,
                     );
                 }
-                let mut child_pos = 0usize;
+                let mut elem_idx = 0usize;
                 for child in &node.children {
                     let mut child_ctx = next_ctx.clone();
                     if matches!(child.node_type, NodeType::Element(_)) {
-                        child_pos += 1;
-                        child_ctx.current_child_pos = child_pos;
-                        child_ctx.current_sibling_count = child_sibs;
+                        let idx_now = elem_idx;
+                        elem_idx += 1;
+                        assign_child_sibling_ctx(&mut child_ctx, &child_sibs_rc, idx_now);
                         if tag_name == "fieldset"
                             && let NodeType::Element(ct) = &child.node_type
                             && ct == "legend"
@@ -7400,13 +7735,17 @@ fn layout_node_inner(
                             let leg_text = raw_leg.split_whitespace().collect::<Vec<_>>().join(" ");
                             if !leg_text.is_empty() {
                                 let leg_own = extract_own_attrs(child);
+                                let pos = child_sibs_rc
+                                    .get(idx_now)
+                                    .map_or_else(SiblingPos::default, |s| s.sibling_pos());
                                 let leg_style = sheet.resolve_element_style_pos(
                                     "legend",
                                     leg_own.id.as_deref(),
                                     &leg_own.classes,
                                     &leg_own.attrs,
-                                    child_pos,
-                                    child_sibs,
+                                    pos,
+                                    &child_sibs_rc,
+                                    idx_now,
                                     &next_ctx.ancestors,
                                     &leg_own.inline_decls,
                                     ctx.viewport_width,
@@ -7508,6 +7847,8 @@ fn layout_node_inner(
                     total_h = total_h.min(mh_spec.resolve(anchor.3).max(pad_t + pad_b + 12));
                 }
                 boxes[container_idx].height = total_h;
+                boxes[container_idx].border_radius =
+                    resolve_border_radius(&own_style, box_avail_w, total_h);
                 finalize_container_overflow(
                     boxes,
                     Some(container_idx),
@@ -7526,12 +7867,6 @@ fn layout_node_inner(
                 // 3. Normal blok / inline element çocukları
                 let block_start_y = *flow_y;
                 next_ctx.current_style = Rc::new(own_style.clone());
-                let child_sibs = node
-                    .children
-                    .iter()
-                    .filter(|c| matches!(c.node_type, NodeType::Element(_)))
-                    .count()
-                    .max(1);
                 if let Some(ref bs) = before_style {
                     emit_pseudo_element_box(
                         bs,
@@ -7544,13 +7879,12 @@ fn layout_node_inner(
                         boxes,
                     );
                 }
-                let mut child_pos = 0usize;
+                let mut elem_idx = 0usize;
                 for child in &node.children {
                     let mut child_ctx = next_ctx.clone();
                     if matches!(child.node_type, NodeType::Element(_)) {
-                        child_pos += 1;
-                        child_ctx.current_child_pos = child_pos;
-                        child_ctx.current_sibling_count = child_sibs;
+                        assign_child_sibling_ctx(&mut child_ctx, &child_sibs_rc, elem_idx);
+                        elem_idx += 1;
                     }
                     layout_node(
                         child,
@@ -7851,11 +8185,18 @@ fn layout_node_inner(
                     } else {
                         single_w.min(ctx.viewport_width.max(avail_width))
                     };
+                    let inline_y = if style.vertical_align.as_deref() == Some("middle")
+                        && *last_inline_height > line_height
+                    {
+                        *current_y + (*last_inline_height - line_height) / 2
+                    } else {
+                        *current_y
+                    };
                     boxes.push(LayoutBox {
                         tag: current_tag.to_string(),
                         text: single_line,
                         x: *inline_x,
-                        y: *current_y,
+                        y: inline_y,
                         width: clamped_w,
                         height: line_height,
                         color: style.color.clone(),
@@ -7882,7 +8223,7 @@ fn layout_node_inner(
                         is_multiline: false,
                         is_checked: false,
                         control_value: None,
-                        border_radius: style.border_radius,
+                        border_radius: resolve_border_radius(&style, clamped_w, line_height),
                         has_shadow: style.has_shadow,
                         shadow_layers: style.shadow_layers,
                         is_bold: text_is_bold,
@@ -7973,11 +8314,18 @@ fn layout_node_inner(
                         ls,
                     ) + extra_w)
                         .min(avail_width.max(40));
+                    let inline_y = if style.vertical_align.as_deref() == Some("middle")
+                        && *last_inline_height > line_height
+                    {
+                        *current_y + (*last_inline_height - line_height) / 2
+                    } else {
+                        *current_y
+                    };
                     boxes.push(LayoutBox {
                         tag: current_tag.to_string(),
                         text: seg,
                         x: *inline_x,
-                        y: *current_y,
+                        y: inline_y,
                         width: item_w,
                         height: line_height,
                         color: style.color.clone(),
@@ -8004,7 +8352,7 @@ fn layout_node_inner(
                         is_multiline: false,
                         is_checked: false,
                         control_value: None,
-                        border_radius: style.border_radius,
+                        border_radius: resolve_border_radius(&style, item_w, line_height),
                         has_shadow: style.has_shadow,
                         shadow_layers: style.shadow_layers,
                         is_bold: text_is_bold,
@@ -8132,7 +8480,7 @@ fn layout_node_inner(
                     is_multiline: false,
                     is_checked: false,
                     control_value: None,
-                    border_radius: style.border_radius,
+                    border_radius: resolve_border_radius(&style, width, total_frame_h),
                     has_shadow: style.has_shadow,
                     shadow_layers: style.shadow_layers,
                     is_bold: text_is_bold,
@@ -8216,7 +8564,11 @@ fn layout_node_inner(
                     is_multiline: false,
                     is_checked: false,
                     control_value: None,
-                    border_radius: if has_own_frame { 0 } else { style.border_radius },
+                    border_radius: if has_own_frame {
+                        0
+                    } else {
+                        resolve_border_radius(&style, box_w, h)
+                    },
                     has_shadow: if has_own_frame { false } else { style.has_shadow },
                     shadow_layers: if has_own_frame { 0 } else { style.shadow_layers },
                     is_bold: text_is_bold,
@@ -8585,25 +8937,40 @@ fn estimate_inline_flex_item_w(node: &DomNode, style: &ResolvedStyle) -> u32 {
     text_w.saturating_add(18).max(28)
 }
 
+struct TableRowMeta<'a> {
+    tr: &'a DomNode,
+    section: Option<(&'a str, &'a DomNode, usize)>,
+    tr_sibs: Rc<Vec<SiblingInfo>>,
+    tr_idx: usize,
+}
+
 fn collect_table_rows<'a>(
     node: &'a DomNode,
-    section_tag: Option<&'a str>,
-    out: &mut Vec<(&'a DomNode, Option<&'a str>, usize, usize)>,
+    section_info: Option<(&'a str, &'a DomNode, usize)>,
+    out: &mut Vec<TableRowMeta<'a>>,
 ) {
     let direct_trs: Vec<&'a DomNode> = node
         .children
         .iter()
         .filter(|ch| matches!(&ch.node_type, NodeType::Element(t) if t == "tr"))
         .collect();
-    let tr_sibs = direct_trs.len().max(1);
-    let mut tr_pos = 0usize;
+    let tr_sibs_rc = build_element_list_siblings(&direct_trs);
+    let mut tr_idx = 0usize;
+    let mut elem_idx = 0usize;
     for ch in &node.children {
         if let NodeType::Element(tag) = &ch.node_type {
+            let cur_elem_idx = elem_idx;
+            elem_idx += 1;
             if tag == "tr" {
-                tr_pos += 1;
-                out.push((ch, section_tag, tr_pos, tr_sibs));
+                out.push(TableRowMeta {
+                    tr: ch,
+                    section: section_info,
+                    tr_sibs: Rc::clone(&tr_sibs_rc),
+                    tr_idx,
+                });
+                tr_idx += 1;
             } else if matches!(tag.as_str(), "thead" | "tbody" | "tfoot") {
-                collect_table_rows(ch, Some(tag.as_str()), out);
+                collect_table_rows(ch, Some((tag.as_str(), ch, cur_elem_idx)), out);
             }
         }
     }
@@ -8737,8 +9104,8 @@ fn layout_table_element(
 
     let rows_cells: Vec<Vec<(&DomNode, usize)>> = row_nodes
         .iter()
-        .map(|(tr, _, _, _)| {
-            tr.children
+        .map(|rm| {
+            rm.tr.children
                 .iter()
                 .filter_map(|ch| {
                     if let NodeType::Element(t) = &ch.node_type
@@ -8782,6 +9149,7 @@ fn layout_table_element(
 
     let mut row_ctx = table_ctx.clone();
     row_ctx.current_style = Rc::new(table_style.clone());
+    let sec_sibs_rc = build_children_siblings(&node.children);
     let col_widths = compute_table_column_widths(
         &rows_cells,
         col_count,
@@ -8791,52 +9159,117 @@ fn layout_table_element(
         sheet,
     );
 
+    let table_box_start = boxes.len();
+    let table_start_y = *flow_y;
     let mut row_start_y = *flow_y;
     for (r_idx, row) in rows_cells.iter().enumerate() {
-        let (tr_node, section_opt, tr_pos, tr_sibs) = row_nodes[r_idx];
+        let rm = &row_nodes[r_idx];
+        let tr_node = rm.tr;
         let tr_own = extract_own_attrs(tr_node);
         let mut tr_ancestors = row_ctx.ancestors.clone();
-        if let Some(sec_tag) = section_opt {
-            tr_ancestors.push(Rc::new(AncestorInfo {
+        let mut sec_sticky_top: Option<i32> = None;
+        if let Some((sec_tag, sec_node, sec_idx)) = rm.section {
+            let sec_own = extract_own_attrs(sec_node);
+            let sec_pos = sec_sibs_rc
+                .get(sec_idx)
+                .map_or_else(SiblingPos::default, |s| s.sibling_pos());
+            let sec_style = sheet.resolve_element_style_pos(
+                sec_tag,
+                sec_own.id.as_deref(),
+                &sec_own.classes,
+                &sec_own.attrs,
+                sec_pos,
+                &sec_sibs_rc,
+                sec_idx,
+                &tr_ancestors,
+                &sec_own.inline_decls,
+                row_ctx.viewport_width,
+                &row_ctx.inherited_css_vars,
+            );
+            if sec_style.position == "sticky" {
+                sec_sticky_top = Some(sec_style.top.map(|o| o.resolve(600)).unwrap_or(0));
+            }
+            let sec_info = sec_sibs_rc.get(sec_idx).cloned().unwrap_or(SiblingInfo {
                 tag: sec_tag.to_string(),
-                id: None,
-                classes: Vec::new(),
-                attrs: Vec::new(),
+                id: sec_own.id,
+                classes: sec_own.classes,
+                attrs: sec_own.attrs,
                 child_pos: 1,
                 sibling_count: 1,
+                type_pos: 1,
+                type_count: 1,
+            });
+            tr_ancestors.push(Rc::new(AncestorInfo {
+                info: sec_info,
+                siblings: Rc::clone(&sec_sibs_rc),
+                sibling_idx: sec_idx,
             }));
         }
+        let tr_pos = rm
+            .tr_sibs
+            .get(rm.tr_idx)
+            .map_or_else(SiblingPos::default, |s| s.sibling_pos());
         let tr_style = sheet.resolve_element_style_pos(
             "tr",
             tr_own.id.as_deref(),
             &tr_own.classes,
             &tr_own.attrs,
             tr_pos,
-            tr_sibs,
+            &rm.tr_sibs,
+            rm.tr_idx,
             &tr_ancestors,
             &tr_own.inline_decls,
             row_ctx.viewport_width,
             &row_ctx.inherited_css_vars,
         );
+        let tr_sticky_top = if tr_style.position == "sticky" {
+            Some(tr_style.top.map(|o| o.resolve(600)).unwrap_or(0))
+        } else {
+            sec_sticky_top
+        };
         let mut cell_parent_ctx = row_ctx.clone();
         cell_parent_ctx.ancestors = tr_ancestors;
-        cell_parent_ctx.ancestors.push(Rc::new(AncestorInfo {
+        let tr_info = rm.tr_sibs.get(rm.tr_idx).cloned().unwrap_or(SiblingInfo {
             tag: "tr".to_string(),
             id: tr_own.id.clone(),
             classes: tr_own.classes.clone(),
             attrs: tr_own.attrs.clone(),
-            child_pos: tr_pos,
-            sibling_count: tr_sibs,
+            child_pos: tr_pos.child_pos,
+            sibling_count: tr_pos.sibling_count,
+            type_pos: tr_pos.type_pos,
+            type_count: tr_pos.type_count,
+        });
+        cell_parent_ctx.ancestors.push(Rc::new(AncestorInfo {
+            info: tr_info,
+            siblings: Rc::clone(&rm.tr_sibs),
+            sibling_idx: rm.tr_idx,
         }));
 
+        let row_cell_nodes: Vec<&DomNode> = row.iter().map(|&(c, _)| c).collect();
+        let cell_sibs_rc = build_element_list_siblings(&row_cell_nodes);
         let mut col_idx = 0usize;
         let mut cell_x = flow_base_x;
         let mut max_bottom_y = row_start_y;
-        let mut row_cell_box_indices: Vec<usize> = Vec::new();
-        let cell_sibs = row.len().max(1);
+        struct CellFinalizeMeta {
+            frame_idx: Option<usize>,
+            cell_w: u32,
+            border_radius: u32,
+            border_radius_pct: Option<u32>,
+            content_start: usize,
+            content_end: usize,
+            natural_end_y: u32,
+            pad_b: u32,
+            vertical_align: Option<String>,
+            sticky_top: Option<i32>,
+            box_start: usize,
+            box_end: usize,
+        }
+        let mut row_cells_meta: Vec<CellFinalizeMeta> = Vec::with_capacity(row.len());
 
         for (cell_idx, &(cell, span)) in row.iter().enumerate() {
-            let cell_pos = cell_idx + 1;
+            let cell_pos = cell_sibs_rc
+                .get(cell_idx)
+                .map_or_else(SiblingPos::default, |s| s.sibling_pos());
             if col_idx >= col_count {
                 break;
             }
@@ -8857,7 +9290,8 @@ fn layout_table_element(
                 &cell_own.classes,
                 &cell_own.attrs,
                 cell_pos,
-                cell_sibs,
+                &cell_sibs_rc,
+                cell_idx,
                 &cell_parent_ctx.ancestors,
                 &cell_own.inline_decls,
                 cell_parent_ctx.viewport_width,
@@ -8866,6 +9300,11 @@ fn layout_table_element(
             if tr_style.bg_color.is_some() && cell_style.bg_color.is_none() {
                 cell_style.bg_color = tr_style.bg_color.clone();
             }
+            let cell_sticky_top = if cell_style.position == "sticky" {
+                Some(cell_style.top.map(|o| o.resolve(600)).unwrap_or(0))
+            } else {
+                tr_sticky_top
+            };
             let default_th_bg = cell_tag == "th" && (table_has_border || rows_cells.len() > 1);
             let cell_bg = cell_style
                 .bg_color
@@ -8889,15 +9328,24 @@ fn layout_table_element(
                 resolve_visibility_hidden(&cell_style, cell_parent_ctx.visibility_hidden);
             inner_ctx.tag = cell_tag.to_string();
             inner_ctx.current_style = Rc::new(cell_style.clone());
-            inner_ctx.ancestors.push(Rc::new(AncestorInfo {
+            let cell_info = cell_sibs_rc.get(cell_idx).cloned().unwrap_or(SiblingInfo {
                 tag: cell_tag.to_string(),
                 id: cell_own.id.clone(),
                 classes: cell_own.classes.clone(),
                 attrs: cell_own.attrs.clone(),
-                child_pos: cell_pos,
-                sibling_count: cell_sibs,
+                child_pos: cell_pos.child_pos,
+                sibling_count: cell_pos.sibling_count,
+                type_pos: cell_pos.type_pos,
+                type_count: cell_pos.type_count,
+            });
+            inner_ctx.ancestors.push(Rc::new(AncestorInfo {
+                info: cell_info,
+                siblings: Rc::clone(&cell_sibs_rc),
+                sibling_idx: cell_idx,
             }));
 
+            let cell_box_start = boxes.len();
+            let mut frame_idx_opt = None;
             if has_cell_frame {
                 let pad_x = if cell_style.has_explicit_padding {
                     cell_style.padding_left.max(4)
@@ -8978,28 +9426,23 @@ fn layout_table_element(
                     hidden_by_visibility: inner_ctx.visibility_hidden,
                     ..Default::default()
                 });
-                row_cell_box_indices.push(frame_idx);
+                frame_idx_opt = Some(frame_idx);
                 inner_ctx.container_painted_bg = true;
                 inner_x = cell_x + pad_x;
                 inner_w = cell_w.saturating_sub(pad_x * 2).max(24);
                 cell_y += pad_y;
             }
 
+            let cell_content_start = boxes.len();
             let mut cell_inline_x = inner_x;
             let mut cell_inline_h = 0u32;
-            let cell_child_sibs = cell
-                .children
-                .iter()
-                .filter(|c| matches!(c.node_type, NodeType::Element(_)))
-                .count()
-                .max(1);
-            let mut cell_child_pos = 0usize;
+            let cell_child_sibs_rc = build_children_siblings(&cell.children);
+            let mut cell_child_idx = 0usize;
             for child in &cell.children {
                 let mut c_ctx = inner_ctx.clone();
                 if matches!(child.node_type, NodeType::Element(_)) {
-                    cell_child_pos += 1;
-                    c_ctx.current_child_pos = cell_child_pos;
-                    c_ctx.current_sibling_count = cell_child_sibs;
+                    assign_child_sibling_ctx(&mut c_ctx, &cell_child_sibs_rc, cell_child_idx);
+                    cell_child_idx += 1;
                 }
                 layout_node(
                     child,
@@ -9017,26 +9460,108 @@ fn layout_table_element(
             if cell_inline_x > inner_x {
                 cell_y += cell_inline_h + 6;
             }
-            if has_cell_frame {
-                let pad_b = if cell_style.has_explicit_padding {
+            let cell_content_end = boxes.len();
+            let natural_end_y = cell_y;
+            let pad_b = if has_cell_frame {
+                if cell_style.has_explicit_padding {
                     cell_style.padding_bottom.max(4)
                 } else {
                     4
-                };
-                cell_y += pad_b;
+                }
+            } else {
+                0
+            };
+            cell_y += pad_b;
+            let mut cell_req_bot = cell_y;
+            if let Some(ch_spec) = cell_style.height.or(cell_style.min_height) {
+                cell_req_bot = cell_req_bot.max(row_start_y + ch_spec.resolve(600));
             }
-            if cell_y > max_bottom_y {
-                max_bottom_y = cell_y;
+            if cell_req_bot > max_bottom_y {
+                max_bottom_y = cell_req_bot;
             }
+            let eff_valign = cell_style
+                .vertical_align
+                .clone()
+                .or_else(|| cell.get_attribute("valign").map(|v| v.trim().to_ascii_lowercase()))
+                .or_else(|| tr_style.vertical_align.clone())
+                .or_else(|| tr_node.get_attribute("valign").map(|v| v.trim().to_ascii_lowercase()));
+            row_cells_meta.push(CellFinalizeMeta {
+                frame_idx: frame_idx_opt,
+                cell_w,
+                border_radius: cell_style.border_radius,
+                border_radius_pct: cell_style.border_radius_pct,
+                content_start: cell_content_start,
+                content_end: cell_content_end,
+                natural_end_y,
+                pad_b,
+                vertical_align: eff_valign,
+                sticky_top: cell_sticky_top,
+                box_start: cell_box_start,
+                box_end: boxes.len(),
+            });
             cell_x += cell_w + gap;
             col_idx += take_cols;
         }
 
-        let row_h = max_bottom_y.saturating_sub(row_start_y).max(28);
-        for bi in row_cell_box_indices {
-            boxes[bi].height = row_h;
+        let mut row_h = max_bottom_y.saturating_sub(row_start_y).max(28);
+        if let Some(trh_spec) = tr_style.height.or(tr_style.min_height) {
+            row_h = row_h.max(trh_spec.resolve(600));
+        }
+        for meta in row_cells_meta {
+            if let Some(bi) = meta.frame_idx {
+                boxes[bi].height = row_h;
+                if let Some(pct) = meta.border_radius_pct {
+                    let dim = meta.cell_w.min(row_h);
+                    let px = (dim.saturating_mul(pct.min(50))) / 100;
+                    boxes[bi].border_radius = if pct > 0 && dim >= 2 { px.max(1) } else { px };
+                } else {
+                    boxes[bi].border_radius = meta.border_radius;
+                }
+            }
+            let content_limit_y = row_start_y + row_h.saturating_sub(meta.pad_b);
+            let slack = content_limit_y.saturating_sub(meta.natural_end_y);
+            let shift_y = match meta.vertical_align.as_deref() {
+                Some("middle") => slack / 2,
+                Some("bottom") => slack,
+                _ => 0,
+            };
+            if shift_y > 0 {
+                for b in &mut boxes[meta.content_start..meta.content_end] {
+                    b.y += shift_y;
+                }
+            }
+            if let Some(st_top) = meta.sticky_top {
+                for b in &mut boxes[meta.box_start..meta.box_end] {
+                    if !b.is_fixed && b.sticky_top.is_none() {
+                        let off_t = b.y.saturating_sub(row_start_y) as i32;
+                        let tail_b = (row_start_y + row_h).saturating_sub(b.y + b.height) as i32;
+                        b.sticky_top = Some(st_top + off_t);
+                        b.sticky_rel_insets = (0, off_t, 0, tail_b);
+                        if b.z_index <= 0 {
+                            b.z_index = 2;
+                        }
+                    }
+                }
+            }
         }
         row_start_y = row_start_y + row_h + gap;
+    }
+
+    let table_end_y = row_start_y.saturating_sub(gap).max(table_start_y);
+    let table_min_x = flow_base_x as i32;
+    let table_max_x = (flow_base_x + box_avail_w) as i32;
+    let table_min_y = table_start_y as i32;
+    let table_max_y = table_end_y as i32;
+    for b in &mut boxes[table_box_start..] {
+        if !b.is_fixed && b.sticky_top.is_some() && b.sticky_bounds.is_none() {
+            let (_il, it, _ir, ib) = b.sticky_rel_insets;
+            b.sticky_bounds = Some((
+                table_min_x,
+                table_min_y + it,
+                table_max_x,
+                (table_max_y - ib).max(table_min_y + it),
+            ));
+        }
     }
 
     *flow_y = row_start_y + table_style.margin_bottom;
@@ -10485,5 +11010,93 @@ mod tests {
             .expect("yuvarlak overflow: hidden cocugu olmali");
         assert!(clip_child.clip_rect.is_some());
         assert_eq!(clip_child.clip_radius, 14);
+    }
+
+    #[test]
+    fn test_v054_border_radius_yuzde_seciciler_ve_tablo_sticky_orta() {
+        let css = concat!(
+            ".avatar { width: 60px; height: 60px; border-radius: 50%; background-color: #2563eb; }",
+            ".hap { width: 120px; height: 32px; border-radius: 50%; background-color: #0f172a; }",
+            ".wrap h2 + p { color: #b91c1c; }",
+            ".wrap p:nth-of-type(2) { color: #15803d; }",
+            ".wrap h2 ~ span { background-color: #fef3c7; }",
+            "thead { position: sticky; top: 8px; }"
+        );
+        let html = concat!(
+            "<body>",
+            "<div class=\"avatar\"></div>",
+            "<div class=\"hap\"></div>",
+            "<img src=\"/p.png\" width=\"48\" height=\"48\" style=\"border-radius: 50%;\">",
+            "<div class=\"wrap\">",
+            "<h2>Baslik</h2>",
+            "<p>IlkParagraf</p>",
+            "<span>BirinciSpan</span>",
+            "<p>IkinciParagraf</p>",
+            "<span>IkinciSpan</span>",
+            "</div>",
+            "<table border=\"1\">",
+            "<thead><tr><th>Sutun</th></tr></thead>",
+            "<tbody>",
+            "<tr><td style=\"height: 84px; vertical-align: middle;\">OrtaYazi</td></tr>",
+            "<tr><td>AltSatir</td></tr>",
+            "</tbody>",
+            "</table>",
+            "</body>"
+        );
+        let dom = parse_html(html);
+        let rules = parse_css(css);
+        let boxes = compute_layout(&dom, &rules, 800);
+
+        let av = boxes
+            .iter()
+            .find(|b| b.tag == "div" && b.bg_color.as_deref() == Some("#2563eb"))
+            .unwrap();
+        assert_eq!(av.width, 60);
+        assert_eq!(av.height, 60);
+        assert_eq!(av.border_radius, 30);
+
+        let hap = boxes
+            .iter()
+            .find(|b| b.tag == "div" && b.bg_color.as_deref() == Some("#0f172a"))
+            .unwrap();
+        assert_eq!(hap.width, 120);
+        assert_eq!(hap.height, 32);
+        assert_eq!(hap.border_radius, 16);
+
+        let img = boxes.iter().find(|b| b.tag == "img").unwrap();
+        assert_eq!(img.border_radius, 24);
+
+        let ilk_p = boxes.iter().find(|b| b.text == "IlkParagraf").unwrap();
+        assert_eq!(ilk_p.color, "#b91c1c");
+        let iki_p = boxes.iter().find(|b| b.text == "IkinciParagraf").unwrap();
+        assert_eq!(iki_p.color, "#15803d");
+        let s1 = boxes.iter().find(|b| b.text == "BirinciSpan").unwrap();
+        let s2 = boxes.iter().find(|b| b.text == "IkinciSpan").unwrap();
+        assert_eq!(s1.bg_color.as_deref(), Some("#fef3c7"));
+        assert_eq!(s2.bg_color.as_deref(), Some("#fef3c7"));
+
+        let th_box = boxes
+            .iter()
+            .find(|b| b.tag == "th" && b.text.is_empty())
+            .unwrap();
+        let th_txt = boxes.iter().find(|b| b.text == "Sutun").unwrap();
+        assert_eq!(th_box.sticky_top, Some(8));
+        assert!(th_txt.sticky_top.unwrap_or(0) > 8);
+        assert!(th_box.sticky_bounds.is_some());
+        assert!(th_box.z_index >= 2);
+
+        let orta_txt = boxes.iter().find(|b| b.text == "OrtaYazi").unwrap();
+        let orta_frame = boxes
+            .iter()
+            .find(|b| b.tag == "td" && b.text.is_empty() && b.height >= 84)
+            .unwrap();
+        // Orta hizali metin ust kenardan belirgin bicimde asagi kaymali (> +18px):
+        assert!(
+            orta_txt.y >= orta_frame.y + 18,
+            "orta_txt.y={} frame.y={} frame.h={}",
+            orta_txt.y,
+            orta_frame.y,
+            orta_frame.height
+        );
     }
 }

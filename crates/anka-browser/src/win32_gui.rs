@@ -146,8 +146,10 @@ const ID_BTN_SITEINFO_SHIELD: usize = 129;
 const ID_BTN_TAB_BASE: usize = 200;
 const ID_BTN_TAB_CLOSE_BASE: usize = 220;
 const ID_BTN_SUGGEST_BASE: usize = 240;
+const ID_BTN_BM_BAR_BASE: usize = 250;
 const MAX_TAB_SLOTS: usize = 5;
 const MAX_OMNIBOX_SUGGESTIONS: usize = 4;
+const MAX_BOOKMARK_BAR_ITEMS: usize = 8;
 
 const ID_CTX_OPEN_TAB: usize = 301;
 const ID_CTX_DL_HREF: usize = 302;
@@ -168,6 +170,7 @@ const ID_TAB_CTX_PIN: usize = 316;
 const ID_CTX_NEW_INCOGNITO_TAB: usize = 317;
 const ID_CTX_COPY_LINK: usize = 318;
 const ID_CTX_COPY_IMG: usize = 319;
+const ID_CTX_TOGGLE_BOOKMARKS_BAR: usize = 320;
 const ID_CTX_COPY_TEXT: usize = 320;
 const ID_CTX_READER: usize = 321;
 const ID_CTX_IMPORT_BOOKMARKS: usize = 322;
@@ -180,6 +183,7 @@ const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
 
 const TAB_BAR_HEIGHT: i32 = 38;
 const TOOLBAR_HEIGHT: i32 = 78;
+const BOOKMARKS_BAR_HEIGHT: i32 = 28;
 const SITE_INFO_BAR_HEIGHT: i32 = 30;
 const SUGGEST_BAR_HEIGHT: i32 = 30;
 const FIND_BAR_HEIGHT: i32 = 34;
@@ -584,6 +588,7 @@ fn win32_import_bookmarks_with_dialog(hwnd: HWND) {
 struct PencereDurumu {
     tab_buttons: [usize; MAX_TAB_SLOTS],
     tab_close_buttons: [usize; MAX_TAB_SLOTS],
+    bm_bar_buttons: [usize; MAX_BOOKMARK_BAR_ITEMS],
     suggest_buttons: [usize; MAX_OMNIBOX_SUGGESTIONS],
     suggest_urls: Vec<String>,
     btn_new_tab: usize,
@@ -674,8 +679,15 @@ fn read_window_text(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len.max(0) as usize])
 }
 
+fn bookmarks_bar_visible(st: &PencereDurumu) -> bool {
+    st.state.is_bookmarks_bar_open() && !st.state.bookmarks.is_empty()
+}
+
 fn top_canvas_offset(st: &PencereDurumu) -> i32 {
     let mut top = TOOLBAR_HEIGHT;
+    if bookmarks_bar_visible(st) {
+        top += BOOKMARKS_BAR_HEIGHT;
+    }
     if st.state.is_site_info_open() {
         top += SITE_INFO_BAR_HEIGHT;
     }
@@ -703,6 +715,42 @@ unsafe fn win32_relayout_bars(hwnd: HWND, st: &PencereDurumu) {
     }
     let width = (rc.right - rc.left).max(320);
     let mut cur_y = TOOLBAR_HEIGHT;
+
+    let bm_items = st.state.bookmarks_bar_items(MAX_BOOKMARK_BAR_ITEMS);
+    let bm_open = st.state.is_bookmarks_bar_open() && !bm_items.is_empty();
+    let mut bm_x = 8i32;
+    for (idx, &btn_ptr) in st.bm_bar_buttons.iter().enumerate() {
+        if btn_ptr == 0 {
+            continue;
+        }
+        let btn_hwnd = btn_ptr as HWND;
+        if bm_open && let Some((title, _url)) = bm_items.get(idx) {
+            let short: String = if title.chars().count() > 22 {
+                let s: String = title.chars().take(20).collect();
+                format!("★ {s}…")
+            } else {
+                format!("★ {title}")
+            };
+            let chip_w = ((short.chars().count() as i32) * 7 + 16).clamp(64, 156);
+            if bm_x + chip_w <= width - 8 {
+                let w_lbl = to_wide(&short);
+                unsafe {
+                    SetWindowTextW(btn_hwnd, w_lbl.as_ptr());
+                    MoveWindow(btn_hwnd, bm_x, cur_y + 3, chip_w, BOOKMARKS_BAR_HEIGHT - 6, 1);
+                    ShowWindow(btn_hwnd, 5);
+                    InvalidateRect(btn_hwnd, null(), 0);
+                }
+                bm_x += chip_w + 4;
+                continue;
+            }
+        }
+        unsafe {
+            ShowWindow(btn_hwnd, 0);
+        }
+    }
+    if bm_open {
+        cur_y += BOOKMARKS_BAR_HEIGHT;
+    }
 
     let site_open = st.state.is_site_info_open();
     let site_show = if site_open { 5 } else { 0 };
@@ -1145,6 +1193,14 @@ fn win32_execute_menu_cmd(
                 pencereyi_yenile(hwnd, st);
             }
         }
+        ID_CTX_TOGGLE_BOOKMARKS_BAR => {
+            if let Ok(mut guard) = DURUM.lock()
+                && let Some(st) = guard.as_mut()
+            {
+                st.state.toggle_bookmarks_bar();
+                pencereyi_yenile(hwnd, st);
+            }
+        }
         _ => {}
     }
 }
@@ -1152,7 +1208,7 @@ fn win32_execute_menu_cmd(
 unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
     let ctl_id = dis.ctl_id as usize;
     let is_pressed = (dis.item_state & ODS_SELECTED) != 0;
-    let (active_tab_idx, bookmarked, shield_on, reader_on, sec_kind, is_dark) = DURUM
+    let (active_tab_idx, bookmarked, shield_on, reader_on, zoom_pct, sec_kind, is_dark) = DURUM
         .lock()
         .ok()
         .and_then(|g| {
@@ -1162,6 +1218,7 @@ unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
                     st.state.is_current_bookmarked(),
                     st.state.is_current_site_shield_enabled(),
                     st.state.is_reader_mode(),
+                    st.state.zoom_percent(),
                     st.state.security_badge().1,
                     st.state.is_dark_theme(),
                 )
@@ -1186,16 +1243,22 @@ unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
         || ctl_id == ID_BTN_SITEINFO_CLOSE;
     let is_suggest =
         (ID_BTN_SUGGEST_BASE..ID_BTN_SUGGEST_BASE + MAX_OMNIBOX_SUGGESTIONS).contains(&ctl_id);
+    let is_bm_bar =
+        (ID_BTN_BM_BAR_BASE..ID_BTN_BM_BAR_BASE + MAX_BOOKMARK_BAR_ITEMS).contains(&ctl_id);
     let is_dl_bar = ctl_id == ID_BTN_DL_OPEN || ctl_id == ID_BTN_DL_DISMISS;
 
     let backdrop_c = if is_tab || is_tab_close || is_tab_action {
         if is_dark { rgb(11, 17, 32) } else { rgb(226, 232, 240) }
+    } else if is_bm_bar {
+        if is_dark { rgb(17, 24, 39) } else { rgb(248, 250, 252) }
     } else if is_siteinfo {
         if is_dark { rgb(15, 23, 42) } else { rgb(239, 246, 255) }
     } else if is_suggest {
         if is_dark { rgb(15, 23, 42) } else { rgb(248, 250, 252) }
     } else if is_dl_bar {
         if is_dark { rgb(6, 78, 59) } else { rgb(236, 253, 245) }
+    } else if is_bm_bar {
+        if is_dark { rgb(17, 24, 39) } else { rgb(248, 250, 252) }
     } else if is_dark {
         rgb(30, 41, 59)
     } else {
@@ -1399,6 +1462,28 @@ unsafe fn draw_owner_chrome_button(dis: &DRAWITEMSTRUCT) {
                 rgb(6, 95, 70),
                 6,
             )
+        }
+    } else if is_bm_bar {
+        if is_dark {
+            (
+                if is_pressed { rgb(30, 41, 59) } else { rgb(17, 24, 39) },
+                None,
+                rgb(203, 213, 225),
+                8,
+            )
+        } else {
+            (
+                if is_pressed { rgb(226, 232, 240) } else { rgb(248, 250, 252) },
+                None,
+                rgb(51, 65, 85),
+                8,
+            )
+        }
+    } else if ctl_id == ID_BTN_ZOOM_RESET && zoom_pct != 100 {
+        if is_dark {
+            (rgb(30, 58, 138), Some(rgb(56, 189, 248)), rgb(186, 230, 253), 12)
+        } else {
+            (rgb(219, 234, 254), Some(rgb(147, 197, 253)), rgb(29, 78, 216), 12)
         }
     } else if is_dark {
         (
@@ -1940,6 +2025,26 @@ unsafe extern "system" fn wnd_proc(
                 );
                 SendMessageW(btn_menu, WM_SETFONT, ui_font as WPARAM, 1);
 
+                let mut bm_bar_buttons = [0usize; MAX_BOOKMARK_BAR_ITEMS];
+                for (bidx, slot) in bm_bar_buttons.iter_mut().enumerate() {
+                    let bbtn = CreateWindowExW(
+                        0,
+                        to_wide("BUTTON").as_ptr(),
+                        to_wide("").as_ptr(),
+                        WS_CHILD | BS_OWNERDRAW,
+                        8,
+                        TOOLBAR_HEIGHT + 3,
+                        120,
+                        BOOKMARKS_BAR_HEIGHT - 6,
+                        hwnd,
+                        (ID_BTN_BM_BAR_BASE + bidx) as HMENU,
+                        hinst,
+                        null_mut(),
+                    );
+                    SendMessageW(bbtn, WM_SETFONT, ui_font as WPARAM, 1);
+                    *slot = bbtn as usize;
+                }
+
                 let mut suggest_buttons = [0usize; MAX_OMNIBOX_SUGGESTIONS];
                 for (sidx, slot) in suggest_buttons.iter_mut().enumerate() {
                     let sbtn = CreateWindowExW(
@@ -2061,6 +2166,7 @@ unsafe extern "system" fn wnd_proc(
                 {
                     st.tab_buttons = tab_buttons;
                     st.tab_close_buttons = tab_close_buttons;
+                    st.bm_bar_buttons = bm_bar_buttons;
                     st.suggest_buttons = suggest_buttons;
                     st.btn_new_tab = btn_new_tab as usize;
                     st.btn_reload = btn_reload as usize;
@@ -2224,6 +2330,7 @@ unsafe extern "system" fn wnd_proc(
                         let menu = CreatePopupMenu();
                         AppendMenuW(menu, MF_STRING, ID_CTX_NEW_INCOGNITO_TAB, to_wide("Yeni Gizli Sekme (Ctrl+Shift+N)").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_READER, to_wide("Okuma Modu (F9)").as_ptr());
+                        AppendMenuW(menu, MF_STRING, ID_CTX_TOGGLE_BOOKMARKS_BAR, to_wide("Yer Imleri Cubugu (Ctrl+Shift+B)").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_BTN_BOOKMARKS_PAGE, to_wide("Yer Imlerim").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_IMPORT_BOOKMARKS, to_wide("Yer Imi HTML Ice Aktar...").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_HISTORY, to_wide("Gecmis (Ctrl+H)").as_ptr());
@@ -2428,6 +2535,22 @@ unsafe extern "system" fn wnd_proc(
                         .lock()
                         .ok()
                         .and_then(|g| g.as_ref().and_then(|st| st.suggest_urls.get(idx).cloned()));
+                    if let Some(url) = chosen_url {
+                        sayfayi_yukle_ve_yenile(hwnd, &url, true);
+                    }
+                }
+                id if (ID_BTN_BM_BAR_BASE..ID_BTN_BM_BAR_BASE + MAX_BOOKMARK_BAR_ITEMS)
+                    .contains(&id) =>
+                {
+                    let idx = id - ID_BTN_BM_BAR_BASE;
+                    let chosen_url = DURUM.lock().ok().and_then(|g| {
+                        g.as_ref().and_then(|st| {
+                            st.state
+                                .bookmarks_bar_items(MAX_BOOKMARK_BAR_ITEMS)
+                                .get(idx)
+                                .map(|(_, u)| (*u).to_string())
+                        })
+                    });
                     if let Some(url) = chosen_url {
                         sayfayi_yukle_ve_yenile(hwnd, &url, true);
                     }
@@ -2999,6 +3122,7 @@ unsafe extern "system" fn wnd_proc(
                 let (
                     canvas_top,
                     page_bg,
+                    has_bm_bar,
                     has_siteinfo,
                     has_suggest,
                     has_find,
@@ -3012,6 +3136,7 @@ unsafe extern "system" fn wnd_proc(
                             (
                                 top_canvas_offset(st),
                                 st.state.page_bg(),
+                                bookmarks_bar_visible(st),
                                 st.state.is_site_info_open(),
                                 !st.suggest_urls.is_empty(),
                                 st.state.is_find_open(),
@@ -3020,7 +3145,7 @@ unsafe extern "system" fn wnd_proc(
                             )
                         })
                     })
-                    .unwrap_or((TOOLBAR_HEIGHT, None, false, false, false, false, false));
+                    .unwrap_or((TOOLBAR_HEIGHT, None, false, false, false, false, false, false));
 
                 // 1. Üst modern sekme şeridi ve gezinme çubuğu (Açık / Koyu tema duyarlı)
                 let tabbar_rect = RECT {
@@ -3065,8 +3190,24 @@ unsafe extern "system" fn wnd_proc(
                 FillRect(hdc, &sep_rect, sep_brush);
                 DeleteObject(sep_brush as HGDIOBJ);
 
-                // 2. Orta web sayfası tuvali (Site bilgisi / öneri / bul / indirme bantları dahil)
+                // 2. Orta web sayfası tuvali (Yer imleri / site bilgisi / öneri / bul / indirme bantları dahil)
                 let mut band_y = TOOLBAR_HEIGHT;
+                if has_bm_bar {
+                    let bm_rect = RECT {
+                        left: 0,
+                        top: band_y,
+                        right: client.right,
+                        bottom: band_y + BOOKMARKS_BAR_HEIGHT,
+                    };
+                    let bm_brush = CreateSolidBrush(if is_dark {
+                        rgb(17, 24, 39)
+                    } else {
+                        rgb(248, 250, 252)
+                    });
+                    FillRect(hdc, &bm_rect, bm_brush);
+                    DeleteObject(bm_brush as HGDIOBJ);
+                    band_y += BOOKMARKS_BAR_HEIGHT;
+                }
                 if has_siteinfo {
                     let site_rect = RECT {
                         left: 0,
@@ -4227,6 +4368,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
         *guard = Some(PencereDurumu {
             tab_buttons: [0usize; MAX_TAB_SLOTS],
             tab_close_buttons: [0usize; MAX_TAB_SLOTS],
+            bm_bar_buttons: [0usize; MAX_BOOKMARK_BAR_ITEMS],
             suggest_buttons: [0usize; MAX_OMNIBOX_SUGGESTIONS],
             suggest_urls: Vec::new(),
             btn_new_tab: 0,
@@ -4573,6 +4715,9 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                     continue;
                 } else if ctrl && shift && msg.wParam == b'N' as usize {
                     SendMessageW(hwnd, WM_COMMAND, ID_CTX_NEW_INCOGNITO_TAB, 0);
+                    continue;
+                } else if ctrl && shift && msg.wParam == b'B' as usize {
+                    SendMessageW(hwnd, WM_COMMAND, ID_CTX_TOGGLE_BOOKMARKS_BAR, 0);
                     continue;
                 } else if ctrl && shift && msg.wParam == b'T' as usize {
                     if let Ok(mut guard) = DURUM.lock()

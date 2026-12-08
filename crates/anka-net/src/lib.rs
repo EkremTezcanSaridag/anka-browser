@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anka_url::Url;
 
 pub mod cookies;
+pub mod csp;
 mod gzip;
 pub mod shield;
 
@@ -136,7 +137,7 @@ pub fn fetch_request_with_headers(
     shield_enabled: bool,
     extra_headers: &[(&str, &str)],
 ) -> Result<HttpResponse, NetError> {
-    fetch_request_with_progress(
+    fetch_request_with_context(
         url,
         method,
         post_body,
@@ -145,7 +146,42 @@ pub fn fetch_request_with_headers(
         shield_enabled,
         extra_headers,
         None,
+        true,
+        None,
     )
+}
+
+/// Başlatıcı host (`SameSite`), gezinme/alt-kaynak bağlamı ve özel okuma zaman aşımıyla HTTP/HTTPS isteği atar.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_request_with_context(
+    url: &Url,
+    method: &str,
+    post_body: Option<&str>,
+    cookies: Option<&mut CookieJar>,
+    cookie_override: Option<&str>,
+    shield_enabled: bool,
+    extra_headers: &[(&str, &str)],
+    initiator_host: Option<&str>,
+    is_top_level_nav: bool,
+    read_timeout: Option<Duration>,
+) -> Result<HttpResponse, NetError> {
+    match fetch_request_with_control(
+        url,
+        method,
+        post_body,
+        cookies,
+        cookie_override,
+        shield_enabled,
+        extra_headers,
+        None,
+        None,
+        initiator_host,
+        is_top_level_nav,
+        read_timeout,
+    )? {
+        DownloadOutcome::Complete(resp) => Ok(resp),
+        DownloadOutcome::Paused { .. } => Err(NetError::InvalidResponse),
+    }
 }
 
 /// İndirme / kontrol destekli HTTP yanıt sonucu (`200`/`206` tamamlandı veya kullanıcı tarafından duraklatıldı).
@@ -176,6 +212,9 @@ pub fn fetch_request_with_progress(
         shield_enabled,
         extra_headers,
         on_progress,
+        None,
+        None,
+        true,
         None,
     )? {
         DownloadOutcome::Complete(resp) => Ok(resp),
@@ -209,6 +248,9 @@ pub fn fetch_download_with_resume(
         &extra_headers,
         on_progress,
         cancel,
+        None,
+        true,
+        None,
     )
 }
 
@@ -223,6 +265,9 @@ fn fetch_request_with_control(
     extra_headers: &[(&str, &str)],
     on_progress: Option<&dyn Fn(usize, Option<usize>)>,
     cancel: Option<&AtomicBool>,
+    caller_initiator_host: Option<&str>,
+    is_top_level_nav: bool,
+    read_timeout: Option<Duration>,
 ) -> Result<DownloadOutcome, NetError> {
     if url.scheme == "file" {
         let resp = fetch_local_file(url)?;
@@ -247,19 +292,35 @@ fn fetch_request_with_control(
             return Err(NetError::BlockedByShield(current_url.host));
         }
 
-        let initiator_host = (hop_idx > 0 && !cookies::is_same_site(&current_url.host, &initial_site))
-            .then_some(initial_site.as_str());
+        let eff_initiator = if let Some(ci) = caller_initiator_host {
+            if !cookies::is_same_site(&current_url.host, ci) {
+                Some(ci)
+            } else if hop_idx > 0 && !cookies::is_same_site(&current_url.host, &initial_site) {
+                Some(initial_site.as_str())
+            } else {
+                None
+            }
+        } else if hop_idx > 0 && !cookies::is_same_site(&current_url.host, &initial_site) {
+            Some(initial_site.as_str())
+        } else {
+            None
+        };
         let cookie_header = cookies
             .as_deref()
             .and_then(|jar| {
-                jar.cookie_header_for_context(&current_url, initiator_host, true, &current_method)
+                jar.cookie_header_for_context(
+                    &current_url,
+                    eff_initiator,
+                    is_top_level_nav,
+                    &current_method,
+                )
             })
             .or_else(|| {
                 let hop_cookies = redirect_jar.as_ref().and_then(|jar| {
                     jar.cookie_header_for_context(
                         &current_url,
-                        initiator_host,
-                        true,
+                        eff_initiator,
+                        is_top_level_nav,
                         &current_method,
                     )
                 });
@@ -292,7 +353,7 @@ fn fetch_request_with_control(
             }
             #[cfg(not(windows))]
             {
-                linux_tls::request_https_once_with_control(
+                linux_tls::request_https_once_with_timeout(
                     &current_url,
                     &current_method,
                     cookie_header.as_deref(),
@@ -300,6 +361,7 @@ fn fetch_request_with_control(
                     extra_headers,
                     on_progress,
                     cancel,
+                    read_timeout,
                 )?
             }
         } else {
@@ -311,6 +373,7 @@ fn fetch_request_with_control(
                 extra_headers,
                 on_progress,
                 cancel,
+                read_timeout,
             )?
         };
 
@@ -393,7 +456,7 @@ pub(crate) fn build_http_request_with_conn(
         None => url.path.clone(),
     };
     let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.5.3 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.5.4 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
         method, request_path, url.host
     );
     if accept_gzip {
@@ -486,16 +549,19 @@ fn resolve_addrs_cached(host: &str, port: u16, bypass_cache: bool) -> std::io::R
     Ok(addrs)
 }
 
-/// Verilen host/port için DNS önbelleğini de kullanarak önce IPv4 adreslerini deneyip zaman aşımlı TCP soketi açar.
-pub(crate) fn connect_tcp_with_timeout(host: &str, port: u16) -> std::io::Result<TcpStream> {
-    let timeout = Duration::from_secs(6);
+pub(crate) fn connect_tcp_with_timeouts(
+    host: &str,
+    port: u16,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> std::io::Result<TcpStream> {
     for bypass in [false, true] {
         let addrs = resolve_addrs_cached(host, port, bypass)?;
         let mut last_err = None;
         for addr in addrs {
-            match TcpStream::connect_timeout(&addr, timeout) {
+            match TcpStream::connect_timeout(&addr, connect_timeout) {
                 Ok(stream) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
+                    let _ = stream.set_read_timeout(Some(read_timeout));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
                     return Ok(stream);
                 }
@@ -551,7 +617,7 @@ fn put_pooled_http(host: &str, port: u16, stream: TcpStream) {
         return;
     }
     let list = guard.entry((host.to_string(), port)).or_default();
-    if list.len() < 6 {
+    if list.len() < 4 {
         list.push((now, stream));
     }
 }
@@ -647,9 +713,13 @@ fn exchange_http_once(
     req_bytes: &[u8],
     on_progress: Option<&dyn Fn(usize, Option<usize>)>,
     cancel: Option<&AtomicBool>,
+    read_timeout: Option<Duration>,
 ) -> std::io::Result<(Vec<u8>, bool)> {
+    let effective_rt = read_timeout.unwrap_or_else(|| Duration::from_secs(10));
     if cancel.is_some() {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(40)));
+    } else if read_timeout.is_some() {
+        let _ = stream.set_read_timeout(Some(effective_rt));
     }
     stream.write_all(req_bytes)?;
     let mut raw_response = Vec::new();
@@ -678,7 +748,7 @@ fn exchange_http_once(
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     return Ok((raw_response, true));
                 }
-                if cancel.is_some() && last_activity.elapsed() < Duration::from_secs(12) {
+                if cancel.is_some() && last_activity.elapsed() < effective_rt {
                     continue;
                 }
                 if !raw_response.is_empty() {
@@ -693,6 +763,7 @@ fn exchange_http_once(
 }
 
 /// Verilen `Url` adresine TCP/Keep-Alive üzerinden HTTP/1.1 isteği atar ve `DownloadOutcome` döndürür.
+#[allow(clippy::too_many_arguments)]
 fn fetch_once_with_control(
     url: &Url,
     method: &str,
@@ -701,6 +772,7 @@ fn fetch_once_with_control(
     extra_headers: &[(&str, &str)],
     on_progress: Option<&dyn Fn(usize, Option<usize>)>,
     cancel: Option<&AtomicBool>,
+    read_timeout: Option<Duration>,
 ) -> Result<DownloadOutcome, NetError> {
     if url.scheme != "http" {
         return Err(NetError::UnsupportedScheme(url.scheme.clone()));
@@ -725,7 +797,7 @@ fn fetch_once_with_control(
     if allow_keep_alive
         && let Some(mut pooled) = take_pooled_http(url.host.as_str(), port)
         && let Ok((raw, cancelled)) =
-            exchange_http_once(&mut pooled, request.as_bytes(), on_progress, cancel)
+            exchange_http_once(&mut pooled, request.as_bytes(), on_progress, cancel, read_timeout)
     {
         if cancelled {
             return Ok(DownloadOutcome::Paused {
@@ -734,15 +806,18 @@ fn fetch_once_with_control(
         }
         if !raw.is_empty() && let Ok(resp) = parse_http_response_bytes(&raw) {
             if should_keep_alive(&raw) {
+                let _ = pooled.set_read_timeout(Some(Duration::from_secs(10)));
                 put_pooled_http(url.host.as_str(), port, pooled);
             }
             return Ok(DownloadOutcome::Complete(resp));
         }
     }
 
-    let mut stream = connect_tcp_with_timeout(url.host.as_str(), port)?;
+    let rt = read_timeout.unwrap_or_else(|| Duration::from_secs(10));
+    let ct = Duration::from_secs(if read_timeout.is_some() { 3 } else { 5 });
+    let mut stream = connect_tcp_with_timeouts(url.host.as_str(), port, ct, rt)?;
     let (raw_response, cancelled) =
-        exchange_http_once(&mut stream, request.as_bytes(), on_progress, cancel)?;
+        exchange_http_once(&mut stream, request.as_bytes(), on_progress, cancel, read_timeout)?;
     if cancelled {
         return Ok(DownloadOutcome::Paused {
             partial_body: extract_partial_body(&raw_response),
@@ -750,6 +825,7 @@ fn fetch_once_with_control(
     }
     let resp = parse_http_response_bytes(&raw_response)?;
     if allow_keep_alive && should_keep_alive(&raw_response) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         put_pooled_http(url.host.as_str(), port, stream);
     }
     Ok(DownloadOutcome::Complete(resp))
@@ -1459,12 +1535,25 @@ pub fn fetch_many_cached(
     urls: &[Url],
     shield_enabled: bool,
 ) -> Vec<Result<(HttpResponse, bool), NetError>> {
+    fetch_many_cached_with_context(cache, urls, shield_enabled, None, None, None)
+}
+
+/// Alt kaynakları (`<script src>`, `<link>`, `<img>`) başlatıcı host (`SameSite`),
+/// çerez ve opsiyonel okuma zaman aşımıyla paralel indirir.
+pub fn fetch_many_cached_with_context(
+    cache: &mut HttpCache,
+    urls: &[Url],
+    shield_enabled: bool,
+    cookies: Option<&CookieJar>,
+    initiator_host: Option<&str>,
+    read_timeout: Option<Duration>,
+) -> Vec<Result<(HttpResponse, bool), NetError>> {
     if urls.is_empty() {
         return Vec::new();
     }
 
     let mut fresh_hits: Vec<Option<HttpResponse>> = Vec::with_capacity(urls.len());
-    type NetFetchJob = (usize, String, Vec<(&'static str, String)>);
+    type NetFetchJob = (usize, String, Vec<(&'static str, String)>, Option<String>);
     let mut net_jobs: Vec<NetFetchJob> = Vec::new();
 
     for (idx, u) in urls.iter().enumerate() {
@@ -1473,8 +1562,10 @@ pub fn fetch_many_cached(
             fresh_hits.push(Some(fresh));
         } else {
             let hdrs = cache.conditional_headers(&key);
+            let sub_cookie = cookies
+                .and_then(|jar| jar.cookie_header_for_context(u, initiator_host, false, "GET"));
             fresh_hits.push(None);
-            net_jobs.push((idx, key, hdrs));
+            net_jobs.push((idx, key, hdrs, sub_cookie));
         }
     }
 
@@ -1483,19 +1574,23 @@ pub fn fetch_many_cached(
     } else {
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(net_jobs.len());
-            for (idx, _, cond) in &net_jobs {
+            for (idx, _, cond, sub_cookie) in &net_jobs {
                 let url = &urls[*idx];
+                let cookie_ref = sub_cookie.as_deref();
                 handles.push(scope.spawn(move || {
                     let cond_refs: Vec<(&str, &str)> =
                         cond.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                    fetch_request_with_headers(
+                    fetch_request_with_context(
                         url,
                         "GET",
                         None,
                         None,
-                        None,
+                        cookie_ref,
                         shield_enabled,
                         &cond_refs,
+                        initiator_host,
+                        false,
+                        read_timeout,
                     )
                 }));
             }
@@ -1514,7 +1609,7 @@ pub fn fetch_many_cached(
         .map(|opt| opt.map(|resp| Ok((resp, true))))
         .collect();
 
-    for ((idx, key, _), res) in net_jobs.into_iter().zip(net_results) {
+    for ((idx, key, _, _), res) in net_jobs.into_iter().zip(net_results) {
         out[idx] = Some(res.map(|resp| cache.resolve_or_store(&key, "GET", resp)));
     }
 
@@ -2256,5 +2351,89 @@ mod tests {
         assert!(reloaded.get(&format!("http://127.0.0.1:{port}/a")).is_some());
         assert!(reloaded.get(&format!("http://127.0.0.1:{port}/c")).is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v054_samesite_alt_kaynak_ve_kisa_timeout() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // 1. Alt kaynak SameSite bağlamı (siteler arası vs aynı site)
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reqs_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reqs_srv = Arc::clone(&reqs_seen);
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).unwrap_or(0);
+                reqs_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut jar = CookieJar::new();
+        let res_url = Url::parse(&format!("http://127.0.0.1:{port}/cdn.js")).unwrap();
+        jar.store_header_line(&res_url, "lax_k=L; Path=/; SameSite=Lax");
+        jar.store_header_line(&res_url, "strict_k=S; Path=/; SameSite=Strict");
+
+        let mut cache = HttpCache::new();
+        // Üçüncü taraf sayfa (`evil.org`) alt kaynak isteğinde Lax & Strict göndermez:
+        let res1 = fetch_many_cached_with_context(
+            &mut cache,
+            std::slice::from_ref(&res_url),
+            false,
+            Some(&jar),
+            Some("evil.org"),
+            Some(Duration::from_secs(2)),
+        );
+        assert!(res1[0].is_ok());
+
+        // Aynı site (`127.0.0.1`) cache'i atlayacak ikinci yoldan hem Lax hem Strict gönderir:
+        let res_url2 = Url::parse(&format!("http://127.0.0.1:{port}/style.css")).unwrap();
+        let res2 = fetch_many_cached_with_context(
+            &mut cache,
+            &[res_url2],
+            false,
+            Some(&jar),
+            Some("127.0.0.1"),
+            Some(Duration::from_secs(2)),
+        );
+        assert!(res2[0].is_ok());
+        srv.join().unwrap();
+
+        let captured = reqs_seen.lock().unwrap();
+        assert!(!captured[0].contains("Cookie:"));
+        assert!(captured[1].contains("Cookie: lax_k=L; strict_k=S"));
+
+        // 2. Yanıt vermeyen yavaş soket kısa read_timeout ile çabucak kesilmeli:
+        let slow_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_port = slow_l.local_addr().unwrap().port();
+        let slow_srv = std::thread::spawn(move || {
+            let (_s, _) = slow_l.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+        });
+        let slow_url = Url::parse(&format!("http://127.0.0.1:{slow_port}/yavas")).unwrap();
+        let started = Instant::now();
+        let slow_res = fetch_request_with_context(
+            &slow_url,
+            "GET",
+            None,
+            None,
+            None,
+            false,
+            &[],
+            None,
+            false,
+            Some(Duration::from_millis(180)),
+        );
+        assert!(slow_res.is_err());
+        assert!(started.elapsed() < Duration::from_millis(550));
+        slow_srv.join().unwrap();
     }
 }

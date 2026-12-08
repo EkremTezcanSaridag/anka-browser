@@ -1568,7 +1568,7 @@ mod tests {
         let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
 
         assert!(dec.display_list.iter().any(|c| {
-            c.text.contains("Telek v0.5.3")
+            c.text.contains("Telek v0.5.4")
                 && c.text.contains("JS Dizi+Dongu+JSON")
                 && c.text.contains("CSS Tablo+SVG Path")
         }));

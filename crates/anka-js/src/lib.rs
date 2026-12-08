@@ -4,6 +4,7 @@
 // fonksiyon ortamı ve DOM köprümüzü saf Rust ile sıfırdan inşa ediyoruz!
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use anka_html::{DomNode, NodeType};
 
@@ -206,12 +207,20 @@ fn wrap_error_object(val: JsValue) -> JsValue {
     JsValue::Object(err_map)
 }
 
+/// Sözlüksel kapanım (closure) ve yerel kapsam çerçevesi:
+#[derive(Debug, Clone)]
+struct ClosureFrame {
+    vars: HashMap<String, JsValue>,
+    parent: Option<Arc<Mutex<ClosureFrame>>>,
+}
+
 /// Kullanıcı tarafından tanımlanan bir JavaScript fonksiyonu (`function artir() { ... }`):
 #[derive(Debug, Clone)]
 struct JsFunction {
     params: Vec<String>,
     body: Vec<Token>,
     is_async: bool,
+    captured_env: Option<Arc<Mutex<ClosureFrame>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -683,6 +692,7 @@ struct JsAsyncContinuation {
     rest_tokens: Vec<Token>,
     param_bindings: Vec<(String, JsValue)>,
     catch_frames: Vec<AsyncTryFrame>,
+    closure_frame: Option<Arc<Mutex<ClosureFrame>>>,
 }
 
 /// Her bir tarayıcı sekmesine ait canlı JavaScript çalışma ortamı (Runtime):
@@ -692,6 +702,7 @@ struct JsAsyncContinuation {
 pub struct JsRuntime {
     pub variables: HashMap<String, JsValue>,
     functions: HashMap<String, JsFunction>,
+    active_closure: Option<Arc<Mutex<ClosureFrame>>>,
     classes: HashMap<String, JsClassDef>,
     pub document_title: Option<String>,
     pub logs: Vec<String>,
@@ -748,6 +759,75 @@ impl JsRuntime {
     pub fn performance_now_ms(&mut self) -> f64 {
         let origin = self.start_instant.get_or_insert_with(std::time::Instant::now);
         (origin.elapsed().as_secs_f64() * 1000.0).max(0.001)
+    }
+
+    fn get_var(&self, name: &str) -> Option<JsValue> {
+        let mut cur = self.active_closure.clone();
+        while let Some(arc) = cur {
+            let borrowed = arc.lock().unwrap();
+            if let Some(v) = borrowed.vars.get(name) {
+                return Some(v.clone());
+            }
+            let next = borrowed.parent.clone();
+            drop(borrowed);
+            cur = next;
+        }
+        self.variables.get(name).cloned()
+    }
+
+    fn has_var(&self, name: &str) -> bool {
+        self.get_var(name).is_some()
+    }
+
+    fn declare_var(&mut self, name: String, val: JsValue) {
+        if let Some(ref frame) = self.active_closure {
+            frame.lock().unwrap().vars.insert(name, val);
+        } else {
+            self.variables.insert(name, val);
+        }
+    }
+
+    fn assign_var(&mut self, name: String, val: JsValue) {
+        let mut cur = self.active_closure.clone();
+        while let Some(arc) = cur {
+            let next = {
+                let mut borrowed = arc.lock().unwrap();
+                if let Some(slot) = borrowed.vars.get_mut(&name) {
+                    *slot = val;
+                    return;
+                }
+                borrowed.parent.clone()
+            };
+            cur = next;
+        }
+        if self.variables.contains_key(&name) || self.active_closure.is_none() {
+            self.variables.insert(name, val);
+        } else if let Some(ref frame) = self.active_closure {
+            frame.lock().unwrap().vars.insert(name, val);
+        }
+    }
+
+    fn with_var_mut<R>(&mut self, name: &str, f: impl FnOnce(&mut JsValue) -> R) -> Option<R> {
+        let mut cur = self.active_closure.clone();
+        while let Some(arc) = cur {
+            let next = {
+                let mut borrowed = arc.lock().unwrap();
+                if let Some(v) = borrowed.vars.get_mut(name) {
+                    return Some(f(v));
+                }
+                borrowed.parent.clone()
+            };
+            cur = next;
+        }
+        self.variables.get_mut(name).map(f)
+    }
+
+    fn remove_active_var(&mut self, name: &str) {
+        if let Some(ref frame) = self.active_closure {
+            frame.lock().unwrap().vars.remove(name);
+        } else {
+            self.variables.remove(name);
+        }
     }
 
     /// Bekleyen `setTimeout` veya `fetch` görevi varsa `true` döner (GUI timer döngüsü için).
@@ -1048,36 +1128,45 @@ impl JsRuntime {
             let mut param_bindings = resolve_fn_param_values(&func.params, &args);
             param_bindings.push(("this".to_string(), this_obj.clone()));
             param_bindings.push(("__super_class".to_string(), JsValue::Str(class_name.to_string())));
-            self.run_async_with_params(ret_pid, func.body.clone(), param_bindings, Vec::new(), dom, steps);
+            let closure = Arc::new(Mutex::new(ClosureFrame {
+                vars: HashMap::new(),
+                parent: func.captured_env.clone(),
+            }));
+            self.run_async_with_params(
+                ret_pid,
+                func.body.clone(),
+                param_bindings,
+                Vec::new(),
+                Some(closure),
+                dom,
+                steps,
+            );
             return (JsValue::Promise(ret_pid), this_obj);
         }
 
-        let prev_this = self.variables.insert("this".to_string(), this_obj.clone());
-        let prev_super = self
-            .variables
-            .insert("__super_class".to_string(), JsValue::Str(class_name.to_string()));
-        let saved = self.bind_fn_params_with_save(&func.params, &args);
-
+        let mut frame_vars = HashMap::new();
+        frame_vars.insert("this".to_string(), this_obj.clone());
+        frame_vars.insert(
+            "__super_class".to_string(),
+            JsValue::Str(class_name.to_string()),
+        );
+        for (k, v) in resolve_fn_param_values(&func.params, &args) {
+            frame_vars.insert(k, v);
+        }
+        let frame = Arc::new(Mutex::new(ClosureFrame {
+            vars: frame_vars,
+            parent: func.captured_env.clone(),
+        }));
+        let prev_closure = self.active_closure.replace(Arc::clone(&frame));
         let mut body_flow = self.exec_block_flow(&func.body, dom, steps);
-        this_obj = self.variables.get("this").cloned().unwrap_or(this_obj);
-
-        self.restore_saved_vars(saved);
-        match prev_this {
-            Some(v) => {
-                self.variables.insert("this".to_string(), v);
-            }
-            None => {
-                self.variables.remove("this");
-            }
-        }
-        match prev_super {
-            Some(v) => {
-                self.variables.insert("__super_class".to_string(), v);
-            }
-            None => {
-                self.variables.remove("__super_class");
-            }
-        }
+        this_obj = frame
+            .lock()
+            .unwrap()
+            .vars
+            .get("this")
+            .cloned()
+            .unwrap_or(this_obj);
+        self.active_closure = prev_closure;
 
         let ret = match &mut body_flow {
             LoopFlow::Throw(err) => {
@@ -1088,33 +1177,6 @@ impl JsRuntime {
             LoopFlow::Break | LoopFlow::Continue => JsValue::Undefined,
         };
         (ret, this_obj)
-    }
-
-    fn bind_fn_params_with_save(
-        &mut self,
-        params: &[String],
-        args: &[JsValue],
-    ) -> Vec<(String, Option<JsValue>)> {
-        let resolved = resolve_fn_param_values(params, args);
-        let mut saved = Vec::with_capacity(resolved.len());
-        for (name, val) in resolved {
-            saved.push((name.clone(), self.variables.get(&name).cloned()));
-            self.variables.insert(name, val);
-        }
-        saved
-    }
-
-    fn restore_saved_vars(&mut self, saved: Vec<(String, Option<JsValue>)>) {
-        for (param, old_val) in saved {
-            match old_val {
-                Some(v) => {
-                    self.variables.insert(param, v);
-                }
-                None => {
-                    self.variables.remove(&param);
-                }
-            }
-        }
     }
 
     fn instantiate_class(
@@ -1142,7 +1204,7 @@ impl JsRuntime {
         instance
     }
 
-    /// Tanımlı fonksiyonu (`name`) verilen argümanlarla çalıştırır (parametreleri geçici bağlayarak).
+    /// Tanımlı fonksiyonu (`name`) veya kapanım tutan değişkeni verilen argümanlarla çalıştırır.
     fn call_function_by_name(
         &mut self,
         name: &str,
@@ -1150,18 +1212,46 @@ impl JsRuntime {
         dom: &mut DomNode,
         steps: &mut usize,
     ) -> JsValue {
-        let Some(func) = self.functions.get(name).cloned() else {
+        let resolved_fn = if let Some(JsValue::Str(s)) = self.get_var(name)
+            && let Some(target) = s.strip_suffix("()")
+            && let Some(f) = self.functions.get(target).cloned()
+        {
+            Some(f)
+        } else {
+            self.functions.get(name).cloned()
+        };
+        let Some(func) = resolved_fn else {
             return JsValue::Undefined;
         };
         if func.is_async {
             let ret_pid = self.alloc_promise();
             let param_bindings = resolve_fn_param_values(&func.params, &args);
-            self.run_async_with_params(ret_pid, func.body, param_bindings, Vec::new(), dom, steps);
+            let closure = Arc::new(Mutex::new(ClosureFrame {
+                vars: HashMap::new(),
+                parent: func.captured_env.clone(),
+            }));
+            self.run_async_with_params(
+                ret_pid,
+                func.body,
+                param_bindings,
+                Vec::new(),
+                Some(closure),
+                dom,
+                steps,
+            );
             return JsValue::Promise(ret_pid);
         }
-        let saved = self.bind_fn_params_with_save(&func.params, &args);
+        let mut frame_vars = HashMap::new();
+        for (k, v) in resolve_fn_param_values(&func.params, &args) {
+            frame_vars.insert(k, v);
+        }
+        let frame = Arc::new(Mutex::new(ClosureFrame {
+            vars: frame_vars,
+            parent: func.captured_env.clone(),
+        }));
+        let prev_closure = self.active_closure.replace(frame);
         let mut body_flow = self.exec_block_flow(&func.body, dom, steps);
-        self.restore_saved_vars(saved);
+        self.active_closure = prev_closure;
         match &mut body_flow {
             LoopFlow::Throw(err) => {
                 self.pending_throw = Some(err.clone());
@@ -1172,19 +1262,30 @@ impl JsRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_async_with_params(
         &mut self,
         ret_pid: u64,
         stream: Vec<Token>,
         mut param_bindings: Vec<(String, JsValue)>,
         catch_frames: Vec<AsyncTryFrame>,
+        closure_frame: Option<Arc<Mutex<ClosureFrame>>>,
         dom: &mut DomNode,
         steps: &mut usize,
     ) {
-        let mut saved = Vec::with_capacity(param_bindings.len());
-        for (pname, pval) in &param_bindings {
-            saved.push((pname.clone(), self.variables.get(pname).cloned()));
-            self.variables.insert(pname.clone(), pval.clone());
+        let prev_closure = std::mem::replace(&mut self.active_closure, closure_frame.clone());
+        let mut saved = Vec::new();
+        if let Some(ref frame) = closure_frame {
+            let mut f = frame.lock().unwrap();
+            for (pname, pval) in &param_bindings {
+                f.vars.insert(pname.clone(), pval.clone());
+            }
+        } else {
+            saved.reserve(param_bindings.len());
+            for (pname, pval) in &param_bindings {
+                saved.push((pname.clone(), self.variables.get(pname).cloned()));
+                self.variables.insert(pname.clone(), pval.clone());
+            }
         }
         let mut state_stream = stream;
         let mut state_catch = catch_frames;
@@ -1433,7 +1534,7 @@ impl JsRuntime {
                                             break AsyncStepBreak::Fulfilled(v);
                                         }
                                         if let Some(vn) = assign_var {
-                                            self.variables.insert(vn.clone(), v.clone());
+                                            self.declare_var(vn.clone(), v.clone());
                                             if let Some((_, bv)) = param_bindings.iter_mut().find(|(p, _)| *p == vn) {
                                                 *bv = v;
                                             }
@@ -1463,7 +1564,7 @@ impl JsRuntime {
                                 break AsyncStepBreak::Fulfilled(other);
                             }
                             if let Some(vn) = assign_var {
-                                self.variables.insert(vn.clone(), other.clone());
+                                self.declare_var(vn.clone(), other.clone());
                                 if let Some((_, bv)) = param_bindings.iter_mut().find(|(p, _)| *p == vn) {
                                     *bv = other;
                                 }
@@ -1501,6 +1602,7 @@ impl JsRuntime {
             }
         };
 
+        self.active_closure = prev_closure;
         for (pname, old_val) in saved {
             match old_val {
                 Some(v) => {
@@ -1531,6 +1633,7 @@ impl JsRuntime {
                         rest_tokens,
                         param_bindings,
                         catch_frames,
+                        closure_frame: closure_frame.clone(),
                     },
                 );
                 self.attach_promise_link(
@@ -1557,7 +1660,7 @@ impl JsRuntime {
             if !frame.catch_body.is_empty() {
                 if let Some(ref cp) = frame.catch_param {
                     let wrapped = wrap_error_object(err_val);
-                    self.variables.insert(cp.clone(), wrapped.clone());
+                    self.declare_var(cp.clone(), wrapped.clone());
                     if let Some((_, bv)) = param_bindings.iter_mut().find(|(p, _)| p == cp) {
                         *bv = wrapped;
                     }
@@ -1657,6 +1760,8 @@ impl JsRuntime {
                 if let Some(vn) = cont.assign_var {
                     if let Some((_, bv)) = cont.param_bindings.iter_mut().find(|(p, _)| *p == vn) {
                         *bv = val.clone();
+                    } else if let Some(ref frame) = cont.closure_frame {
+                        frame.lock().unwrap().vars.insert(vn, val);
                     } else {
                         self.variables.insert(vn, val);
                     }
@@ -1666,6 +1771,7 @@ impl JsRuntime {
                     cont.rest_tokens,
                     cont.param_bindings,
                     cont.catch_frames,
+                    cont.closure_frame.clone(),
                     dom,
                     &mut steps,
                 );
@@ -1687,6 +1793,7 @@ impl JsRuntime {
                             stream,
                             cont.param_bindings,
                             cont.catch_frames,
+                            cont.closure_frame,
                             dom,
                             &mut steps,
                         );
@@ -2060,6 +2167,7 @@ impl JsRuntime {
                                     params,
                                     body: full_body,
                                     is_async,
+                                    captured_env: self.active_closure.clone(),
                                 };
                                 if mname == "constructor" {
                                     constructor = Some(jfn);
@@ -2087,14 +2195,19 @@ impl JsRuntime {
                         let (params, mut full_body) = parse_fn_params_with_prelude(tokens, &mut pos);
                         if matches!(tokens.get(pos), Some(Token::LBrace)) {
                             full_body.extend(extract_brace_block(tokens, &mut pos));
-                            self.functions.insert(
-                                fn_name,
-                                JsFunction {
-                                    params,
-                                    body: full_body,
-                                    is_async: true,
-                                },
-                            );
+                            let jfn = JsFunction {
+                                params,
+                                body: full_body,
+                                is_async: true,
+                                captured_env: self.active_closure.clone(),
+                            };
+                            if self.active_closure.is_some() {
+                                let slot = format!("__anka_fn_{}", self.functions.len());
+                                self.functions.insert(slot.clone(), jfn);
+                                self.declare_var(fn_name, JsValue::Str(format!("{slot}()")));
+                            } else {
+                                self.functions.insert(fn_name, jfn);
+                            }
                         }
                     }
                 }
@@ -2105,14 +2218,19 @@ impl JsRuntime {
                         let (params, mut full_body) = parse_fn_params_with_prelude(tokens, &mut pos);
                         if matches!(tokens.get(pos), Some(Token::LBrace)) {
                             full_body.extend(extract_brace_block(tokens, &mut pos));
-                            self.functions.insert(
-                                fn_name,
-                                JsFunction {
-                                    params,
-                                    body: full_body,
-                                    is_async: false,
-                                },
-                            );
+                            let jfn = JsFunction {
+                                params,
+                                body: full_body,
+                                is_async: false,
+                                captured_env: self.active_closure.clone(),
+                            };
+                            if self.active_closure.is_some() {
+                                let slot = format!("__anka_fn_{}", self.functions.len());
+                                self.functions.insert(slot.clone(), jfn);
+                                self.declare_var(fn_name, JsValue::Str(format!("{slot}()")));
+                            } else {
+                                self.functions.insert(fn_name, jfn);
+                            }
                         }
                     }
                 }
@@ -2303,20 +2421,20 @@ impl JsRuntime {
                         flow_res = LoopFlow::Throw(pending);
                     }
                     if let LoopFlow::Throw(err_val) = flow_res {
-                        let prev = catch_param.as_ref().and_then(|p| {
-                            self.variables
-                                .insert(p.clone(), wrap_error_object(err_val.clone()))
-                                .map(|old| (p.clone(), old))
+                        let prev = catch_param.as_ref().map(|p| {
+                            let old = self.get_var(p);
+                            self.declare_var(p.clone(), wrap_error_object(err_val.clone()));
+                            (p.clone(), old)
                         });
                         flow_res = self.exec_block_flow(&catch_body, dom, steps);
                         if let Some(pending) = self.pending_throw.take() {
                             flow_res = LoopFlow::Throw(pending);
                         }
-                        if let Some(ref pname) = catch_param {
-                            if let Some((k, old)) = prev {
-                                self.variables.insert(k, old);
+                        if let Some((k, old_opt)) = prev {
+                            if let Some(old) = old_opt {
+                                self.declare_var(k, old);
                             } else {
-                                self.variables.remove(pname);
+                                self.remove_active_var(&k);
                             }
                         }
                     }
@@ -2482,45 +2600,48 @@ impl JsRuntime {
                 Some(Token::PlusPlus) => {
                     *pos += 2;
                     let next_num = self
-                        .variables
-                        .get(&var_name)
+                        .get_var(&var_name)
+                        .as_ref()
                         .map_or(0.0, JsValue::to_number)
                         + 1.0;
                     let val = JsValue::Number(next_num);
-                    self.variables.insert(var_name, val.clone());
+                    self.assign_var(var_name, val.clone());
                     return val;
                 }
                 Some(Token::MinusMinus) => {
                     *pos += 2;
                     let next_num = self
-                        .variables
-                        .get(&var_name)
+                        .get_var(&var_name)
+                        .as_ref()
                         .map_or(0.0, JsValue::to_number)
                         - 1.0;
                     let val = JsValue::Number(next_num);
-                    self.variables.insert(var_name, val.clone());
+                    self.assign_var(var_name, val.clone());
                     return val;
                 }
                 Some(Token::Eq) => {
                     *pos += 2;
                     let val = self.eval_expr(tokens, pos, dom, steps);
-                    self.variables.insert(var_name, val.clone());
+                    self.assign_var(var_name, val.clone());
                     return val;
                 }
                 Some(Token::Dot) => {
                     if let (Some(Token::Ident(field)), Some(Token::Eq)) =
                         (tokens.get(*pos + 2).cloned(), tokens.get(*pos + 3))
-                        && matches!(self.variables.get(&var_name), Some(JsValue::Object(_)))
+                        && matches!(self.get_var(&var_name), Some(JsValue::Object(_)))
                     {
                         *pos += 4;
                         let val = self.eval_expr(tokens, pos, dom, steps);
                         let mut ds_target: Option<String> = None;
-                        if let Some(JsValue::Object(map)) = self.variables.get_mut(&var_name) {
-                            if let Some(JsValue::ElementRef(tid)) = map.get("__dataset_target") {
-                                ds_target = Some(tid.clone());
+                        self.with_var_mut(&var_name, |v| {
+                            if let JsValue::Object(map) = v {
+                                if let Some(JsValue::ElementRef(tid)) = map.get("__dataset_target")
+                                {
+                                    ds_target = Some(tid.clone());
+                                }
+                                map.insert(field.clone(), val.clone());
                             }
-                            map.insert(field.clone(), val.clone());
-                        }
+                        });
                         if let Some(tid) = ds_target {
                             let attr = dataset_key_to_attr(&field);
                             let s = val.to_js_string();
@@ -2542,36 +2663,42 @@ impl JsRuntime {
                         let rhs = self.eval_expr(tokens, pos, dom, steps);
                         let mut ds_target: Option<String> = None;
                         let key_str = key_val.to_js_string();
-                        match self.variables.get_mut(&var_name) {
-                            Some(JsValue::Array(items)) => {
-                                let idx = key_val.to_number();
-                                if idx >= 0.0 {
-                                    let ui = idx as usize;
-                                    while items.len() <= ui && items.len() < 4096 {
-                                        items.push(JsValue::Undefined);
+                        if self
+                            .with_var_mut(&var_name, |v| match v {
+                                JsValue::Array(items) => {
+                                    let idx = key_val.to_number();
+                                    if idx >= 0.0 {
+                                        let ui = idx as usize;
+                                        while items.len() <= ui && items.len() < 4096 {
+                                            items.push(JsValue::Undefined);
+                                        }
+                                        if ui < items.len() {
+                                            items[ui] = rhs.clone();
+                                        }
                                     }
-                                    if ui < items.len() {
-                                        items[ui] = rhs.clone();
+                                    true
+                                }
+                                JsValue::Object(map) => {
+                                    if let Some(JsValue::ElementRef(tid)) =
+                                        map.get("__dataset_target")
+                                    {
+                                        ds_target = Some(tid.clone());
                                     }
+                                    map.insert(key_str.clone(), rhs.clone());
+                                    true
                                 }
-                                return rhs;
+                                _ => false,
+                            })
+                            .unwrap_or(false)
+                        {
+                            if let Some(tid) = ds_target {
+                                let attr = dataset_key_to_attr(&key_str);
+                                let s = rhs.to_js_string();
+                                self.with_target_node_mut(dom, &tid, |node| {
+                                    node.set_attribute(&attr, &s);
+                                });
                             }
-                            Some(JsValue::Object(map)) => {
-                                if let Some(JsValue::ElementRef(tid)) = map.get("__dataset_target")
-                                {
-                                    ds_target = Some(tid.clone());
-                                }
-                                map.insert(key_str.clone(), rhs.clone());
-                                if let Some(tid) = ds_target {
-                                    let attr = dataset_key_to_attr(&key_str);
-                                    let s = rhs.to_js_string();
-                                    self.with_target_node_mut(dom, &tid, |node| {
-                                        node.set_attribute(&attr, &s);
-                                    });
-                                }
-                                return rhs;
-                            }
-                            _ => {}
+                            return rhs;
                         }
                     }
                     *pos = save_idx_pos;
@@ -2838,12 +2965,12 @@ impl JsRuntime {
 
         // 2. Daha önce `let kutu = document.getElementById("...");` veya `liste[i]` ile seçilen öğe
         if let Some(Token::Ident(var_name)) = tokens.get(*pos).cloned() {
-            if let Some(JsValue::ElementRef(id)) = self.variables.get(&var_name).cloned() {
+            if let Some(JsValue::ElementRef(id)) = self.get_var(&var_name) {
                 *pos += 1;
                 return Some(id);
             }
             if matches!(tokens.get(*pos + 1), Some(Token::LBracket))
-                && let Some(JsValue::Array(items)) = self.variables.get(&var_name).cloned()
+                && let Some(JsValue::Array(items)) = self.get_var(&var_name)
             {
                 *pos += 2;
                 let idx_val = self.eval_expr(tokens, pos, dom, steps);
@@ -3196,6 +3323,29 @@ impl JsRuntime {
                             }
                         }
                         val = found;
+                        continue;
+                    }
+                    JsValue::Array(items) if prop == "findIndex" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let cb_code = args.first().map_or_else(String::new, JsValue::to_js_string);
+                        let items_owned = items.clone();
+                        let mut found_idx = -1.0f64;
+                        for (idx, item) in items_owned.into_iter().enumerate() {
+                            if !cb_code.trim().is_empty()
+                                && self
+                                    .invoke_callback(
+                                        &cb_code,
+                                        vec![item, JsValue::Number(idx as f64)],
+                                        dom,
+                                    )
+                                    .is_truthy()
+                            {
+                                found_idx = idx as f64;
+                                break;
+                            }
+                        }
+                        val = JsValue::Number(found_idx);
                         continue;
                     }
                     JsValue::Array(items) if prop == "some" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
@@ -3693,6 +3843,17 @@ impl JsRuntime {
                     _ => {}
                 }
             }
+            if matches!(tokens.get(*pos), Some(Token::LParen))
+                && let JsValue::Str(ref fn_ref) = val
+                && let Some(fn_name) = fn_ref.strip_suffix("()")
+                && self.functions.contains_key(fn_name)
+            {
+                let fn_name = fn_name.to_string();
+                *pos += 1;
+                let args = self.parse_call_args(tokens, pos, dom, steps);
+                val = self.call_function_by_name(&fn_name, args, dom, steps);
+                continue;
+            }
             break;
         }
 
@@ -3764,6 +3925,9 @@ impl JsRuntime {
                 *pos += 1;
                 if matches!(tokens.get(*pos), Some(Token::Function)) {
                     *pos += 1;
+                    if matches!(tokens.get(*pos), Some(Token::Ident(_))) {
+                        *pos += 1;
+                    }
                     let (params, mut full_body) = parse_fn_params_with_prelude(tokens, pos);
                     full_body.extend(extract_brace_block(tokens, pos));
                     let anon_name = format!("__anka_cb_{}", self.functions.len());
@@ -3773,6 +3937,7 @@ impl JsRuntime {
                             params,
                             body: full_body,
                             is_async: true,
+                            captured_env: self.active_closure.clone(),
                         },
                     );
                     return JsValue::Str(format!("{anon_name}()"));
@@ -3808,8 +3973,11 @@ impl JsRuntime {
                 }
             }
             Token::Function => {
-                // Anonim callback fonksiyonu: `function(veri) { ... }`
+                // Anonim veya isimlendirilmiş fonksiyon ifadesi: `function(veri) { ... }` / `function ad(veri) { ... }`
                 *pos += 1;
+                if matches!(tokens.get(*pos), Some(Token::Ident(_))) {
+                    *pos += 1;
+                }
                 let (params, mut full_body) = parse_fn_params_with_prelude(tokens, pos);
                 full_body.extend(extract_brace_block(tokens, pos));
                 let anon_name = format!("__anka_cb_{}", self.functions.len());
@@ -3819,6 +3987,7 @@ impl JsRuntime {
                         params,
                         body: full_body,
                         is_async: false,
+                        captured_env: self.active_closure.clone(),
                     },
                 );
                 JsValue::Str(format!("{anon_name}()"))
@@ -3883,11 +4052,7 @@ impl JsRuntime {
                         let val = self.eval_expr(tokens, pos, dom, steps);
                         map.insert(key, val);
                     } else if key_is_ident {
-                        let val = self
-                            .variables
-                            .get(&key)
-                            .cloned()
-                            .unwrap_or(JsValue::Undefined);
+                        let val = self.get_var(&key).unwrap_or(JsValue::Undefined);
                         map.insert(key, val);
                     }
                     if matches!(tokens.get(*pos), Some(Token::Comma)) {
@@ -4005,10 +4170,7 @@ impl JsRuntime {
                 if name == "super" && matches!(tokens.get(*pos), Some(Token::LParen)) {
                     *pos += 1;
                     let args = self.parse_call_args(tokens, pos, dom, steps);
-                    let cur_cls = self
-                        .variables
-                        .get("__super_class")
-                        .map(JsValue::to_js_string);
+                    let cur_cls = self.get_var("__super_class").map(|v| v.to_js_string());
                     if let Some(cls_n) = cur_cls
                         && let Some(parent_name) =
                             self.classes.get(&cls_n).and_then(|c| c.parent.clone())
@@ -4017,11 +4179,7 @@ impl JsRuntime {
                             .get(&parent_name)
                             .and_then(|c| c.constructor.clone())
                     {
-                        let cur_this = self
-                            .variables
-                            .get("this")
-                            .cloned()
-                            .unwrap_or(JsValue::Undefined);
+                        let cur_this = self.get_var("this").unwrap_or(JsValue::Undefined);
                         let (_, updated) = self.call_method_with_this(
                             &parent_name,
                             cur_this,
@@ -4030,13 +4188,9 @@ impl JsRuntime {
                             dom,
                             steps,
                         );
-                        self.variables.insert("this".to_string(), updated);
+                        self.assign_var("this".to_string(), updated);
                     }
-                    return self
-                        .variables
-                        .get("this")
-                        .cloned()
-                        .unwrap_or(JsValue::Undefined);
+                    return self.get_var("this").unwrap_or(JsValue::Undefined);
                 }
                 if name == "URL" && matches!(tokens.get(*pos), Some(Token::LParen)) {
                     *pos += 1;
@@ -4076,8 +4230,22 @@ impl JsRuntime {
                     && matches!(tokens.get(*pos + 2), Some(Token::LParen))
                 {
                     *pos += 3;
+                    let assign_target_var = if m == "assign"
+                        && let Some(Token::Ident(vname)) = tokens.get(*pos).cloned()
+                        && matches!(tokens.get(*pos + 1), Some(Token::Comma | Token::RParen))
+                    {
+                        Some(vname)
+                    } else {
+                        None
+                    };
                     let args = self.parse_call_args(tokens, pos, dom, steps);
-                    return eval_object_static(&m, &args);
+                    let res = eval_object_static(&m, &args);
+                    if let Some(target_var) = assign_target_var
+                        && matches!(self.get_var(&target_var), Some(JsValue::Object(_)))
+                    {
+                        self.assign_var(target_var, res.clone());
+                    }
+                    return res;
                 }
                 if name == "Array"
                     && matches!(tokens.get(*pos), Some(Token::Dot))
@@ -4247,6 +4415,18 @@ impl JsRuntime {
                             self.next_created_id += 1;
                             let uid = format!("__anka_c_{}", self.next_created_id);
                             let mut node = DomNode::element(&clean_tag);
+                            node.set_attribute("data-anka-ref", &uid);
+                            self.created_nodes.insert(uid.clone(), node);
+                            return JsValue::ElementRef(format!("created:{uid}"));
+                        }
+                        if prop == "createDocumentFragment"
+                            && matches!(tokens.get(*pos), Some(Token::LParen))
+                        {
+                            *pos += 1;
+                            let _ = self.parse_call_args(tokens, pos, dom, steps);
+                            self.next_created_id += 1;
+                            let uid = format!("__anka_frag_{}", self.next_created_id);
+                            let mut node = DomNode::element("__anka_fragment");
                             node.set_attribute("data-anka-ref", &uid);
                             self.created_nodes.insert(uid.clone(), node);
                             return JsValue::ElementRef(format!("created:{uid}"));
@@ -4461,7 +4641,7 @@ impl JsRuntime {
                     return JsValue::Undefined;
                 }
                 if (name == "location" || name == "history" || name == "scrollTo")
-                    && !self.variables.contains_key(&name)
+                    && !self.has_var(&name)
                 {
                     *pos -= 1;
                     if let Some(res) = self.eval_window_member(tokens, pos, dom, steps) {
@@ -4485,7 +4665,7 @@ impl JsRuntime {
                         method.as_str(),
                         "push" | "pop" | "shift" | "unshift" | "reverse" | "splice" | "sort"
                     ) && matches!(tokens.get(*pos + 2), Some(Token::LParen))
-                        && matches!(self.variables.get(&name), Some(JsValue::Array(_)))
+                        && matches!(self.get_var(&name), Some(JsValue::Array(_)))
                     {
                         *pos += 3;
                         let args = self.parse_call_args(tokens, pos, dom, steps);
@@ -4494,52 +4674,52 @@ impl JsRuntime {
                                 .first()
                                 .filter(|v| !matches!(v, JsValue::Undefined))
                                 .map(JsValue::to_js_string);
-                            if let Some(JsValue::Array(mut owned)) = self.variables.remove(&name) {
+                            if let Some(JsValue::Array(mut owned)) = self.get_var(&name) {
                                 self.sort_js_array(&mut owned, cmp_cb.as_deref(), dom);
-                                self.variables
-                                    .insert(name.clone(), JsValue::Array(owned.clone()));
+                                self.assign_var(name, JsValue::Array(owned.clone()));
                                 return JsValue::Array(owned);
                             }
                             return JsValue::Undefined;
                         }
-                        if let Some(JsValue::Array(items)) = self.variables.get_mut(&name) {
+                        if let Some(res) = self.with_var_mut(&name, |v| {
+                            let JsValue::Array(items) = v else {
+                                return JsValue::Undefined;
+                            };
                             match method.as_str() {
                                 "push" => {
                                     items.extend(args);
-                                    return JsValue::Number(items.len() as f64);
+                                    JsValue::Number(items.len() as f64)
                                 }
-                                "pop" => {
-                                    return items.pop().unwrap_or(JsValue::Undefined);
-                                }
+                                "pop" => items.pop().unwrap_or(JsValue::Undefined),
                                 "shift" => {
-                                    return if items.is_empty() {
+                                    if items.is_empty() {
                                         JsValue::Undefined
                                     } else {
                                         items.remove(0)
-                                    };
+                                    }
                                 }
                                 "unshift" => {
                                     for (i, a) in args.into_iter().enumerate() {
                                         items.insert(i, a);
                                     }
-                                    return JsValue::Number(items.len() as f64);
+                                    JsValue::Number(items.len() as f64)
                                 }
                                 "reverse" => {
                                     items.reverse();
-                                    return JsValue::Array(items.clone());
+                                    JsValue::Array(items.clone())
                                 }
-                                "splice" => {
-                                    return JsValue::Array(apply_array_splice(items, &args));
-                                }
-                                _ => {}
+                                "splice" => JsValue::Array(apply_array_splice(items, &args)),
+                                _ => JsValue::Undefined,
                             }
+                        }) {
+                            return res;
                         }
                     }
                     if matches!(
                         method.as_str(),
                         "add" | "set" | "append" | "delete" | "clear"
                     ) && matches!(tokens.get(*pos + 2), Some(Token::LParen))
-                        && matches!(self.variables.get(&name), Some(JsValue::Object(m)) if is_collection_map(m))
+                        && matches!(self.get_var(&name), Some(JsValue::Object(m)) if is_collection_map(&m))
                     {
                         let mut cur_res = JsValue::Undefined;
                         while matches!(tokens.get(*pos), Some(Token::Dot))
@@ -4552,12 +4732,10 @@ impl JsRuntime {
                         {
                             *pos += 3;
                             let args = self.parse_call_args(tokens, pos, dom, steps);
-                            if let Some(JsValue::Object(mut map)) =
-                                self.variables.get(&name).cloned()
-                            {
+                            if let Some(JsValue::Object(mut map)) = self.get_var(&name) {
                                 let (step_val, returns_self) =
                                     self.eval_collection_step(&mut map, &m_step, &args, dom);
-                                self.variables.insert(name.clone(), JsValue::Object(map));
+                                self.assign_var(name.clone(), JsValue::Object(map));
                                 cur_res = step_val;
                                 if !returns_self {
                                     return cur_res;
@@ -4568,7 +4746,7 @@ impl JsRuntime {
                         }
                         if matches!(tokens.get(*pos), Some(Token::Dot)) {
                             // Zincir devam ediyorsa (`.size`, `.has(...)`, `.get(...)` gibi) güncel değişken üzerinden postfix devam etsin
-                            if let Some(updated_var) = self.variables.get(&name).cloned() {
+                            if let Some(updated_var) = self.get_var(&name) {
                                 return updated_var;
                             }
                         }
@@ -4579,24 +4757,29 @@ impl JsRuntime {
                         && let Some(Token::Ident(sub)) = tokens.get(*pos + 3).cloned()
                         && matches!(sub.as_str(), "set" | "append" | "delete")
                         && matches!(tokens.get(*pos + 4), Some(Token::LParen))
-                        && matches!(self.variables.get(&name), Some(JsValue::Object(m)) if m.contains_key("__url_href"))
+                        && matches!(self.get_var(&name), Some(JsValue::Object(m)) if m.contains_key("__url_href"))
                     {
                         *pos += 5;
                         let args = self.parse_call_args(tokens, pos, dom, steps);
-                        if let Some(JsValue::Object(url_map)) = self.variables.get_mut(&name) {
+                        if let Some(res) = self.with_var_mut(&name, |v| {
+                            let JsValue::Object(url_map) = v else {
+                                return JsValue::Undefined;
+                            };
                             let search_str = url_map
                                 .get("__url_search")
                                 .map_or_else(String::new, JsValue::to_js_string);
                             let mut usp_map = build_usp_map_from_query(&search_str);
                             let res = eval_usp_method(&mut usp_map, &sub, &args);
                             url_sync_search(url_map, &usp_map);
+                            res
+                        }) {
                             return res;
                         }
                     }
                 }
 
                 // 4. Değişken veya fonksiyon referansı okuması (`event.preventDefault()`, sınıf metotları, DOM metod/özellikleri)
-                if let Some(val) = self.variables.get(&name).cloned() {
+                if let Some(val) = self.get_var(&name) {
                     if let JsValue::Object(ref map) = val
                         && matches!(tokens.get(*pos), Some(Token::Dot))
                         && let Some(Token::Ident(m)) = tokens.get(*pos + 1).cloned()
@@ -4633,7 +4816,7 @@ impl JsRuntime {
                                     dom,
                                     steps,
                                 );
-                                self.variables.insert(name, updated_this);
+                                self.assign_var(name, updated_this);
                                 return ret;
                             }
                         }
@@ -4819,10 +5002,21 @@ impl JsRuntime {
                     *pos += 3;
                     let args = self.parse_call_args(tokens, pos, dom, steps);
                     if let Some(JsValue::ElementRef(child_ref)) = args.first().cloned() {
-                        if let Some(child_node) = self.take_node_by_ref(dom, &child_ref) {
-                            self.with_target_node_mut(dom, target_id, |parent| {
-                                parent.children.push(child_node);
-                            });
+                        if let Some(mut child_node) = self.take_node_by_ref(dom, &child_ref) {
+                            if matches!(&child_node.node_type, NodeType::Element(t) if t == "__anka_fragment")
+                            {
+                                let frag_children = std::mem::take(&mut child_node.children);
+                                if let Some(uid) = child_ref.strip_prefix("created:") {
+                                    self.created_nodes.insert(uid.to_string(), child_node);
+                                }
+                                self.with_target_node_mut(dom, target_id, |parent| {
+                                    parent.children.extend(frag_children);
+                                });
+                            } else {
+                                self.with_target_node_mut(dom, target_id, |parent| {
+                                    parent.children.push(child_node);
+                                });
+                            }
                         }
                         return Some(JsValue::ElementRef(child_ref));
                     }
@@ -4836,17 +5030,39 @@ impl JsRuntime {
                             Some(JsValue::ElementRef(r)) => Some(r.clone()),
                             _ => None,
                         };
-                        if let Some(new_node) = self.take_node_by_ref(dom, &new_ref) {
-                            self.with_target_node_mut(dom, target_id, |parent| {
-                                if let Some(ref ref_id) = ref_opt
-                                    && let Some(idx) =
-                                        parent.children.iter().position(|c| c.matches_target(ref_id))
-                                {
-                                    parent.children.insert(idx, new_node);
-                                } else {
-                                    parent.children.push(new_node);
+                        if let Some(mut new_node) = self.take_node_by_ref(dom, &new_ref) {
+                            if matches!(&new_node.node_type, NodeType::Element(t) if t == "__anka_fragment")
+                            {
+                                let frag_children = std::mem::take(&mut new_node.children);
+                                if let Some(uid) = new_ref.strip_prefix("created:") {
+                                    self.created_nodes.insert(uid.to_string(), new_node);
                                 }
-                            });
+                                self.with_target_node_mut(dom, target_id, |parent| {
+                                    if let Some(ref ref_id) = ref_opt
+                                        && let Some(idx) = parent
+                                            .children
+                                            .iter()
+                                            .position(|c| c.matches_target(ref_id))
+                                    {
+                                        parent.children.splice(idx..idx, frag_children);
+                                    } else {
+                                        parent.children.extend(frag_children);
+                                    }
+                                });
+                            } else {
+                                self.with_target_node_mut(dom, target_id, |parent| {
+                                    if let Some(ref ref_id) = ref_opt
+                                        && let Some(idx) = parent
+                                            .children
+                                            .iter()
+                                            .position(|c| c.matches_target(ref_id))
+                                    {
+                                        parent.children.insert(idx, new_node);
+                                    } else {
+                                        parent.children.push(new_node);
+                                    }
+                                });
+                            }
                         }
                         return Some(JsValue::ElementRef(new_ref));
                     }
@@ -5224,6 +5440,7 @@ impl JsRuntime {
                 params,
                 body,
                 is_async,
+                captured_env: self.active_closure.clone(),
             },
         );
         JsValue::Str(format!("{anon_name}()"))
@@ -5238,7 +5455,7 @@ impl JsRuntime {
     ) {
         match pat {
             BindingPattern::Ident(name) => {
-                self.variables.insert(name.clone(), val);
+                self.declare_var(name.clone(), val);
             }
             BindingPattern::Array(elems, rest_opt) => {
                 let items = js_value_to_iterable(&val);
@@ -5260,7 +5477,7 @@ impl JsRuntime {
                     } else {
                         Vec::new()
                     };
-                    self.variables.insert(rest_name.clone(), JsValue::Array(tail));
+                    self.declare_var(rest_name.clone(), JsValue::Array(tail));
                 }
             }
             BindingPattern::Object(entries, rest_opt) => {
@@ -5285,8 +5502,7 @@ impl JsRuntime {
                             }
                         }
                     }
-                    self.variables
-                        .insert(rest_name.clone(), JsValue::Object(rest_map));
+                    self.declare_var(rest_name.clone(), JsValue::Object(rest_map));
                 }
             }
         }
@@ -5371,7 +5587,7 @@ impl JsRuntime {
         steps: &mut usize,
     ) -> Option<JsValue> {
         let (field, adv) = if matches!(tokens.get(*pos), Some(Token::Ident(a)) if a == "location")
-            && !self.variables.contains_key("location")
+            && !self.has_var("location")
             && matches!(tokens.get(*pos + 1), Some(Token::Dot))
             && let Some(Token::Ident(f)) = tokens.get(*pos + 2)
             && (f == "hash" || f == "href")
@@ -6722,6 +6938,22 @@ fn eval_global_builtin(name: &str, args: &[JsValue]) -> JsValue {
 }
 
 fn eval_object_static(method: &str, args: &[JsValue]) -> JsValue {
+    if method == "assign" {
+        let mut out = match args.first() {
+            Some(JsValue::Object(m)) => m.clone(),
+            _ => BTreeMap::new(),
+        };
+        for src in args.iter().skip(1) {
+            if let JsValue::Object(src_map) = src {
+                for (k, v) in src_map {
+                    if !is_internal_obj_key(k) {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        return JsValue::Object(out);
+    }
     if method == "fromEntries" {
         let Some(first) = args.first() else {
             return JsValue::Object(BTreeMap::new());
@@ -10618,5 +10850,83 @@ mod tests {
             dom.find_by_id_mut("f").unwrap().get_text(),
             "raf:true"
         );
+    }
+
+    #[test]
+    fn test_v054_iife_closure_fragment_assign_ve_findindex() {
+        let mut js = JsRuntime::new();
+        let mut dom = parse_html(
+            "<html><body><ul id=\"liste\"><li id=\"eski\">Eski</li></ul><p id=\"out\">-</p></body></html>",
+        );
+
+        js.eval(
+            r##"
+            const iife1 = (function(x) {
+                let y = x * 3;
+                return y + 1;
+            })(4);
+            const iife2 = (function adli(v) {
+                return v + "!";
+            })("Anka");
+            const iife3 = (function(k) { return k - 1; }(10));
+            const iifeArrow = ((a, b) => a * b)(6, 7);
+
+            function sayacYap(baslangic) {
+                let n = baslangic;
+                return function(artis) {
+                    n = n + (artis || 1);
+                    return n;
+                };
+            }
+            const s1 = sayacYap(10);
+            const s2 = sayacYap(100);
+            const c1a = s1(1);
+            const c1b = s1(5);
+            const c2a = s2(2);
+            const c1c = s1();
+
+            const cfg = { port: 8080, mod: "eski" };
+            const retCfg = Object.assign(cfg, { mod: "yeni", tls: true }, { versiyon: "0.5.4" });
+            const clonedCfg = Object.assign({}, { a: 1 }, { b: 2, a: 9 });
+
+            const liste = document.getElementById("liste");
+            const frag = document.createDocumentFragment();
+            const liA = document.createElement("li");
+            liA.innerText = "A";
+            const liB = document.createElement("li");
+            liB.innerText = "B";
+            frag.appendChild(liA);
+            frag.appendChild(liB);
+            liste.appendChild(frag);
+
+            const fragBas = document.createDocumentFragment();
+            const liSifir = document.createElement("li");
+            liSifir.innerText = "0";
+            fragBas.appendChild(liSifir);
+            liste.insertBefore(fragBas, document.getElementById("eski"));
+
+            const arr = [10, 25, 30, 25, 40];
+            const fi = arr.findIndex(x => x > 26);
+            const fiYok = arr.findIndex(x => x > 99);
+            const li = arr.lastIndexOf(25);
+
+            document.getElementById("out").innerText =
+                `${iife1}|${iife2}|${iife3}|${iifeArrow}|${c1a},${c1b},${c2a},${c1c}|${cfg.mod}-${retCfg.tls}-${cfg.versiyon}-${clonedCfg.a}:${clonedCfg.b}|${fi}/${fiYok}/${li}`;
+            "##,
+            &mut dom,
+        );
+
+        assert_eq!(
+            dom.find_by_id_mut("out").unwrap().get_text(),
+            "13|Anka!|9|42|11,16,102,17|yeni-true-0.5.4-9:2|2/-1/3"
+        );
+        let items: Vec<String> = dom
+            .find_by_id_mut("liste")
+            .unwrap()
+            .children
+            .iter()
+            .map(|c| c.get_text())
+            .collect();
+        assert_eq!(items, vec!["0", "Eski", "A", "B"]);
     }
 }

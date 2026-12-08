@@ -161,9 +161,15 @@ fn put_pooled_tls(host: &str, port: u16, conn: PooledTlsConn) {
     }
 }
 
-fn open_fresh_tls(host: &str, port: u16) -> Result<PooledTlsConn, NetError> {
+fn open_fresh_tls_with_timeout(
+    host: &str,
+    port: u16,
+    read_timeout: Option<Duration>,
+) -> Result<PooledTlsConn, NetError> {
     let api = openssl_api().ok_or(NetError::InvalidResponse)?;
-    let stream = crate::connect_tcp_with_timeout(host, port)?;
+    let rt = read_timeout.unwrap_or_else(|| Duration::from_secs(10));
+    let ct = Duration::from_secs(if read_timeout.is_some() { 3 } else { 5 });
+    let stream = crate::connect_tcp_with_timeouts(host, port, ct, rt)?;
     let c_host = CString::new(host).map_err(|_| NetError::InvalidResponse)?;
 
     unsafe {
@@ -207,9 +213,13 @@ fn exchange_tls_once(
     req_bytes: &[u8],
     on_progress: Option<&dyn Fn(usize, Option<usize>)>,
     cancel: Option<&AtomicBool>,
+    read_timeout: Option<Duration>,
 ) -> Result<(Vec<u8>, bool), NetError> {
+    let effective_rt = read_timeout.unwrap_or_else(|| Duration::from_secs(10));
     if cancel.is_some() {
         let _ = conn.stream.set_read_timeout(Some(Duration::from_millis(40)));
+    } else if read_timeout.is_some() {
+        let _ = conn.stream.set_read_timeout(Some(effective_rt));
     }
     unsafe {
         let mut total_written = 0;
@@ -246,7 +256,7 @@ fn exchange_tls_once(
                             | std::io::ErrorKind::TimedOut
                             | std::io::ErrorKind::Interrupted
                     )
-                    && last_activity.elapsed() < Duration::from_secs(12)
+                    && last_activity.elapsed() < effective_rt
                 {
                     continue;
                 }
@@ -277,6 +287,29 @@ pub fn request_https_once_with_control(
     on_progress: Option<&dyn Fn(usize, Option<usize>)>,
     cancel: Option<&AtomicBool>,
 ) -> Result<DownloadOutcome, NetError> {
+    request_https_once_with_timeout(
+        url,
+        method,
+        cookie_header,
+        post_body,
+        extra_headers,
+        on_progress,
+        cancel,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn request_https_once_with_timeout(
+    url: &Url,
+    method: &str,
+    cookie_header: Option<&str>,
+    post_body: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    on_progress: Option<&dyn Fn(usize, Option<usize>)>,
+    cancel: Option<&AtomicBool>,
+    read_timeout: Option<Duration>,
+) -> Result<DownloadOutcome, NetError> {
     let port = url.effective_port().ok_or(NetError::MissingPort)?;
     let allow_keep_alive = method.eq_ignore_ascii_case("GET") && cancel.is_none();
     let req = crate::build_http_request_with_conn(
@@ -292,7 +325,7 @@ pub fn request_https_once_with_control(
     if allow_keep_alive
         && let Some(conn) = take_pooled_tls(url.host.as_str(), port)
         && let Ok((raw_bytes, cancelled)) =
-            exchange_tls_once(&conn, req.as_bytes(), on_progress, cancel)
+            exchange_tls_once(&conn, req.as_bytes(), on_progress, cancel, read_timeout)
     {
         if cancelled {
             return Ok(DownloadOutcome::Paused {
@@ -301,14 +334,16 @@ pub fn request_https_once_with_control(
         }
         if !raw_bytes.is_empty() && let Ok(resp) = parse_http_response_bytes(&raw_bytes) {
             if crate::should_keep_alive(&raw_bytes) {
+                let _ = conn.stream.set_read_timeout(Some(Duration::from_secs(10)));
                 put_pooled_tls(url.host.as_str(), port, conn);
             }
             return Ok(DownloadOutcome::Complete(resp));
         }
     }
 
-    let conn = open_fresh_tls(url.host.as_str(), port)?;
-    let (raw_bytes, cancelled) = exchange_tls_once(&conn, req.as_bytes(), on_progress, cancel)?;
+    let conn = open_fresh_tls_with_timeout(url.host.as_str(), port, read_timeout)?;
+    let (raw_bytes, cancelled) =
+        exchange_tls_once(&conn, req.as_bytes(), on_progress, cancel, read_timeout)?;
     if cancelled {
         return Ok(DownloadOutcome::Paused {
             partial_body: crate::extract_partial_body(&raw_bytes),
@@ -316,6 +351,7 @@ pub fn request_https_once_with_control(
     }
     let resp = parse_http_response_bytes(&raw_bytes)?;
     if allow_keep_alive && crate::should_keep_alive(&raw_bytes) {
+        let _ = conn.stream.set_read_timeout(Some(Duration::from_secs(10)));
         put_pooled_tls(url.host.as_str(), port, conn);
     }
     Ok(DownloadOutcome::Complete(resp))
