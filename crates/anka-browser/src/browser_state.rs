@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anka_net::cookies::CookieJar;
+use anka_net::hsts::{HstsStore, default_hsts_path};
 use anka_paint::PaintCommand;
 use anka_url::Url;
 
@@ -46,6 +47,17 @@ struct PendingNavLoad {
     clean_url: String,
     requested_vw: u32,
     rx: Mutex<mpsc::Receiver<(u64, TabWorkerClient, RenderSnapshot)>>,
+}
+
+/// Açık sekmeler arasında hızlı arama (`Ctrl+Shift+A`) sonucu:
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabSearchHit {
+    pub index: usize,
+    pub title: String,
+    pub url: String,
+    pub is_active: bool,
+    pub pinned: bool,
+    pub incognito: bool,
 }
 
 /// Tek bir tarayıcı sekmesinin (Tab) bağımsız canlı durumunu tutan veri yapısı:
@@ -247,6 +259,9 @@ pub struct BrowserState {
     settings_file: Option<PathBuf>,
     /// Site bazlı Anka Kalkan muafiyet dosyası (`shield_exceptions.tsv`)
     shield_exceptions_file: Option<PathBuf>,
+    /// RFC 6797 HSTS (`Strict-Transport-Security`) kalıcı HTTPS yükseltme deposu
+    pub hsts: HstsStore,
+    hsts_file: Option<PathBuf>,
     /// Açık ve kapalı sekmelerin kaydedileceği oturum kurtarma dosyası (`session.tsv`)
     session_file: Option<PathBuf>,
     suppress_session_persist: bool,
@@ -621,7 +636,9 @@ pub fn deserialize_settings(raw: &str) -> BrowserSettings {
         };
         let val = v.trim();
         match k.trim() {
-            "search_engine" if matches!(val, "duckduckgo" | "wikipedia_tr" | "google") => {
+            "search_engine"
+                if matches!(val, "duckduckgo" | "wikipedia_tr" | "google" | "bing") =>
+            {
                 s.search_engine = val.to_string();
             }
             "home_url" if !val.is_empty() => {
@@ -1044,12 +1061,23 @@ impl BrowserState {
             state.apply_shield_exceptions_file(sh_p);
         }
         if !cfg!(test)
+            && let Some(hsts_p) = default_hsts_path()
+        {
+            state.apply_hsts_file(hsts_p);
+        }
+        if !cfg!(test)
             && let Some(sess_p) = default_session_path()
         {
             let restore = initial_address == "http://anka.local/hosgeldiniz";
             state.apply_session_file_on_startup(sess_p, restore);
         }
         state
+    }
+
+    /// Kalıcı HSTS (`hsts.tsv`) dosyasını bağlar ve kayıtlı politikaları yükler.
+    pub fn apply_hsts_file(&mut self, path: PathBuf) {
+        self.hsts.attach_disk_path(path.clone());
+        self.hsts_file = Some(path);
     }
 
     /// Site bazlı Anka Kalkan muafiyet dosyasını yükler ve kalıcı kayıt yolunu bağlar.
@@ -1310,6 +1338,8 @@ impl BrowserState {
             settings: BrowserSettings::default(),
             settings_file: None,
             shield_exceptions_file: None,
+            hsts: HstsStore::new(),
+            hsts_file: None,
             session_file: None,
             suppress_session_persist: false,
             pending_downloads: Vec::new(),
@@ -1433,6 +1463,7 @@ impl BrowserState {
         let norm_engine = match search_engine.trim().to_ascii_lowercase().as_str() {
             "wikipedia_tr" | "wikipedia" | "vikipedi" => "wikipedia_tr",
             "google" => "google",
+            "bing" => "bing",
             _ => "duckduckgo",
         }
         .to_string();
@@ -1460,11 +1491,12 @@ impl BrowserState {
         match engine {
             "wikipedia_tr" => format!("https://tr.wikipedia.org/w/index.php?search={q}"),
             "google" => format!("https://www.google.com/search?q={q}"),
+            "bing" => format!("https://www.bing.com/search?q={q}"),
             _ => format!("https://duckduckgo.com/?q={q}"),
         }
     }
 
-    /// Adres çubuğunda yazılan arama motoru ön ekini (`@wiki rust`, `@ddg test`, `@google anka`, `wiki: ...`) ayrıştırır.
+    /// Adres çubuğunda yazılan arama motoru ön ekini (`@wiki rust`, `@ddg test`, `@google anka`, `@bing anka`, `wiki: ...`) ayrıştırır.
     pub fn parse_search_engine_shortcut(raw: &str) -> Option<(&'static str, &str)> {
         let trimmed = raw.trim();
         let (tok, rest) = if let Some(sp) = trimmed.find(char::is_whitespace) {
@@ -1476,6 +1508,7 @@ impl BrowserState {
             "@ddg" | "@duckduckgo" | "ddg:" => "duckduckgo",
             "@wiki" | "@wikipedia" | "wiki:" => "wikipedia_tr",
             "@google" | "@g" | "google:" => "google",
+            "@bing" | "@b" | "bing:" => "bing",
             _ => return None,
         };
         Some((eng, rest))
@@ -2461,6 +2494,7 @@ impl BrowserState {
                 ("@ddg", "DuckDuckGo Arama Motorunu Sec (@ddg)", "duckduckgo"),
                 ("@wiki", "Vikipedi TR Arama Motorunu Sec (@wiki)", "wikipedia_tr"),
                 ("@google", "Google Arama Motorunu Sec (@google)", "google"),
+                ("@bing", "Bing Arama Motorunu Sec (@bing)", "bing"),
             ] {
                 if results.len() >= limit {
                     break;
@@ -2520,6 +2554,7 @@ impl BrowserState {
                 let engine_name = match self.settings.search_engine.as_str() {
                     "wikipedia_tr" => "Vikipedi TR",
                     "google" => "Google",
+                    "bing" => "Bing",
                     _ => "DuckDuckGo",
                 };
                 results.push((
@@ -2796,13 +2831,13 @@ impl BrowserState {
         let tab_info = format!("[Sekme {}/{}]{gizli}", self.active_tab + 1, self.tabs.len());
         if self.active().loading_url.is_some() {
             return format!(
-                "{} Yukleniyor... {tab_info} — Anka Browser v0.5.4",
+                "{} Yukleniyor... {tab_info} — Anka Browser v0.5.5",
                 self.loading_spinner_frame()
             );
         }
         match &self.active().page.page_title {
-            Some(t) => format!("{t} {tab_info} — Anka Browser v0.5.4"),
-            None => format!("Anka Browser v0.5.4 {tab_info} — Telek Engine"),
+            Some(t) => format!("{t} {tab_info} — Anka Browser v0.5.5"),
+            None => format!("Anka Browser v0.5.5 {tab_info} — Telek Engine"),
         }
     }
 
@@ -3069,6 +3104,34 @@ impl BrowserState {
         }
         self.move_tab_raw(from_idx, to_idx);
         true
+    }
+
+    /// Açık tüm sekmeler arasında başlık veya URL'ye göre hızlı arama (`Ctrl+Shift+A`) yapar.
+    pub fn search_open_tabs(&self, query: &str) -> Vec<TabSearchHit> {
+        let q = query.trim().to_lowercase();
+        let mut hits = Vec::new();
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            let raw_title = tab.page.page_title.as_deref().unwrap_or("").trim();
+            let title = if raw_title.is_empty() {
+                tab.current_url.as_str()
+            } else {
+                raw_title
+            };
+            let matches = q.is_empty()
+                || title.to_lowercase().contains(&q)
+                || tab.current_url.to_lowercase().contains(&q);
+            if matches {
+                hits.push(TabSearchHit {
+                    index: idx,
+                    title: title.to_string(),
+                    url: tab.current_url.clone(),
+                    is_active: idx == self.active_tab,
+                    pinned: tab.pinned,
+                    incognito: tab.incognito,
+                });
+            }
+        }
+        hits
     }
 
     pub fn switch_tab(&mut self, index: usize) -> bool {
@@ -3959,6 +4022,7 @@ impl BrowserState {
         let engine_label = match self.settings.search_engine.as_str() {
             "wikipedia_tr" => "Vikipedi Turkce (tr.wikipedia.org)",
             "google" => "Google Arama (google.com)",
+            "bing" => "Microsoft Bing (bing.com)",
             _ => "DuckDuckGo (duckduckgo.com)",
         };
         let banner_html = banner
@@ -4010,6 +4074,7 @@ impl BrowserState {
                 "<a class=\"pill\" href=\"http://anka.local/ayarlar-kaydet?motor=duckduckgo\">DuckDuckGo</a>",
                 "<a class=\"pill\" href=\"http://anka.local/ayarlar-kaydet?motor=wikipedia_tr\">Vikipedi Turkce</a>",
                 "<a class=\"pill\" href=\"http://anka.local/ayarlar-kaydet?motor=google\">Google</a>",
+                "<a class=\"pill\" href=\"http://anka.local/ayarlar-kaydet?motor=bing\">Bing</a>",
                 "<a class=\"pill\" href=\"http://anka.local/ayarlar-kaydet?kalkan=1\">Kalkan: Acik</a>",
                 "<a class=\"pill\" href=\"http://anka.local/ayarlar-kaydet?kalkan=0\">Kalkan: Kapali</a>",
                 "<a class=\"pill\" href=\"http://anka.local/ayarlar-kaydet?tema=light\">Tema: Acik</a>",
@@ -4017,8 +4082,8 @@ impl BrowserState {
                 "</nav>",
                 "<h2>Ozel Ayar Formu (Degistir &amp; Kaydet)</h2>",
                 "<form action=\"http://anka.local/ayarlar-kaydet\">",
-                "<p>Arama Motoru (duckduckgo | wikipedia_tr | google):</p>",
-                "<input type=\"text\" name=\"motor\" value=\"{}\" placeholder=\"duckduckgo | wikipedia_tr | google\">",
+                "<p>Arama Motoru (duckduckgo | wikipedia_tr | google | bing):</p>",
+                "<input type=\"text\" name=\"motor\" value=\"{}\" placeholder=\"duckduckgo | wikipedia_tr | google | bing\">",
                 "<p>Ana Sayfa / Yeni Sekme URL'si:</p>",
                 "<input type=\"text\" name=\"home_url\" value=\"{}\" placeholder=\"http://anka.local/hosgeldiniz\">",
                 "<p>Varsayilan Anka Kalkan (acik | kapali):</p>",
@@ -4085,6 +4150,7 @@ impl BrowserState {
         if clean_url.is_empty() {
             return None;
         }
+        clean_url = self.hsts.upgrade_url(&clean_url);
         if clean_url == "http://anka.local/okuma-modu-kapat" {
             if let Some(orig) = self.active_mut().reader_original_url.take() {
                 return Some(orig);
@@ -4569,6 +4635,12 @@ impl BrowserState {
             .js_history_url
             .clone()
             .unwrap_or_else(|| clean_url.clone());
+        if !is_incognito
+            && let Some(ref hsts_hdr) = loaded.strict_transport_security
+            && let Ok(u) = Url::parse(&effective_url)
+        {
+            self.hsts.record_header(&u, hsts_hdr);
+        }
         let initial_scroll_y = if let Some(sy) = loaded.js_scroll_y {
             sy.max(0)
         } else if let Some(anchor_y) = anchor_y_for_url(&effective_url, &loaded.anchors) {
@@ -7151,7 +7223,7 @@ mod tests {
             state
                 .display_list()
                 .iter()
-                .any(|b| b.text.contains("Anka JS v0.5.4 baslatildi"))
+                .any(|b| b.text.contains("Anka JS v0.5.5 baslatildi"))
         );
 
         // view-source: sayfanin ham HTML kaynağını satır numaralarıyla göstermeli:
@@ -7691,15 +7763,15 @@ mod tests {
     #[test]
     fn test_v041_ozellik_vitrin_ve_svg_hover_kontrol() {
         let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 900);
-        assert!(state.window_title().contains("Anka Browser v0.5.4"));
+        assert!(state.window_title().contains("Anka Browser v0.5.5"));
 
         // `fetch("http://anka.local/durum-json")` + `res.json()` + `forEach` calismis olmali:
         assert!(state.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.5.4") && c.text.contains("CSS Tablo+SVG Path")
+            c.text.contains("Telek v0.5.5") && c.text.contains("CSS Tablo+SVG Path")
         }));
 
         // `[data-rol="rozet"]`, gradient, monospace ve `<svg>` bulunmali:
-        assert!(state.display_list().iter().any(|c| c.text == "v0.5.4"));
+        assert!(state.display_list().iter().any(|c| c.text == "v0.5.5"));
         assert!(state.display_list().iter().any(|c| c.bg_gradient.is_some()));
         assert!(
             state
@@ -8342,7 +8414,7 @@ mod tests {
         assert_eq!(st_reloaded.tab_favicon_badge(0), "⌂");
         assert!(st_reloaded.site_info_summary().contains("Tema: Koyu"));
         assert!(st_reloaded.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.5.4 (HTTP 200)")
+            c.text.contains("Telek v0.5.5 (HTTP 200)")
         }));
 
         st.navigate("http://anka.local/ayarlar-sifirla", true);
@@ -9948,6 +10020,137 @@ mod tests {
         );
         assert_eq!(st.resolve_download_folder_target(0), Some(base_dir.clone()));
 
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_v055_hsts_meta_csp_ag_tanisi_ve_gorsel_lru_onbellek() {
+        use std::net::TcpListener;
+
+        let base_dir = std::env::temp_dir().join(format!(
+            "anka_v055_net_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&base_dir);
+        let hsts_path = base_dir.join("hsts.tsv");
+
+        // 1. HSTS kaydi & otomatik http -> https yukseltme:
+        let mut st = BrowserState::new("http://anka.local/hosgeldiniz", 900);
+        st.apply_hsts_file(hsts_path.clone());
+        let https_site = Url::parse("https://secure.example.com/anasayfa").unwrap();
+        assert!(
+            st.hsts
+                .record_header(&https_site, "max-age=7200; includeSubDomains")
+        );
+        assert_eq!(
+            st.hsts.upgrade_url("http://app.secure.example.com/panel?x=1"),
+            "https://app.secure.example.com/panel?x=1"
+        );
+        let mut st_reopened = BrowserState::new("http://anka.local/hosgeldiniz", 900);
+        st_reopened.apply_hsts_file(hsts_path.clone());
+        assert!(st_reopened.hsts.is_hsts_host("app.secure.example.com"));
+
+        // 2. <meta http-equiv="Content-Security-Policy"> inline JS ve img engeli:
+        let meta_http = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+            "<html><head><title>Meta CSP</title>",
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'; img-src 'none'\">",
+            "</head><body>",
+            "<p id=\"out\">baslangic</p>",
+            "<img src=\"data:image/svg+xml;utf8,%3Csvg%3E%3C/svg%3E\" alt=\"Engelli\" width=\"24\" height=\"24\">",
+            "<script>document.getElementById(\"out\").innerText = \"degisti\";</script>",
+            "</body></html>"
+        );
+        let page = crate::html_motoru_calistir("https://example.com/meta", meta_http, 860);
+        assert!(
+            page.display_list.iter().any(|c| c.text == "baslangic")
+                && !page.display_list.iter().any(|c| c.text == "degisti")
+        );
+        assert!(
+            page.image_cache.is_empty(),
+            "meta img-src 'none' data URI gorselini engellemeli"
+        );
+
+        // 3. Ag baglanti hatasinda tanilayici hata sayfasi + Tekrar Dene baglantisi uretilmeli:
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let closed_url = format!("http://127.0.0.1:{closed_port}/kapali");
+        st.navigate(&closed_url, false);
+        assert!(st.active().page.status_message.contains("Baglanti kurulamadi"));
+        assert!(
+            st.display_list()
+                .iter()
+                .any(|c| c.text.contains("Sayfa Yuklenemedi"))
+        );
+        assert!(
+            st.display_list()
+                .iter()
+                .any(|c| c.text == "Yeniden Dene" && c.href.as_deref() == Some(&closed_url))
+        );
+
+        // 4. DecodedImageLruCache ayni baytlarda yeniden decode yapmadan hit dondurmeli:
+        let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"12\" height=\"12\"><rect width=\"12\" height=\"12\" fill=\"#2563eb\"/></svg>";
+        let h = crate::DecodedImageLruCache::hash_bytes(svg_bytes);
+        let img = anka_paint::DecodedImage::decode_bytes(svg_bytes).expect("svg cozulebilmeli");
+        let mut lru = crate::DecodedImageLruCache::new(8);
+        assert!(lru.get_cached("https://cdn.example/icon.svg", h).is_none());
+        lru.insert("https://cdn.example/icon.svg", h, img);
+        assert!(lru.get_cached("https://cdn.example/icon.svg", h).is_some());
+        assert_eq!(lru.hits, 1);
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_v055_tab_arama_ve_bing_motoru() {
+        let base_dir = std::env::temp_dir().join("anka_test_v055_ux");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let settings_path = base_dir.join("settings.tsv");
+        let mut st = BrowserState::with_settings_path(
+            "http://anka.local/hosgeldiniz",
+            880,
+            Some(settings_path),
+        );
+        // 1. @bing kisayolu ve ayarlar uzerinden Bing arama motoru secimi:
+        assert_eq!(
+            st.resolve_omnibox_address("@bing anka tarayici"),
+            "https://www.bing.com/search?q=anka+tarayici"
+        );
+        assert_eq!(
+            st.resolve_omnibox_address("@b rust"),
+            "https://www.bing.com/search?q=rust"
+        );
+        st.navigate("http://anka.local/ayarlar-kaydet?motor=bing", false);
+        assert_eq!(st.settings().search_engine, "bing");
+        assert_eq!(
+            st.resolve_omnibox_address("hava durumu"),
+            "https://www.bing.com/search?q=hava+durumu"
+        );
+        let hints = st.omnibox_suggestions("@bing", 4);
+        assert!(
+            hints
+                .iter()
+                .any(|(u, _, kind)| u == "http://anka.local/arama-motoru?sec=bing" && *kind == "Motor")
+        );
+
+        // 2. Acik sekmelerde hizli arama (`search_open_tabs`) ve sekme gecisi:
+        st.navigate("http://anka.local/hosgeldiniz", false);
+        st.new_tab("http://anka.local/ayarlar");
+        st.new_tab("http://anka.local/yer-imleri");
+        let _ = st.toggle_pin_tab(1);
+        st.new_incognito_tab("http://anka.local/gecmis");
+        let all_tabs = st.search_open_tabs("");
+        assert_eq!(all_tabs.len(), 4);
+        assert!(all_tabs.iter().any(|h| h.pinned && !h.is_active));
+        assert!(all_tabs.iter().any(|h| h.incognito && h.url.contains("gecmis")));
+        let yerim_hits = st.search_open_tabs("yer-im");
+        assert_eq!(yerim_hits.len(), 1);
+        assert!(!yerim_hits[0].title.is_empty());
+        assert_eq!(yerim_hits[0].url, "http://anka.local/yer-imleri");
+        assert!(st.switch_tab(yerim_hits[0].index));
+        assert_eq!(st.current_url(), "http://anka.local/yer-imleri");
         let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

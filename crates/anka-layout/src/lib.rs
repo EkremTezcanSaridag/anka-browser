@@ -74,6 +74,11 @@ pub struct LayoutBox {
     pub border_radius: u32,
     pub has_shadow: bool,
     pub shadow_layers: u8,
+    pub shadow_dx: i16,
+    pub shadow_dy: i16,
+    pub shadow_blur: u16,
+    pub shadow_alpha: u8,
+    pub shadow_color: Option<String>,
     pub is_bold: bool,
     pub font_weight: u16,
     pub is_italic: bool,
@@ -624,6 +629,15 @@ impl OffsetSpec {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListStyleType {
+    Disc,
+    Circle,
+    Square,
+    Decimal,
+    None,
+}
+
 /// Bir HTML düğümüne uygulanmış CSS özelliklerinin çözümlenmiş paketi:
 #[derive(Clone)]
 struct ResolvedStyle {
@@ -635,6 +649,12 @@ struct ResolvedStyle {
     border_radius_pct: Option<u32>,
     has_shadow: bool,
     shadow_layers: u8,
+    shadow_dx: i16,
+    shadow_dy: i16,
+    shadow_blur: u16,
+    shadow_alpha: u8,
+    shadow_color: Option<String>,
+    list_style_type: Option<ListStyleType>,
     font_bold: Option<bool>,
     font_weight: Option<u16>,
     font_italic: Option<bool>,
@@ -718,6 +738,12 @@ impl Default for ResolvedStyle {
             border_radius_pct: None,
             has_shadow: false,
             shadow_layers: 0,
+            shadow_dx: 0,
+            shadow_dy: 0,
+            shadow_blur: 0,
+            shadow_alpha: 0,
+            shadow_color: None,
+            list_style_type: None,
             font_bold: None,
             font_weight: None,
             font_italic: None,
@@ -792,6 +818,131 @@ impl Default for ResolvedStyle {
     }
 }
 
+fn parse_shadow_px(tok: &str) -> Option<i16> {
+    let clean = tok.trim().to_ascii_lowercase();
+    let num_s = clean.strip_suffix("px").unwrap_or(&clean);
+    if !clean.ends_with("px") && num_s != "0" {
+        return None;
+    }
+    let val = num_s.parse::<f32>().ok()?;
+    Some(val.round().clamp(-128.0, 128.0) as i16)
+}
+
+fn extract_rgba_alpha_u8(color_tok: &str) -> u8 {
+    let lc = color_tok.trim().to_ascii_lowercase();
+    if let Some(inner) = lc
+        .strip_prefix("rgba(")
+        .or_else(|| lc.strip_prefix("rgb("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner
+            .split([',', ' ', '/'])
+            .filter(|p| !p.is_empty())
+            .collect();
+        if let Some(raw_a) = parts.get(3) {
+            let trimmed = raw_a.trim();
+            if let Some(pct_s) = trimmed.strip_suffix('%')
+                && let Ok(p) = pct_s.parse::<f32>()
+            {
+                return (p.clamp(0.0, 100.0) * 2.55).round() as u8;
+            }
+            if let Ok(a) = trimmed.parse::<f32>() {
+                return (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+    }
+    40
+}
+
+fn parse_box_shadow_into(raw_val: &str, style: &mut ResolvedStyle) {
+    let mut layer_count = 0usize;
+    let mut best_score = 0u32;
+    let mut best_dx: i16 = 0;
+    let mut best_dy: i16 = 0;
+    let mut best_blur: u16 = 0;
+    let mut best_alpha: u8 = 0;
+    let mut best_color: Option<String> = None;
+
+    for part in split_top_level(raw_val, ',') {
+        let trimmed = part.trim();
+        let lc = trimmed.to_ascii_lowercase();
+        if lc.is_empty() || matches!(lc.as_str(), "none" | "initial" | "unset") {
+            continue;
+        }
+        let toks = split_css_ws_top_level(trimmed);
+        let is_inset = toks.iter().any(|t| t.eq_ignore_ascii_case("inset"));
+        if is_inset {
+            continue;
+        }
+        layer_count += 1;
+        let mut nums: Vec<i16> = Vec::new();
+        let mut color_tok: Option<String> = None;
+        for tok in toks {
+            if let Some(px) = parse_shadow_px(&tok) {
+                nums.push(px);
+            } else if color_tok.is_none() {
+                color_tok = Some(tok);
+            }
+        }
+        let dx = nums.first().copied().unwrap_or(0);
+        let dy = nums.get(1).copied().unwrap_or(0);
+        let blur = nums.get(2).copied().unwrap_or(0).max(0) as u16;
+        let alpha = color_tok.as_deref().map_or(36, extract_rgba_alpha_u8);
+        let score = u32::from(blur)
+            + u32::from(dy.unsigned_abs())
+            + u32::from(dx.unsigned_abs())
+            + 1;
+        if score >= best_score {
+            best_score = score;
+            best_dx = dx;
+            best_dy = dy;
+            best_blur = blur;
+            best_alpha = alpha;
+            best_color = color_tok;
+        }
+    }
+
+    if layer_count == 0 {
+        style.shadow_layers = 0;
+        style.has_shadow = false;
+        style.shadow_dx = 0;
+        style.shadow_dy = 0;
+        style.shadow_blur = 0;
+        style.shadow_alpha = 0;
+        style.shadow_color = None;
+    } else {
+        style.shadow_layers = layer_count.min(3) as u8;
+        style.has_shadow = true;
+        style.shadow_dx = best_dx;
+        style.shadow_dy = best_dy;
+        style.shadow_blur = best_blur;
+        style.shadow_alpha = best_alpha;
+        style.shadow_color = best_color;
+    }
+}
+
+fn parse_list_style_type(raw_val: &str) -> Option<ListStyleType> {
+    for tok in raw_val.split_whitespace() {
+        let clean = tok.trim().trim_end_matches("!important").to_ascii_lowercase();
+        match clean.as_str() {
+            "none" => return Some(ListStyleType::None),
+            "disc" => return Some(ListStyleType::Disc),
+            "circle" => return Some(ListStyleType::Circle),
+            "square" => return Some(ListStyleType::Square),
+            "decimal" => return Some(ListStyleType::Decimal),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn node_is_empty(node: &DomNode) -> bool {
+    node.children.iter().all(|ch| match &ch.node_type {
+        NodeType::Element(_) => false,
+        NodeType::Text(t) => t.trim().is_empty(),
+    })
+}
+
 fn resolve_border_radius(style: &ResolvedStyle, w: u32, h: u32) -> u32 {
     if let Some(pct) = style.border_radius_pct {
         let dim = w.min(h);
@@ -826,6 +977,7 @@ struct SiblingInfo {
     id: Option<String>,
     classes: Vec<String>,
     attrs: Vec<(String, String)>,
+    is_empty: bool,
     child_pos: usize,
     sibling_count: usize,
     type_pos: usize,
@@ -876,6 +1028,7 @@ struct NodeContext {
     inherited_letter_spacing: Option<i16>,
     inherited_white_space: Option<String>,
     inherited_word_break: Option<WordBreakMode>,
+    inherited_list_style: Option<ListStyleType>,
     inherited_css_vars: Rc<HashMap<String, String>>,
     /// En yakın `position: relative` / `absolute` kapsayıcının `(x, y, width, height)` alanı
     containing_block: Option<(u32, u32, u32, u32)>,
@@ -980,7 +1133,24 @@ enum PseudoElement {
 struct PseudoFlags {
     hover: bool,
     focus: bool,
+    is_empty: bool,
     pseudo_elem: PseudoElement,
+}
+
+fn is_elem_checked(tag: &str, attrs: &[(String, String)]) -> bool {
+    matches!(tag, "input" | "option")
+        && attrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("checked") || k.eq_ignore_ascii_case("selected"))
+}
+
+fn is_elem_disabled(tag: &str, attrs: &[(String, String)]) -> bool {
+    matches!(tag, "input" | "button" | "select" | "textarea" | "fieldset")
+        && attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("disabled"))
+}
+
+fn is_elem_enabled(tag: &str, attrs: &[(String, String)]) -> bool {
+    matches!(tag, "input" | "button" | "select" | "textarea") && !is_elem_disabled(tag, attrs)
 }
 
 fn split_top_level(s: &str, delim: char) -> Vec<&str> {
@@ -1287,6 +1457,10 @@ fn single_selector_matches_opts(
                 "last-of-type" => {
                     sibling_pos.type_count > 0 && sibling_pos.type_pos == sibling_pos.type_count
                 }
+                "checked" => is_elem_checked(tag, attrs),
+                "disabled" => is_elem_disabled(tag, attrs),
+                "enabled" => is_elem_enabled(tag, attrs),
+                "empty" => flags.is_empty,
                 "before" => flags.pseudo_elem == PseudoElement::Before,
                 "after" => flags.pseudo_elem == PseudoElement::After,
                 p if p.starts_with("nth-child(") && p.ends_with(')') => {
@@ -1421,6 +1595,10 @@ fn selector_part_matches_with_attrs(
                 }
                 a_idx -= 1;
                 let parent = &ancestors[a_idx];
+                let step_flags = PseudoFlags {
+                    is_empty: parent.info.is_empty,
+                    ..anc_flags
+                };
                 if !single_selector_matches_opts(
                     &tokens[t_idx],
                     &parent.info.tag,
@@ -1428,7 +1606,7 @@ fn selector_part_matches_with_attrs(
                     &parent.info.classes,
                     &parent.info.attrs,
                     parent.info.sibling_pos(),
-                    anc_flags,
+                    step_flags,
                 ) {
                     return false;
                 }
@@ -1440,6 +1618,10 @@ fn selector_part_matches_with_attrs(
                 while a_idx > 0 {
                     a_idx -= 1;
                     let anc = &ancestors[a_idx];
+                    let step_flags = PseudoFlags {
+                        is_empty: anc.info.is_empty,
+                        ..anc_flags
+                    };
                     if single_selector_matches_opts(
                         &tokens[t_idx],
                         &anc.info.tag,
@@ -1447,7 +1629,7 @@ fn selector_part_matches_with_attrs(
                         &anc.info.classes,
                         &anc.info.attrs,
                         anc.info.sibling_pos(),
-                        anc_flags,
+                        step_flags,
                     ) {
                         cur_sibs = anc.siblings.as_slice();
                         cur_sib_idx = anc.sibling_idx;
@@ -1465,6 +1647,10 @@ fn selector_part_matches_with_attrs(
                 }
                 cur_sib_idx -= 1;
                 let prev = &cur_sibs[cur_sib_idx];
+                let step_flags = PseudoFlags {
+                    is_empty: prev.is_empty,
+                    ..anc_flags
+                };
                 if !single_selector_matches_opts(
                     &tokens[t_idx],
                     &prev.tag,
@@ -1472,7 +1658,7 @@ fn selector_part_matches_with_attrs(
                     &prev.classes,
                     &prev.attrs,
                     prev.sibling_pos(),
-                    anc_flags,
+                    step_flags,
                 ) {
                     return false;
                 }
@@ -1483,6 +1669,10 @@ fn selector_part_matches_with_attrs(
                 while cur_sib_idx > 0 {
                     cur_sib_idx -= 1;
                     let prev = &cur_sibs[cur_sib_idx];
+                    let step_flags = PseudoFlags {
+                        is_empty: prev.is_empty,
+                        ..anc_flags
+                    };
                     if single_selector_matches_opts(
                         &tokens[t_idx],
                         &prev.tag,
@@ -1490,7 +1680,7 @@ fn selector_part_matches_with_attrs(
                         &prev.classes,
                         &prev.attrs,
                         prev.sibling_pos(),
-                        anc_flags,
+                        step_flags,
                     ) {
                         matched = true;
                         break;
@@ -1647,6 +1837,10 @@ enum CompiledPseudo {
     LastChild,
     FirstOfType,
     LastOfType,
+    Checked,
+    Disabled,
+    Enabled,
+    Empty,
     PseudoElem(PseudoElement),
     NthChild(CompiledNth),
     NthOfType(CompiledNth),
@@ -1682,6 +1876,10 @@ impl CompiledSimple {
                 "last-child" => CompiledPseudo::LastChild,
                 "first-of-type" => CompiledPseudo::FirstOfType,
                 "last-of-type" => CompiledPseudo::LastOfType,
+                "checked" => CompiledPseudo::Checked,
+                "disabled" => CompiledPseudo::Disabled,
+                "enabled" => CompiledPseudo::Enabled,
+                "empty" => CompiledPseudo::Empty,
                 "before" => CompiledPseudo::PseudoElem(PseudoElement::Before),
                 "after" => CompiledPseudo::PseudoElem(PseudoElement::After),
                 p if p.starts_with("nth-child(") && p.ends_with(')') => {
@@ -1764,6 +1962,10 @@ impl CompiledSimple {
                 CompiledPseudo::LastOfType => {
                     sibling_pos.type_count > 0 && sibling_pos.type_pos == sibling_pos.type_count
                 }
+                CompiledPseudo::Checked => is_elem_checked(tag, attrs),
+                CompiledPseudo::Disabled => is_elem_disabled(tag, attrs),
+                CompiledPseudo::Enabled => is_elem_enabled(tag, attrs),
+                CompiledPseudo::Empty => flags.is_empty,
                 CompiledPseudo::PseudoElem(pe) => flags.pseudo_elem == *pe,
                 CompiledPseudo::NthChild(nth) => nth.matches(sibling_pos.child_pos),
                 CompiledPseudo::NthOfType(nth) => nth.matches(sibling_pos.type_pos),
@@ -1812,20 +2014,24 @@ impl CompiledPart {
         if self.pseudo != target_pseudo {
             return false;
         }
+        let subj_empty = siblings.get(elem_idx).is_some_and(|s| s.is_empty);
         let flags = match self.kind {
             MatchKind::Normal => PseudoFlags {
                 hover: false,
                 focus: false,
+                is_empty: subj_empty,
                 pseudo_elem: target_pseudo,
             },
             MatchKind::Hover => PseudoFlags {
                 hover: true,
                 focus: false,
+                is_empty: subj_empty,
                 pseudo_elem: target_pseudo,
             },
             MatchKind::Focus { also_hover } => PseudoFlags {
                 hover: also_hover,
                 focus: true,
+                is_empty: subj_empty,
                 pseudo_elem: target_pseudo,
             },
         };
@@ -1854,13 +2060,17 @@ impl CompiledPart {
                     }
                     a_idx -= 1;
                     let parent = &ancestors[a_idx];
+                    let step_flags = PseudoFlags {
+                        is_empty: parent.info.is_empty,
+                        ..anc_flags
+                    };
                     if !step_sel.matches(
                         &parent.info.tag,
                         parent.info.id.as_deref(),
                         &parent.info.classes,
                         &parent.info.attrs,
                         parent.info.sibling_pos(),
-                        anc_flags,
+                        step_flags,
                     ) {
                         return false;
                     }
@@ -1872,13 +2082,17 @@ impl CompiledPart {
                     while a_idx > 0 {
                         a_idx -= 1;
                         let anc = &ancestors[a_idx];
+                        let step_flags = PseudoFlags {
+                            is_empty: anc.info.is_empty,
+                            ..anc_flags
+                        };
                         if step_sel.matches(
                             &anc.info.tag,
                             anc.info.id.as_deref(),
                             &anc.info.classes,
                             &anc.info.attrs,
                             anc.info.sibling_pos(),
-                            anc_flags,
+                            step_flags,
                         ) {
                             cur_sibs = anc.siblings.as_slice();
                             cur_sib_idx = anc.sibling_idx;
@@ -1896,13 +2110,17 @@ impl CompiledPart {
                     }
                     cur_sib_idx -= 1;
                     let prev = &cur_sibs[cur_sib_idx];
+                    let step_flags = PseudoFlags {
+                        is_empty: prev.is_empty,
+                        ..anc_flags
+                    };
                     if !step_sel.matches(
                         &prev.tag,
                         prev.id.as_deref(),
                         &prev.classes,
                         &prev.attrs,
                         prev.sibling_pos(),
-                        anc_flags,
+                        step_flags,
                     ) {
                         return false;
                     }
@@ -1913,13 +2131,17 @@ impl CompiledPart {
                     while cur_sib_idx > 0 {
                         cur_sib_idx -= 1;
                         let prev = &cur_sibs[cur_sib_idx];
+                        let step_flags = PseudoFlags {
+                            is_empty: prev.is_empty,
+                            ..anc_flags
+                        };
                         if step_sel.matches(
                             &prev.tag,
                             prev.id.as_deref(),
                             &prev.classes,
                             &prev.attrs,
                             prev.sibling_pos(),
-                            anc_flags,
+                            step_flags,
                         ) {
                             matched = true;
                             break;
@@ -3486,15 +3708,12 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             }
         }
         "box-shadow" => {
-            let layers = split_top_level(raw_val, ',')
-                .into_iter()
-                .filter(|part| {
-                    let lc = part.trim().to_ascii_lowercase();
-                    !lc.is_empty() && !matches!(lc.as_str(), "none" | "initial" | "unset")
-                })
-                .count();
-            style.shadow_layers = layers.min(3) as u8;
-            style.has_shadow = style.shadow_layers > 0;
+            parse_box_shadow_into(raw_val, style);
+        }
+        "list-style" | "list-style-type" => {
+            if let Some(lst) = parse_list_style_type(raw_val) {
+                style.list_style_type = Some(lst);
+            }
         }
         "font-weight" => {
             let v = raw_val.trim().to_lowercase();
@@ -4144,6 +4363,7 @@ fn resolve_element_style_pos(
         let mut best_hover: Option<(u16, u16, u16)> = None;
         let mut best_focus: Option<(u16, u16, u16)> = None;
 
+        let subj_empty = siblings.get(elem_idx).is_some_and(|s| s.is_empty);
         for part in split_top_level(&rule.selector, ',')
             .into_iter()
             .map(str::trim)
@@ -4163,6 +4383,7 @@ fn resolve_element_style_pos(
                     PseudoFlags {
                         hover: part.contains(":hover"),
                         focus: true,
+                        is_empty: subj_empty,
                         pseudo_elem: PseudoElement::None,
                     },
                 ) {
@@ -4183,6 +4404,7 @@ fn resolve_element_style_pos(
                     PseudoFlags {
                         hover: true,
                         focus: false,
+                        is_empty: subj_empty,
                         pseudo_elem: PseudoElement::None,
                     },
                 ) {
@@ -4199,7 +4421,10 @@ fn resolve_element_style_pos(
                 siblings,
                 elem_idx,
                 ancestors,
-                PseudoFlags::default(),
+                PseudoFlags {
+                    is_empty: subj_empty,
+                    ..PseudoFlags::default()
+                },
             ) {
                 let spec = selector_part_specificity(part);
                 best_normal = Some(best_normal.map_or(spec, |prev| prev.max(spec)));
@@ -4412,6 +4637,7 @@ fn build_element_list_siblings(elems: &[&DomNode]) -> Rc<Vec<SiblingInfo>> {
             id,
             classes,
             attrs,
+            is_empty: node_is_empty(ch),
             child_pos: out.len() + 1,
             sibling_count: sib_count,
             type_pos: *tp,
@@ -4847,6 +5073,7 @@ pub fn resolve_body_background_for_viewport(
         id: None,
         classes: Vec::new(),
         attrs: Vec::new(),
+        is_empty: false,
         child_pos: 1,
         sibling_count: 1,
         type_pos: 1,
@@ -5942,6 +6169,11 @@ fn layout_node_inner(
                     border_radius: ctrl_style.border_radius.max(5),
                     has_shadow: shadow_layers > 0,
                     shadow_layers,
+                    shadow_dx: if shadow_layers > 0 { ctrl_style.shadow_dx } else { 0 },
+                    shadow_dy: if shadow_layers > 0 { ctrl_style.shadow_dy } else { 0 },
+                    shadow_blur: if shadow_layers > 0 { ctrl_style.shadow_blur } else { 0 },
+                    shadow_alpha: if shadow_layers > 0 { ctrl_style.shadow_alpha } else { 0 },
+                    shadow_color: if shadow_layers > 0 { ctrl_style.shadow_color } else { None },
                     is_bold: is_submit,
                     font_weight: if is_submit { 700 } else { ctrl_style.font_weight.unwrap_or(400) },
                     is_italic: false,
@@ -6063,6 +6295,11 @@ fn layout_node_inner(
                     border_radius: ctrl_style.border_radius.max(6),
                     has_shadow: ctrl_style.shadow_layers > 0,
                     shadow_layers: ctrl_style.shadow_layers,
+                    shadow_dx: ctrl_style.shadow_dx,
+                    shadow_dy: ctrl_style.shadow_dy,
+                    shadow_blur: ctrl_style.shadow_blur,
+                    shadow_alpha: ctrl_style.shadow_alpha,
+                    shadow_color: ctrl_style.shadow_color,
                     is_bold: false,
                     font_weight: ctrl_style.font_weight.unwrap_or(400),
                     is_italic: false,
@@ -6211,6 +6448,7 @@ fn layout_node_inner(
                 id: own.id,
                 classes: own.classes,
                 attrs: own.attrs,
+                is_empty: node_is_empty(node),
                 child_pos: elem_sib_pos.child_pos,
                 sibling_count: elem_sib_pos.sibling_count,
                 type_pos: elem_sib_pos.type_pos,
@@ -6263,6 +6501,14 @@ fn layout_node_inner(
                 own_style.word_break = ctx.inherited_word_break;
             }
             next_ctx.inherited_word_break = own_style.word_break;
+            if own_style.list_style_type.is_none() {
+                own_style.list_style_type = match tag_name.as_str() {
+                    "ol" => Some(ListStyleType::Decimal),
+                    "ul" => Some(ListStyleType::Disc),
+                    _ => ctx.inherited_list_style,
+                };
+            }
+            next_ctx.inherited_list_style = own_style.list_style_type;
             if own_style.text_align != "left" {
                 next_ctx.text_align = Some(own_style.text_align.clone());
             }
@@ -6691,6 +6937,11 @@ fn layout_node_inner(
                         border_radius: own_style.border_radius,
                         has_shadow: own_style.shadow_layers > 0,
                         shadow_layers: own_style.shadow_layers,
+                        shadow_dx: own_style.shadow_dx,
+                        shadow_dy: own_style.shadow_dy,
+                        shadow_blur: own_style.shadow_blur,
+                        shadow_alpha: own_style.shadow_alpha,
+                        shadow_color: own_style.shadow_color.clone(),
                         is_bold: own_style.font_bold.unwrap_or(false),
                         font_weight: own_style.font_weight.unwrap_or(400),
                         is_italic: own_style.font_italic.unwrap_or(false),
@@ -6815,6 +7066,11 @@ fn layout_node_inner(
                         border_radius: own_style.border_radius,
                         has_shadow: own_style.shadow_layers > 0,
                         shadow_layers: own_style.shadow_layers,
+                        shadow_dx: own_style.shadow_dx,
+                        shadow_dy: own_style.shadow_dy,
+                        shadow_blur: own_style.shadow_blur,
+                        shadow_alpha: own_style.shadow_alpha,
+                        shadow_color: own_style.shadow_color.clone(),
                         is_bold: own_style.font_bold.unwrap_or(false),
                         font_weight: own_style.font_weight.unwrap_or(400),
                         is_italic: own_style.font_italic.unwrap_or(false),
@@ -7141,6 +7397,11 @@ fn layout_node_inner(
                         border_radius: own_style.border_radius,
                         has_shadow: own_style.shadow_layers > 0,
                         shadow_layers: own_style.shadow_layers,
+                        shadow_dx: own_style.shadow_dx,
+                        shadow_dy: own_style.shadow_dy,
+                        shadow_blur: own_style.shadow_blur,
+                        shadow_alpha: own_style.shadow_alpha,
+                        shadow_color: own_style.shadow_color.clone(),
                         is_bold: own_style.font_bold.unwrap_or(false),
                         font_weight: own_style.font_weight.unwrap_or(400),
                         is_italic: own_style.font_italic.unwrap_or(false),
@@ -7677,6 +7938,11 @@ fn layout_node_inner(
                     border_radius: own_style.border_radius,
                     has_shadow: own_style.shadow_layers > 0,
                     shadow_layers: own_style.shadow_layers,
+                    shadow_dx: own_style.shadow_dx,
+                    shadow_dy: own_style.shadow_dy,
+                    shadow_blur: own_style.shadow_blur,
+                    shadow_alpha: own_style.shadow_alpha,
+                    shadow_color: own_style.shadow_color.clone(),
                     is_bold: own_style.font_bold.unwrap_or(false),
                     font_weight: own_style.font_weight.unwrap_or(400),
                     is_italic: own_style.font_italic.unwrap_or(false),
@@ -8226,6 +8492,11 @@ fn layout_node_inner(
                         border_radius: resolve_border_radius(&style, clamped_w, line_height),
                         has_shadow: style.has_shadow,
                         shadow_layers: style.shadow_layers,
+                        shadow_dx: style.shadow_dx,
+                        shadow_dy: style.shadow_dy,
+                        shadow_blur: style.shadow_blur,
+                        shadow_alpha: style.shadow_alpha,
+                        shadow_color: style.shadow_color.clone(),
                         is_bold: text_is_bold,
                         font_weight: text_font_weight,
                         is_italic: text_is_italic,
@@ -8355,6 +8626,11 @@ fn layout_node_inner(
                         border_radius: resolve_border_radius(&style, item_w, line_height),
                         has_shadow: style.has_shadow,
                         shadow_layers: style.shadow_layers,
+                        shadow_dx: style.shadow_dx,
+                        shadow_dy: style.shadow_dy,
+                        shadow_blur: style.shadow_blur,
+                        shadow_alpha: style.shadow_alpha,
+                        shadow_color: style.shadow_color.clone(),
                         is_bold: text_is_bold,
                         font_weight: text_font_weight,
                         is_italic: text_is_italic,
@@ -8390,7 +8666,18 @@ fn layout_node_inner(
                 *last_inline_height = 0;
             }
 
-            let is_list_item = current_tag == "li";
+            let list_marker = if current_tag == "li" {
+                match style.list_style_type.unwrap_or(ListStyleType::Disc) {
+                    ListStyleType::None => None,
+                    ListStyleType::Disc => Some("• ".to_string()),
+                    ListStyleType::Circle => Some("◦ ".to_string()),
+                    ListStyleType::Square => Some("▪ ".to_string()),
+                    ListStyleType::Decimal => Some(format!("{}. ", ctx.current_type_pos.max(1))),
+                }
+            } else {
+                None
+            };
+            let is_list_item = list_marker.is_some();
             let x = if is_list_item { base_x + 16 } else { base_x };
             let width = if is_list_item {
                 avail_width.saturating_sub(16).max(60)
@@ -8398,10 +8685,9 @@ fn layout_node_inner(
                 avail_width
             };
 
-            let formatted_text = if is_list_item {
-                format!("• {text}")
-            } else {
-                text.clone()
+            let formatted_text = match list_marker {
+                Some(prefix) => format!("{prefix}{text}"),
+                None => text.clone(),
             };
 
             let is_ellipsis =
@@ -8483,6 +8769,11 @@ fn layout_node_inner(
                     border_radius: resolve_border_radius(&style, width, total_frame_h),
                     has_shadow: style.has_shadow,
                     shadow_layers: style.shadow_layers,
+                    shadow_dx: style.shadow_dx,
+                    shadow_dy: style.shadow_dy,
+                    shadow_blur: style.shadow_blur,
+                    shadow_alpha: style.shadow_alpha,
+                    shadow_color: style.shadow_color.clone(),
                     is_bold: text_is_bold,
                     font_weight: text_font_weight,
                     is_italic: text_is_italic,
@@ -8571,6 +8862,11 @@ fn layout_node_inner(
                     },
                     has_shadow: if has_own_frame { false } else { style.has_shadow },
                     shadow_layers: if has_own_frame { 0 } else { style.shadow_layers },
+                    shadow_dx: if has_own_frame { 0 } else { style.shadow_dx },
+                    shadow_dy: if has_own_frame { 0 } else { style.shadow_dy },
+                    shadow_blur: if has_own_frame { 0 } else { style.shadow_blur },
+                    shadow_alpha: if has_own_frame { 0 } else { style.shadow_alpha },
+                    shadow_color: if has_own_frame { None } else { style.shadow_color.clone() },
                     is_bold: text_is_bold,
                     font_weight: text_font_weight,
                     is_italic: text_is_italic,
@@ -9194,6 +9490,7 @@ fn layout_table_element(
                 id: sec_own.id,
                 classes: sec_own.classes,
                 attrs: sec_own.attrs,
+                is_empty: false,
                 child_pos: 1,
                 sibling_count: 1,
                 type_pos: 1,
@@ -9234,6 +9531,7 @@ fn layout_table_element(
             id: tr_own.id.clone(),
             classes: tr_own.classes.clone(),
             attrs: tr_own.attrs.clone(),
+            is_empty: false,
             child_pos: tr_pos.child_pos,
             sibling_count: tr_pos.sibling_count,
             type_pos: tr_pos.type_pos,
@@ -9333,6 +9631,7 @@ fn layout_table_element(
                 id: cell_own.id.clone(),
                 classes: cell_own.classes.clone(),
                 attrs: cell_own.attrs.clone(),
+                is_empty: node_is_empty(cell),
                 child_pos: cell_pos.child_pos,
                 sibling_count: cell_pos.sibling_count,
                 type_pos: cell_pos.type_pos,
@@ -9385,6 +9684,11 @@ fn layout_table_element(
                     border_radius: cell_style.border_radius,
                     has_shadow: cell_style.has_shadow,
                     shadow_layers: cell_style.shadow_layers,
+                    shadow_dx: cell_style.shadow_dx,
+                    shadow_dy: cell_style.shadow_dy,
+                    shadow_blur: cell_style.shadow_blur,
+                    shadow_alpha: cell_style.shadow_alpha,
+                    shadow_color: cell_style.shadow_color.clone(),
                     is_bold: cell_tag == "th" || cell_style.font_bold.unwrap_or(false),
                     font_weight: cell_style
                         .font_weight
@@ -11098,5 +11402,74 @@ mod tests {
             orta_frame.y,
             orta_frame.height
         );
+    }
+
+    #[test]
+    fn test_v055_list_style_pseudo_classes_ve_box_shadow() {
+        let css = concat!(
+            "ul.nav { list-style: none; }",
+            "ol.adimlar { list-style-type: decimal; }",
+            "ul.kare li { list-style-type: square; }",
+            "input:checked + label { color: #16a34a; }",
+            "input:checked ~ .panel { background-color: #dbeafe; }",
+            "button:disabled { color: #94a3b8; }",
+            "button:enabled { color: #1d4ed8; }",
+            ".rozet:empty { background-color: #ef4444; width: 20px; height: 20px; }",
+            ".golgeli { background-color: #ffffff; box-shadow: 2px 6px 14px rgba(37, 99, 235, 0.25); }"
+        );
+        let html = concat!(
+            "<html><body>",
+            "<ul class=\"nav\"><li>AnaSayfa</li><li>Hakkimizda</li></ul>",
+            "<ol><li>Birinci</li><li>Ikinci</li></ol>",
+            "<ul class=\"kare\"><li>KareOge</li></ul>",
+            "<form>",
+            "<input type=\"checkbox\" name=\"k\" value=\"1\" checked>",
+            "<label>SeciliEtiket</label>",
+            "<div class=\"panel\"><p>AcilanPanel</p></div>",
+            "<button type=\"button\" disabled>PasifButon</button>",
+            "<button type=\"button\">EtkinButon</button>",
+            "</form>",
+            "<div class=\"rozet\"></div>",
+            "<div class=\"golgeli\"><p>GolgeliKart</p></div>",
+            "</body></html>"
+        );
+        let dom = anka_html::parse_html(html);
+        let rules = anka_css::parse_css(css);
+        let boxes = compute_layout(&dom, &rules, 800);
+
+        // 1. list-style: none madde imi koymaz; <ol> numaralandirir; square kare koyar:
+        assert!(boxes.iter().any(|b| b.text == "AnaSayfa"));
+        assert!(!boxes.iter().any(|b| b.text.contains("• AnaSayfa")));
+        assert!(boxes.iter().any(|b| b.text == "1. Birinci"));
+        assert!(boxes.iter().any(|b| b.text == "2. Ikinci"));
+        assert!(boxes.iter().any(|b| b.text == "▪ KareOge"));
+
+        // 2. :checked +/~, :disabled, :enabled, :empty:
+        let secili = boxes.iter().find(|b| b.text == "SeciliEtiket").unwrap();
+        assert_eq!(secili.color, "#16a34a");
+        assert!(
+            boxes
+                .iter()
+                .any(|b| b.tag == "div" && b.bg_color.as_deref() == Some("#dbeafe"))
+        );
+        let pasif = boxes.iter().find(|b| b.text == "PasifButon").unwrap();
+        assert_eq!(pasif.color, "#94a3b8");
+        let etkin = boxes.iter().find(|b| b.text == "EtkinButon").unwrap();
+        assert_eq!(etkin.color, "#1d4ed8");
+        assert!(
+            boxes
+                .iter()
+                .any(|b| b.tag == "div" && b.bg_color.as_deref() == Some("#ef4444"))
+        );
+
+        // 3. box-shadow ofset, blur ve alpha cozulmesi:
+        let golgeli = boxes
+            .iter()
+            .find(|b| b.tag == "div" && b.has_shadow && b.shadow_blur == 14)
+            .expect("box-shadow blur=14 bulunmali");
+        assert_eq!(golgeli.shadow_dx, 2);
+        assert_eq!(golgeli.shadow_dy, 6);
+        assert!(golgeli.shadow_alpha >= 60);
+        assert!(golgeli.shadow_color.is_some());
     }
 }

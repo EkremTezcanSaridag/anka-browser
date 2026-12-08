@@ -143,6 +143,11 @@ const ID_BTN_SITEINFO_SETTINGS: usize = 126;
 const ID_BTN_SITEINFO_CLOSE: usize = 127;
 const ID_BTN_READER: usize = 128;
 const ID_BTN_SITEINFO_SHIELD: usize = 129;
+const ID_TAB_SEARCH_EDIT: usize = 130;
+const ID_BTN_TAB_SEARCH_PREV: usize = 131;
+const ID_BTN_TAB_SEARCH_NEXT: usize = 132;
+const ID_BTN_TAB_SEARCH_GO: usize = 133;
+const ID_BTN_TAB_SEARCH_CLOSE: usize = 134;
 const ID_BTN_TAB_BASE: usize = 200;
 const ID_BTN_TAB_CLOSE_BASE: usize = 220;
 const ID_BTN_SUGGEST_BASE: usize = 240;
@@ -170,10 +175,12 @@ const ID_TAB_CTX_PIN: usize = 316;
 const ID_CTX_NEW_INCOGNITO_TAB: usize = 317;
 const ID_CTX_COPY_LINK: usize = 318;
 const ID_CTX_COPY_IMG: usize = 319;
-const ID_CTX_TOGGLE_BOOKMARKS_BAR: usize = 320;
 const ID_CTX_COPY_TEXT: usize = 320;
 const ID_CTX_READER: usize = 321;
 const ID_CTX_IMPORT_BOOKMARKS: usize = 322;
+const ID_CTX_TOGGLE_BOOKMARKS_BAR: usize = 323;
+const ID_CTX_OPEN_IMAGE_NEW_TAB: usize = 324;
+const ID_CTX_TAB_SEARCH: usize = 325;
 const ID_SELECT_OPT_BASE: usize = 400;
 
 const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
@@ -187,6 +194,7 @@ const BOOKMARKS_BAR_HEIGHT: i32 = 28;
 const SITE_INFO_BAR_HEIGHT: i32 = 30;
 const SUGGEST_BAR_HEIGHT: i32 = 30;
 const FIND_BAR_HEIGHT: i32 = 34;
+const TAB_SEARCH_BAR_HEIGHT: i32 = 34;
 const DL_TOAST_HEIGHT: i32 = 32;
 const STATUS_HEIGHT: i32 = 26;
 
@@ -609,6 +617,16 @@ struct PencereDurumu {
     btn_find_next: usize,
     find_info_label: usize,
     btn_find_close: usize,
+    tab_search_open: bool,
+    tab_search_query: String,
+    tab_search_selected: usize,
+    tab_search_label: usize,
+    tab_search_edit: usize,
+    btn_tab_search_prev: usize,
+    btn_tab_search_next: usize,
+    btn_tab_search_go: usize,
+    tab_search_info_label: usize,
+    btn_tab_search_close: usize,
     btn_dl_toast: usize,
     btn_dl_dismiss: usize,
     btn_siteinfo_text: usize,
@@ -696,6 +714,9 @@ fn top_canvas_offset(st: &PencereDurumu) -> i32 {
     }
     if st.state.is_find_open() {
         top += FIND_BAR_HEIGHT;
+    }
+    if st.tab_search_open {
+        top += TAB_SEARCH_BAR_HEIGHT;
     }
     if st.state.download_notice().is_some() {
         top += DL_TOAST_HEIGHT;
@@ -911,6 +932,71 @@ unsafe fn win32_relayout_bars(hwnd: HWND, st: &PencereDurumu) {
         }
     }
 
+    let ts_show = if st.tab_search_open { 5 } else { 0 };
+    if st.tab_search_open {
+        let ts_edit_w = (width - 134 - 394).max(110);
+        unsafe {
+            MoveWindow(st.tab_search_label as HWND, 8, cur_y + 6, 122, 22, 1);
+            MoveWindow(st.tab_search_edit as HWND, 134, cur_y + 3, ts_edit_w, 26, 1);
+            MoveWindow(
+                st.btn_tab_search_prev as HWND,
+                134 + ts_edit_w + 6,
+                cur_y + 3,
+                40,
+                26,
+                1,
+            );
+            MoveWindow(
+                st.btn_tab_search_next as HWND,
+                134 + ts_edit_w + 50,
+                cur_y + 3,
+                40,
+                26,
+                1,
+            );
+            MoveWindow(
+                st.btn_tab_search_go as HWND,
+                134 + ts_edit_w + 94,
+                cur_y + 3,
+                56,
+                26,
+                1,
+            );
+            MoveWindow(
+                st.tab_search_info_label as HWND,
+                134 + ts_edit_w + 156,
+                cur_y + 6,
+                174,
+                22,
+                1,
+            );
+            MoveWindow(
+                st.btn_tab_search_close as HWND,
+                134 + ts_edit_w + 334,
+                cur_y + 3,
+                56,
+                26,
+                1,
+            );
+        }
+        cur_y += TAB_SEARCH_BAR_HEIGHT;
+    }
+    for &ptr in &[
+        st.tab_search_label,
+        st.tab_search_edit,
+        st.btn_tab_search_prev,
+        st.btn_tab_search_next,
+        st.btn_tab_search_go,
+        st.tab_search_info_label,
+        st.btn_tab_search_close,
+    ] {
+        if ptr != 0 {
+            unsafe {
+                ShowWindow(ptr as HWND, ts_show);
+            }
+        }
+    }
+
     if let Some(notice) = st.state.download_notice() {
         let msg = format!("{}  |  Indirilenleri Gor", notice);
         let wide_msg = to_wide(&msg);
@@ -960,6 +1046,37 @@ fn scale_px(val: i32, zoom_percent: u32) -> i32 {
 
 fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+fn win32_truncate_tab_label(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            out.push_str("...");
+            return out;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn win32_format_tab_search_status(st: &PencereDurumu) -> String {
+    let hits = st.state.search_open_tabs(&st.tab_search_query);
+    if hits.is_empty() {
+        return "0 eslesme".to_string();
+    }
+    let sel = st.tab_search_selected % hits.len();
+    let hit = &hits[sel];
+    let title = win32_truncate_tab_label(&hit.title, 20);
+    let badge = if hit.is_active { "*" } else { "" };
+    format!(
+        "[{}/{}] #{}{}: {}",
+        sel + 1,
+        hits.len(),
+        hit.index + 1,
+        badge,
+        title
+    )
 }
 
 fn pencereyi_yenile(hwnd: HWND, st: &mut PencereDurumu) {
@@ -1039,6 +1156,21 @@ fn pencereyi_yenile(hwnd: HWND, st: &mut PencereDurumu) {
                 SetWindowTextW(edit_hwnd, wide_q.as_ptr());
             }
         }
+        if st.tab_search_info_label != 0 {
+            let wide_ts = to_wide(&win32_format_tab_search_status(st));
+            SetWindowTextW(st.tab_search_info_label as HWND, wide_ts.as_ptr());
+            InvalidateRect(st.tab_search_info_label as HWND, null(), 1);
+        }
+        if st.tab_search_edit != 0 {
+            InvalidateRect(st.tab_search_edit as HWND, null(), 1);
+        }
+        if st.tab_search_edit != 0 && st.tab_search_open {
+            let edit_hwnd = st.tab_search_edit as HWND;
+            if read_window_text(edit_hwnd) != st.tab_search_query {
+                let wide_q = to_wide(&st.tab_search_query);
+                SetWindowTextW(edit_hwnd, wide_q.as_ptr());
+            }
+        }
         win32_relayout_bars(hwnd, st);
         let mut cur_x = 8i32;
         let show_close_x = st.state.tabs.len() > 1;
@@ -1106,6 +1238,20 @@ fn win32_execute_menu_cmd(
                     st.state.new_tab_async(&url);
                 } else {
                     let _ = st.state.start_navigate_async(&url, None, true);
+                }
+                pencereyi_yenile(hwnd, st);
+            }
+        }
+        ID_CTX_OPEN_IMAGE_NEW_TAB => {
+            if let Some(raw_url) = img_opt
+                && let Ok(mut guard) = DURUM.lock()
+                && let Some(st) = guard.as_mut()
+            {
+                let resolved = st.state.resolve_target_url(&raw_url).unwrap_or(raw_url);
+                if st.state.tabs.len() < MAX_TAB_SLOTS {
+                    st.state.new_tab_async(&resolved);
+                } else {
+                    let _ = st.state.start_navigate_async(&resolved, None, true);
                 }
                 pencereyi_yenile(hwnd, st);
             }
@@ -1199,6 +1345,26 @@ fn win32_execute_menu_cmd(
             {
                 st.state.toggle_bookmarks_bar();
                 pencereyi_yenile(hwnd, st);
+            }
+        }
+        ID_CTX_TAB_SEARCH => {
+            let focus_edit = if let Ok(mut guard) = DURUM.lock()
+                && let Some(st) = guard.as_mut()
+            {
+                st.tab_search_open = true;
+                st.tab_search_query.clear();
+                st.tab_search_selected = 0;
+                pencereyi_yenile(hwnd, st);
+                Some(st.tab_search_edit as HWND)
+            } else {
+                None
+            };
+            if let Some(edit_hwnd) = focus_edit
+                && !edit_hwnd.is_null()
+            {
+                unsafe {
+                    SetFocus(edit_hwnd);
+                }
             }
         }
         _ => {}
@@ -1961,6 +2127,119 @@ unsafe extern "system" fn wnd_proc(
                 );
                 SendMessageW(btn_find_close, WM_SETFONT, ui_font as WPARAM, 1);
 
+                // 3b. SATIR: Hızlı Sekme Arama Çubuğu (`Ctrl+Shift+A`, varsayılan gizli)
+                let tab_search_label = CreateWindowExW(
+                    0,
+                    to_wide("STATIC").as_ptr(),
+                    to_wide("Sekme Ara (Ctrl+Shift+A):").as_ptr(),
+                    WS_CHILD,
+                    8,
+                    TOOLBAR_HEIGHT + 6,
+                    122,
+                    22,
+                    hwnd,
+                    null_mut(),
+                    hinst,
+                    null_mut(),
+                );
+                SendMessageW(tab_search_label, WM_SETFONT, ui_font as WPARAM, 1);
+
+                let tab_search_edit = CreateWindowExW(
+                    0,
+                    to_wide("EDIT").as_ptr(),
+                    to_wide("").as_ptr(),
+                    WS_CHILD | WS_BORDER | ES_AUTOHSCROLL,
+                    134,
+                    TOOLBAR_HEIGHT + 3,
+                    380,
+                    26,
+                    hwnd,
+                    ID_TAB_SEARCH_EDIT as HMENU,
+                    hinst,
+                    null_mut(),
+                );
+                SendMessageW(tab_search_edit, WM_SETFONT, ui_font as WPARAM, 1);
+
+                let btn_tab_search_prev = CreateWindowExW(
+                    0,
+                    to_wide("BUTTON").as_ptr(),
+                    to_wide("<").as_ptr(),
+                    WS_CHILD | BS_PUSHBUTTON,
+                    520,
+                    TOOLBAR_HEIGHT + 3,
+                    40,
+                    26,
+                    hwnd,
+                    ID_BTN_TAB_SEARCH_PREV as HMENU,
+                    hinst,
+                    null_mut(),
+                );
+                SendMessageW(btn_tab_search_prev, WM_SETFONT, ui_font as WPARAM, 1);
+
+                let btn_tab_search_next = CreateWindowExW(
+                    0,
+                    to_wide("BUTTON").as_ptr(),
+                    to_wide(">").as_ptr(),
+                    WS_CHILD | BS_PUSHBUTTON,
+                    564,
+                    TOOLBAR_HEIGHT + 3,
+                    40,
+                    26,
+                    hwnd,
+                    ID_BTN_TAB_SEARCH_NEXT as HMENU,
+                    hinst,
+                    null_mut(),
+                );
+                SendMessageW(btn_tab_search_next, WM_SETFONT, ui_font as WPARAM, 1);
+
+                let btn_tab_search_go = CreateWindowExW(
+                    0,
+                    to_wide("BUTTON").as_ptr(),
+                    to_wide("Gec").as_ptr(),
+                    WS_CHILD | BS_PUSHBUTTON,
+                    608,
+                    TOOLBAR_HEIGHT + 3,
+                    56,
+                    26,
+                    hwnd,
+                    ID_BTN_TAB_SEARCH_GO as HMENU,
+                    hinst,
+                    null_mut(),
+                );
+                SendMessageW(btn_tab_search_go, WM_SETFONT, ui_font as WPARAM, 1);
+
+                let tab_search_info_label = CreateWindowExW(
+                    0,
+                    to_wide("STATIC").as_ptr(),
+                    to_wide("").as_ptr(),
+                    WS_CHILD,
+                    670,
+                    TOOLBAR_HEIGHT + 6,
+                    174,
+                    22,
+                    hwnd,
+                    null_mut(),
+                    hinst,
+                    null_mut(),
+                );
+                SendMessageW(tab_search_info_label, WM_SETFONT, ui_font as WPARAM, 1);
+
+                let btn_tab_search_close = CreateWindowExW(
+                    0,
+                    to_wide("BUTTON").as_ptr(),
+                    to_wide("Kapat").as_ptr(),
+                    WS_CHILD | BS_PUSHBUTTON,
+                    848,
+                    TOOLBAR_HEIGHT + 3,
+                    56,
+                    26,
+                    hwnd,
+                    ID_BTN_TAB_SEARCH_CLOSE as HMENU,
+                    hinst,
+                    null_mut(),
+                );
+                SendMessageW(btn_tab_search_close, WM_SETFONT, ui_font as WPARAM, 1);
+
                 let btn_zoom_out = CreateWindowExW(
                     0,
                     to_wide("BUTTON").as_ptr(),
@@ -2186,6 +2465,13 @@ unsafe extern "system" fn wnd_proc(
                     st.btn_find_next = btn_find_next as usize;
                     st.find_info_label = find_info_label as usize;
                     st.btn_find_close = btn_find_close as usize;
+                    st.tab_search_label = tab_search_label as usize;
+                    st.tab_search_edit = tab_search_edit as usize;
+                    st.btn_tab_search_prev = btn_tab_search_prev as usize;
+                    st.btn_tab_search_next = btn_tab_search_next as usize;
+                    st.btn_tab_search_go = btn_tab_search_go as usize;
+                    st.tab_search_info_label = tab_search_info_label as usize;
+                    st.btn_tab_search_close = btn_tab_search_close as usize;
                     st.btn_dl_toast = btn_dl_toast as usize;
                     st.btn_dl_dismiss = btn_dl_dismiss as usize;
                     st.btn_siteinfo_text = btn_siteinfo_text as usize;
@@ -2331,6 +2617,7 @@ unsafe extern "system" fn wnd_proc(
                         AppendMenuW(menu, MF_STRING, ID_CTX_NEW_INCOGNITO_TAB, to_wide("Yeni Gizli Sekme (Ctrl+Shift+N)").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_READER, to_wide("Okuma Modu (F9)").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_TOGGLE_BOOKMARKS_BAR, to_wide("Yer Imleri Cubugu (Ctrl+Shift+B)").as_ptr());
+                        AppendMenuW(menu, MF_STRING, ID_CTX_TAB_SEARCH, to_wide("Sekmelerde Ara (Ctrl+Shift+A)").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_BTN_BOOKMARKS_PAGE, to_wide("Yer Imlerim").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_IMPORT_BOOKMARKS, to_wide("Yer Imi HTML Ice Aktar...").as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_HISTORY, to_wide("Gecmis (Ctrl+H)").as_ptr());
@@ -2447,6 +2734,74 @@ unsafe extern "system" fn wnd_proc(
                         && let Some(st) = guard.as_mut()
                     {
                         st.state.close_find();
+                        pencereyi_yenile(hwnd, st);
+                        unsafe {
+                            SetFocus(hwnd);
+                        }
+                    }
+                }
+                ID_TAB_SEARCH_EDIT if ((wparam >> 16) & 0xFFFF) == EN_CHANGE => {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                        && st.tab_search_edit != 0
+                    {
+                        st.tab_search_query = read_window_text(st.tab_search_edit as HWND);
+                        st.tab_search_selected = 0;
+                        if st.tab_search_info_label != 0 {
+                            let ts_w = to_wide(&win32_format_tab_search_status(st));
+                            unsafe {
+                                SetWindowTextW(st.tab_search_info_label as HWND, ts_w.as_ptr());
+                            }
+                        }
+                    }
+                }
+                ID_BTN_TAB_SEARCH_PREV | ID_BTN_TAB_SEARCH_NEXT => {
+                    let prev = ctl_id == ID_BTN_TAB_SEARCH_PREV;
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        let count = st.state.search_open_tabs(&st.tab_search_query).len();
+                        if count > 0 {
+                            let cur = st.tab_search_selected % count;
+                            st.tab_search_selected = if prev {
+                                (cur + count - 1) % count
+                            } else {
+                                (cur + 1) % count
+                            };
+                        }
+                        if st.tab_search_info_label != 0 {
+                            let ts_w = to_wide(&win32_format_tab_search_status(st));
+                            unsafe {
+                                SetWindowTextW(st.tab_search_info_label as HWND, ts_w.as_ptr());
+                            }
+                        }
+                    }
+                }
+                ID_BTN_TAB_SEARCH_GO => {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        let hits = st.state.search_open_tabs(&st.tab_search_query);
+                        if !hits.is_empty() {
+                            let sel = st.tab_search_selected % hits.len();
+                            let _ = st.state.switch_tab(hits[sel].index);
+                        }
+                        st.tab_search_open = false;
+                        st.tab_search_query.clear();
+                        st.tab_search_selected = 0;
+                        pencereyi_yenile(hwnd, st);
+                        unsafe {
+                            SetFocus(hwnd);
+                        }
+                    }
+                }
+                ID_BTN_TAB_SEARCH_CLOSE => {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        st.tab_search_open = false;
+                        st.tab_search_query.clear();
+                        st.tab_search_selected = 0;
                         pencereyi_yenile(hwnd, st);
                         unsafe {
                             SetFocus(hwnd);
@@ -2958,8 +3313,10 @@ unsafe extern "system" fn wnd_proc(
                         AppendMenuW(menu, MF_STRING, ID_CTX_COPY_LINK, lbl_copy_l.as_ptr());
                     }
                     if img_opt.is_some() {
+                        let lbl_open_i = to_wide("Resmi Yeni Sekmede Ac");
                         let lbl_img = to_wide("Resmi Indir");
                         let lbl_copy_i = to_wide("Resim Adresini Kopyala");
+                        AppendMenuW(menu, MF_STRING, ID_CTX_OPEN_IMAGE_NEW_TAB, lbl_open_i.as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_DL_IMG, lbl_img.as_ptr());
                         AppendMenuW(menu, MF_STRING, ID_CTX_COPY_IMG, lbl_copy_i.as_ptr());
                     }
@@ -3512,18 +3869,45 @@ unsafe extern "system" fn wnd_proc(
                                 0
                             };
 
-                            // 0. Kutunun CSS `box-shadow` golgesi varsa (tek veya cok katmanli) arka plandan once ciz!
+                            // 0. Kutunun CSS `box-shadow` golgesi varsa (ofset, blur ve renge gore) arka plandan once ciz!
                             if komut.has_shadow {
-                                if komut.shadow_layers >= 2 {
-                                    let sh2_dx = scale_px(6, zoom).max(2);
-                                    let sh2_dy = scale_px(7, zoom).max(2);
+                                let sc = komut.shadow_color.unwrap_or(anka_paint::RgbColor {
+                                    r: 15,
+                                    g: 23,
+                                    b: 42,
+                                });
+                                let alpha_w = if komut.shadow_alpha > 0 {
+                                    f32::from(komut.shadow_alpha) / 255.0
+                                } else {
+                                    0.18
+                                };
+                                let blend = |t: f32| -> u32 {
+                                    let w = (alpha_w * t).clamp(0.05, 0.75);
+                                    let rr = (f32::from(sc.r) * w + 245.0 * (1.0 - w)).round() as u8;
+                                    let gg = (f32::from(sc.g) * w + 247.0 * (1.0 - w)).round() as u8;
+                                    let bb = (f32::from(sc.b) * w + 250.0 * (1.0 - w)).round() as u8;
+                                    rgb(rr, gg, bb)
+                                };
+                                let base_dx = if komut.shadow_dx != 0 || komut.shadow_dy != 0 || komut.shadow_blur != 0 {
+                                    scale_px(i32::from(komut.shadow_dx), zoom)
+                                } else {
+                                    scale_px(3, zoom).max(1)
+                                };
+                                let base_dy = if komut.shadow_dx != 0 || komut.shadow_dy != 0 || komut.shadow_blur != 0 {
+                                    scale_px(i32::from(komut.shadow_dy), zoom)
+                                } else {
+                                    scale_px(4, zoom).max(1)
+                                };
+                                let blur_pad = scale_px(i32::from(komut.shadow_blur) / 4, zoom);
+                                if komut.shadow_layers >= 2 || blur_pad > 0 {
+                                    let halo = blur_pad.max(scale_px(3, zoom));
                                     let sh2_rect = RECT {
-                                        left: box_rect.left + sh2_dx,
-                                        top: box_rect.top + sh2_dy,
-                                        right: box_rect.right + sh2_dx,
-                                        bottom: box_rect.bottom + sh2_dy,
+                                        left: box_rect.left + base_dx - halo / 2,
+                                        top: box_rect.top + base_dy - halo / 2,
+                                        right: box_rect.right + base_dx + halo,
+                                        bottom: box_rect.bottom + base_dy + halo,
                                     };
-                                    let sh2_brush = CreateSolidBrush(rgb(226, 232, 240));
+                                    let sh2_brush = CreateSolidBrush(blend(0.55));
                                     if rad_dia > 0 {
                                         let old_b = SelectObject(hdc, sh2_brush as HGDIOBJ);
                                         let old_p = SelectObject(hdc, GetStockObject(NULL_PEN));
@@ -3543,15 +3927,13 @@ unsafe extern "system" fn wnd_proc(
                                     }
                                     DeleteObject(sh2_brush as HGDIOBJ);
                                 }
-                                let sh_dx = scale_px(3, zoom).max(1);
-                                let sh_dy = scale_px(4, zoom).max(1);
                                 let shadow_rect = RECT {
-                                    left: box_rect.left + sh_dx,
-                                    top: box_rect.top + sh_dy,
-                                    right: box_rect.right + sh_dx,
-                                    bottom: box_rect.bottom + sh_dy,
+                                    left: box_rect.left + base_dx,
+                                    top: box_rect.top + base_dy,
+                                    right: box_rect.right + base_dx,
+                                    bottom: box_rect.bottom + base_dy,
                                 };
-                                let shadow_brush = CreateSolidBrush(rgb(203, 213, 225));
+                                let shadow_brush = CreateSolidBrush(blend(1.0));
                                 if rad_dia > 0 {
                                     let old_b = SelectObject(hdc, shadow_brush as HGDIOBJ);
                                     let old_p = SelectObject(hdc, GetStockObject(NULL_PEN));
@@ -4389,6 +4771,16 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
             btn_find_next: 0,
             find_info_label: 0,
             btn_find_close: 0,
+            tab_search_open: false,
+            tab_search_query: String::new(),
+            tab_search_selected: 0,
+            tab_search_label: 0,
+            tab_search_edit: 0,
+            btn_tab_search_prev: 0,
+            btn_tab_search_next: 0,
+            btn_tab_search_go: 0,
+            tab_search_info_label: 0,
+            btn_tab_search_close: 0,
             btn_dl_toast: 0,
             btn_dl_dismiss: 0,
             btn_siteinfo_text: 0,
@@ -4463,7 +4855,15 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
             if msg.message == WM_KEYDOWN {
                 let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
                 let shift = (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
-                let (input_focused, nav_focused, find_open, find_edit_hwnd, url_edit_hwnd) = DURUM
+                let (
+                    input_focused,
+                    nav_focused,
+                    find_open,
+                    find_edit_hwnd,
+                    tab_search_open,
+                    tab_search_edit_hwnd,
+                    url_edit_hwnd,
+                ) = DURUM
                     .lock()
                     .ok()
                     .and_then(|g| {
@@ -4473,11 +4873,13 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                                 s.state.focused_nav_cmd().is_some(),
                                 s.state.is_find_open(),
                                 s.find_edit as HWND,
+                                s.tab_search_open,
+                                s.tab_search_edit as HWND,
                                 s.url_edit as HWND,
                             )
                         })
                     })
-                    .unwrap_or((false, false, false, null_mut(), null_mut()));
+                    .unwrap_or((false, false, false, null_mut(), false, null_mut(), null_mut()));
 
                 if msg.hwnd == url_edit_hwnd && msg.wParam == VK_RETURN {
                     SendMessageW(hwnd, WM_COMMAND, ID_BTN_GO, 0);
@@ -4494,8 +4896,10 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                     }
                 } else if input_focused
                     && ctrl
+                    && !shift
                     && msg.hwnd != url_edit_hwnd
                     && msg.hwnd != find_edit_hwnd
+                    && msg.hwnd != tab_search_edit_hwnd
                     && matches!(
                         msg.wParam,
                         w if w == b'A' as usize
@@ -4539,6 +4943,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                 } else if !ctrl
                     && msg.hwnd != url_edit_hwnd
                     && msg.hwnd != find_edit_hwnd
+                    && msg.hwnd != tab_search_edit_hwnd
                     && msg.wParam == VK_TAB
                 {
                     let mut rc = RECT {
@@ -4564,6 +4969,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                 } else if (input_focused || nav_focused)
                     && msg.hwnd != url_edit_hwnd
                     && msg.hwnd != find_edit_hwnd
+                    && msg.hwnd != tab_search_edit_hwnd
                     && msg.wParam == VK_ESCAPE
                 {
                     if let Ok(mut guard) = DURUM.lock()
@@ -4578,6 +4984,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                     && !ctrl
                     && msg.hwnd != url_edit_hwnd
                     && msg.hwnd != find_edit_hwnd
+                    && msg.hwnd != tab_search_edit_hwnd
                     && (msg.wParam == VK_RETURN || msg.wParam == VK_SPACE)
                 {
                     let act = DURUM
@@ -4600,6 +5007,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                 } else if input_focused
                     && msg.hwnd != url_edit_hwnd
                     && msg.hwnd != find_edit_hwnd
+                    && msg.hwnd != tab_search_edit_hwnd
                     && matches!(
                         msg.wParam,
                         VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_DELETE
@@ -4645,8 +5053,14 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                         }
                     }
                     continue;
+                } else if tab_search_open && msg.hwnd == tab_search_edit_hwnd && msg.wParam == VK_ESCAPE {
+                    SendMessageW(hwnd, WM_COMMAND, ID_BTN_TAB_SEARCH_CLOSE, 0);
+                    continue;
                 } else if find_open && msg.wParam == VK_ESCAPE {
                     SendMessageW(hwnd, WM_COMMAND, ID_BTN_FIND_CLOSE, 0);
+                    continue;
+                } else if tab_search_open && msg.wParam == VK_ESCAPE {
+                    SendMessageW(hwnd, WM_COMMAND, ID_BTN_TAB_SEARCH_CLOSE, 0);
                     continue;
                 } else if ctrl && msg.wParam == b'F' as usize {
                     if let Ok(mut guard) = DURUM.lock()
@@ -4691,6 +5105,15 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                     };
                     SendMessageW(hwnd, WM_COMMAND, cmd, 0);
                     continue;
+                } else if msg.hwnd == tab_search_edit_hwnd && msg.wParam == VK_UP {
+                    SendMessageW(hwnd, WM_COMMAND, ID_BTN_TAB_SEARCH_PREV, 0);
+                    continue;
+                } else if msg.hwnd == tab_search_edit_hwnd && msg.wParam == VK_DOWN {
+                    SendMessageW(hwnd, WM_COMMAND, ID_BTN_TAB_SEARCH_NEXT, 0);
+                    continue;
+                } else if msg.hwnd == tab_search_edit_hwnd && msg.wParam == VK_RETURN {
+                    SendMessageW(hwnd, WM_COMMAND, ID_BTN_TAB_SEARCH_GO, 0);
+                    continue;
                 } else if msg.wParam == VK_F3 || (ctrl && msg.wParam == b'G' as usize) {
                     if let Ok(mut guard) = DURUM.lock()
                         && let Some(st) = guard.as_mut()
@@ -4715,6 +5138,32 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                     continue;
                 } else if ctrl && shift && msg.wParam == b'N' as usize {
                     SendMessageW(hwnd, WM_COMMAND, ID_CTX_NEW_INCOGNITO_TAB, 0);
+                    continue;
+                } else if ctrl && shift && msg.wParam == b'A' as usize {
+                    let close_or_focus = if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        if st.tab_search_open {
+                            st.tab_search_open = false;
+                            st.tab_search_query.clear();
+                            st.tab_search_selected = 0;
+                            pencereyi_yenile(hwnd, st);
+                            Some(hwnd)
+                        } else {
+                            st.tab_search_open = true;
+                            st.tab_search_query.clear();
+                            st.tab_search_selected = 0;
+                            pencereyi_yenile(hwnd, st);
+                            Some(st.tab_search_edit as HWND)
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(target_hwnd) = close_or_focus
+                        && !target_hwnd.is_null()
+                    {
+                        SetFocus(target_hwnd);
+                    }
                     continue;
                 } else if ctrl && shift && msg.wParam == b'B' as usize {
                     SendMessageW(hwnd, WM_COMMAND, ID_CTX_TOGGLE_BOOKMARKS_BAR, 0);
@@ -4811,6 +5260,7 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                 } else if !input_focused
                     && msg.hwnd != url_edit_hwnd
                     && msg.hwnd != find_edit_hwnd
+                    && msg.hwnd != tab_search_edit_hwnd
                     && matches!(
                         msg.wParam,
                         VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END
