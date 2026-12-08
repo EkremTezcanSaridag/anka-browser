@@ -260,7 +260,7 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             ("0".to_string(), String::new())
         };
         out.push_str(&format!(
-            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             cmd.x,
             cmd.y,
             cmd.width,
@@ -324,6 +324,7 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             ),
             cmd.rotate_mdeg,
             cmd.letter_spacing,
+            cmd.clip_radius,
         ));
     }
     for cookie in &snap.set_cookies {
@@ -523,6 +524,7 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
             }),
             rotate_mdeg: p.get(55).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0),
             letter_spacing: p.get(56).and_then(|s| s.parse::<i16>().ok()).unwrap_or(0),
+            clip_radius: p.get(57).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
         });
     }
 
@@ -1566,7 +1568,7 @@ mod tests {
         let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
 
         assert!(dec.display_list.iter().any(|c| {
-            c.text.contains("Telek v0.5.2")
+            c.text.contains("Telek v0.5.3")
                 && c.text.contains("JS Dizi+Dongu+JSON")
                 && c.text.contains("CSS Tablo+SVG Path")
         }));

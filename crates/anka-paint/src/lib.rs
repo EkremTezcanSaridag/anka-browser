@@ -1195,6 +1195,7 @@ pub struct PaintCommand {
     pub object_fit: u8,
     pub progress_pct: Option<u8>,
     pub clip_rect: Option<(i32, i32, i32, i32)>,
+    pub clip_radius: u32,
     pub rotate_mdeg: i32,
     pub letter_spacing: i16,
 }
@@ -1542,6 +1543,7 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             object_fit: b.object_fit,
             progress_pct: b.progress_pct,
             clip_rect: b.clip_rect,
+            clip_radius: b.clip_radius,
             rotate_mdeg: b.rotate_mdeg,
             letter_spacing: b.letter_spacing,
         });

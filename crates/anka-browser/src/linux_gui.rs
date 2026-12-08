@@ -68,6 +68,7 @@ const GDK_KEY_PAGE_DOWN: u32 = 0xff56;
 const GDK_KEY_END: u32 = 0xff57;
 const GDK_KEY_DELETE: u32 = 0xffff;
 const GDK_KEY_KP_ENTER: u32 = 0xff8d;
+const GDK_KEY_F3: u32 = 0xffc0;
 const GDK_KEY_F5: u32 = 0xffc2;
 const GDK_KEY_F9: u32 = 0xffc6;
 const GDK_KEY_F12: u32 = 0xffc9;
@@ -3109,6 +3110,24 @@ unsafe extern "C" fn on_window_key_press(
         return 1;
     }
 
+    if (ctrl && matches!(keyval, 0x0067 | 0x0047)) || keyval == GDK_KEY_F3 {
+        let reverse = (mod_state & GDK_SHIFT_MASK) != 0;
+        if let Ok(mut guard) = LINUX_APP.lock()
+            && let Some(app) = guard.as_mut()
+        {
+            if app.state.is_find_open() {
+                app.state.find_next(reverse);
+            } else {
+                app.state.open_find();
+                unsafe {
+                    (api.gtk_widget_grab_focus)(app.find_entry as *mut GtkWidget);
+                }
+            }
+            arayuzu_guncelle(api, app);
+        }
+        return 1;
+    }
+
     if ctrl && matches!(keyval, 0x0066 | 0x0046) {
         if let Ok(mut guard) = LINUX_APP.lock()
             && let Some(app) = guard.as_mut()
@@ -3488,12 +3507,14 @@ unsafe extern "C" fn on_canvas_draw(
                         (cy0 - scroll_y) as c_double
                     };
                     (api.cairo_save)(cr);
-                    (api.cairo_rectangle)(
+                    cairo_draw_box_path(
+                        api,
                         cr,
                         (cx0 as c_double) + 4.0,
                         clip_top - 2.0,
                         ((cx1 - cx0).max(1)) as c_double,
                         ((cy1 - cy0).max(1)) as c_double + 2.0,
+                        komut.clip_radius,
                     );
                     (api.cairo_clip)(cr);
                 }

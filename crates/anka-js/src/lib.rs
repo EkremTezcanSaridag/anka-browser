@@ -56,6 +56,11 @@ impl JsValue {
             JsValue::Object(map) => {
                 if let Some(JsValue::Number(ms)) = map.get("__date_ms") {
                     format_js_date_utc(*ms)
+                } else if let Some(JsValue::Str(pat)) = map.get("__regex_pattern") {
+                    let fl = map
+                        .get("__regex_flags")
+                        .map_or_else(String::new, JsValue::to_js_string);
+                    format!("/{pat}/{fl}")
                 } else if let Some(JsValue::Str(href)) = map.get("__url_href") {
                     href.clone()
                 } else if map.contains_key("__usp_pairs") {
@@ -137,6 +142,7 @@ enum Token {
     Ident(String),
     Number(f64),
     Str(String),
+    Regex(String, String),
     Plus,
     Minus,
     Star,
@@ -161,6 +167,8 @@ enum Token {
     LBracket,
     RBracket,
     Colon,
+    Question,
+    Nullish,
     Dot,
     DotDotDot,
     Comma,
@@ -451,6 +459,35 @@ fn tokenize(src: &str) -> Vec<Token> {
                 i += 1;
             }
             '/' => {
+                let prev_allows_regex = match tokens.last() {
+                    None => true,
+                    Some(
+                        Token::Number(_)
+                        | Token::Str(_)
+                        | Token::Regex(_, _)
+                        | Token::True
+                        | Token::False
+                        | Token::Null
+                        | Token::RParen
+                        | Token::RBracket
+                        | Token::PlusPlus
+                        | Token::MinusMinus,
+                    ) => false,
+                    Some(Token::Ident(id)) => {
+                        matches!(
+                            id.as_str(),
+                            "typeof" | "void" | "delete" | "in" | "instanceof" | "of"
+                        )
+                    }
+                    Some(_) => true,
+                };
+                if prev_allows_regex
+                    && let Some((pat, flags, next_i)) = try_lex_regex_literal(&chars, i)
+                {
+                    tokens.push(Token::Regex(pat, flags));
+                    i = next_i;
+                    continue;
+                }
                 tokens.push(Token::Slash);
                 i += 1;
             }
@@ -527,6 +564,15 @@ fn tokenize(src: &str) -> Vec<Token> {
                 tokens.push(Token::Colon);
                 i += 1;
             }
+            '?' => {
+                if i + 1 < len && chars[i + 1] == '?' {
+                    tokens.push(Token::Nullish);
+                    i += 2;
+                } else {
+                    tokens.push(Token::Question);
+                    i += 1;
+                }
+            }
             '&' => {
                 if i + 1 < len && chars[i + 1] == '&' {
                     tokens.push(Token::AndAnd);
@@ -577,6 +623,7 @@ pub struct JsTimer {
     pub delay_ms: u64,
     pub code: String,
     pub repeat_ms: Option<u64>,
+    pub pass_timestamp: bool,
 }
 
 /// `fetch(url).then(callback)` ile kuyruğa alınan asenkron ağ görevi:
@@ -605,8 +652,16 @@ struct JsThenLink {
     next_promise_id: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromiseGroupKind {
+    All,
+    AllSettled,
+    Race,
+}
+
 #[derive(Debug, Clone)]
 struct JsPromiseAllWaiter {
+    kind: PromiseGroupKind,
     target_promise_id: u64,
     slots: Vec<Option<JsValue>>,
     member_ids: Vec<Option<u64>>,
@@ -680,12 +735,19 @@ pub struct JsRuntime {
     pub pending_scroll_y: Option<i32>,
     /// `el.scrollIntoView()` veya `location.hash` ile talep edilen hedef öğe kimliği
     pub pending_scroll_target: Option<String>,
+    /// `performance.now()` / `requestAnimationFrame` başlangıç zamanı
+    start_instant: Option<std::time::Instant>,
 }
 
 impl JsRuntime {
     /// Yeni ve boş bir JavaScript çalışma zamanı oluşturur.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn performance_now_ms(&mut self) -> f64 {
+        let origin = self.start_instant.get_or_insert_with(std::time::Instant::now);
+        (origin.elapsed().as_secs_f64() * 1000.0).max(0.001)
     }
 
     /// Bekleyen `setTimeout` veya `fetch` görevi varsa `true` döner (GUI timer döngüsü için).
@@ -826,49 +888,67 @@ impl JsRuntime {
             }
         }
 
-        match outcome {
-            PromiseOutcome::Fulfilled(value) => {
-                let mut completed_groups: Vec<(u64, Vec<JsValue>)> = Vec::new();
-                let mut idx = 0usize;
-                while idx < self.promise_all_waiters.len() {
-                    let mut matched = false;
-                    let waiter = &mut self.promise_all_waiters[idx];
-                    for (slot_i, mid_opt) in waiter.member_ids.iter().enumerate() {
-                        if *mid_opt == Some(pid) && waiter.slots[slot_i].is_none() {
-                            waiter.slots[slot_i] = Some(value.clone());
-                            matched = true;
+        let mut completed_groups: Vec<(u64, PromiseOutcome)> = Vec::new();
+        let mut idx = 0usize;
+        while idx < self.promise_all_waiters.len() {
+            let waiter = &mut self.promise_all_waiters[idx];
+            if !waiter.member_ids.contains(&Some(pid)) {
+                idx += 1;
+                continue;
+            }
+            match waiter.kind {
+                PromiseGroupKind::Race => {
+                    let done = self.promise_all_waiters.remove(idx);
+                    completed_groups.push((done.target_promise_id, outcome.clone()));
+                }
+                PromiseGroupKind::All => match &outcome {
+                    PromiseOutcome::Fulfilled(val) => {
+                        for (slot_i, mid_opt) in waiter.member_ids.iter().enumerate() {
+                            if *mid_opt == Some(pid) && waiter.slots[slot_i].is_none() {
+                                waiter.slots[slot_i] = Some(val.clone());
+                            }
+                        }
+                        if waiter.slots.iter().all(Option::is_some) {
+                            let done = self.promise_all_waiters.remove(idx);
+                            let arr = done.slots.into_iter().flatten().collect();
+                            completed_groups.push((
+                                done.target_promise_id,
+                                PromiseOutcome::Fulfilled(JsValue::Array(arr)),
+                            ));
+                        } else {
+                            idx += 1;
                         }
                     }
-                    if matched && waiter.slots.iter().all(Option::is_some) {
+                    PromiseOutcome::Rejected(reason) => {
+                        let done = self.promise_all_waiters.remove(idx);
+                        completed_groups.push((
+                            done.target_promise_id,
+                            PromiseOutcome::Rejected(reason.clone()),
+                        ));
+                    }
+                },
+                PromiseGroupKind::AllSettled => {
+                    let item_obj = make_settled_outcome_obj(&outcome);
+                    for (slot_i, mid_opt) in waiter.member_ids.iter().enumerate() {
+                        if *mid_opt == Some(pid) && waiter.slots[slot_i].is_none() {
+                            waiter.slots[slot_i] = Some(item_obj.clone());
+                        }
+                    }
+                    if waiter.slots.iter().all(Option::is_some) {
                         let done = self.promise_all_waiters.remove(idx);
                         let arr = done.slots.into_iter().flatten().collect();
-                        completed_groups.push((done.target_promise_id, arr));
+                        completed_groups.push((
+                            done.target_promise_id,
+                            PromiseOutcome::Fulfilled(JsValue::Array(arr)),
+                        ));
                     } else {
                         idx += 1;
                     }
                 }
-                for (group_pid, arr) in completed_groups {
-                    self.resolve_promise(group_pid, JsValue::Array(arr), dom);
-                }
             }
-            PromiseOutcome::Rejected(reason) => {
-                let mut failed_groups: Vec<u64> = Vec::new();
-                let mut idx = 0usize;
-                while idx < self.promise_all_waiters.len() {
-                    if self.promise_all_waiters[idx]
-                        .member_ids
-                        .contains(&Some(pid))
-                    {
-                        let waiter = self.promise_all_waiters.remove(idx);
-                        failed_groups.push(waiter.target_promise_id);
-                    } else {
-                        idx += 1;
-                    }
-                }
-                for group_pid in failed_groups {
-                    self.reject_promise(group_pid, reason.clone(), dom);
-                }
-            }
+        }
+        for (group_pid, group_outcome) in completed_groups {
+            self.settle_promise(group_pid, group_outcome, dom);
         }
     }
 
@@ -1686,9 +1766,9 @@ impl JsRuntime {
         self.event_default_prevented
     }
 
-    /// Belirtilen süre (`elapsed_ms`) dolan bekleyen `setTimeout` ve `setInterval` görevlerini yürütür.
+    /// Belirtilen süre (`elapsed_ms`) dolan bekleyen `setTimeout`, `setInterval` ve `requestAnimationFrame` görevlerini yürütür.
     pub fn tick_timers(&mut self, dom: &mut DomNode, elapsed_ms: u64) -> usize {
-        let mut due = Vec::new();
+        let mut due: Vec<(String, bool)> = Vec::new();
         let mut remaining = Vec::new();
         for mut timer in self.pending_timers.drain(..) {
             if timer.delay_ms <= elapsed_ms {
@@ -1698,9 +1778,10 @@ impl JsRuntime {
                         delay_ms: period,
                         code: timer.code.clone(),
                         repeat_ms: Some(period),
+                        pass_timestamp: false,
                     });
                 }
-                due.push(timer.code);
+                due.push((timer.code, timer.pass_timestamp));
             } else {
                 timer.delay_ms -= elapsed_ms;
                 remaining.push(timer);
@@ -1708,8 +1789,13 @@ impl JsRuntime {
         }
         self.pending_timers = remaining;
         let count = due.len();
-        for code in due {
-            self.invoke_callback(&code, Vec::new(), dom);
+        for (code, pass_ts) in due {
+            let cb_args = if pass_ts {
+                vec![JsValue::Number(self.performance_now_ms())]
+            } else {
+                Vec::new()
+            };
+            self.invoke_callback(&code, cb_args, dom);
         }
         count
     }
@@ -2785,7 +2871,44 @@ impl JsRuntime {
         dom: &mut DomNode,
         steps: &mut usize,
     ) -> JsValue {
-        self.eval_or(tokens, pos, dom, steps)
+        let cond = self.eval_nullish(tokens, pos, dom, steps);
+        if matches!(tokens.get(*pos), Some(Token::Question)) {
+            *pos += 1;
+            if cond.is_truthy() {
+                let then_val = self.eval_expr(tokens, pos, dom, steps);
+                if matches!(tokens.get(*pos), Some(Token::Colon)) {
+                    *pos += 1;
+                    skip_ternary_branch(tokens, pos, false);
+                }
+                return then_val;
+            }
+            skip_ternary_branch(tokens, pos, true);
+            if matches!(tokens.get(*pos), Some(Token::Colon)) {
+                *pos += 1;
+                return self.eval_expr(tokens, pos, dom, steps);
+            }
+            return JsValue::Undefined;
+        }
+        cond
+    }
+
+    fn eval_nullish(
+        &mut self,
+        tokens: &[Token],
+        pos: &mut usize,
+        dom: &mut DomNode,
+        steps: &mut usize,
+    ) -> JsValue {
+        let mut left = self.eval_or(tokens, pos, dom, steps);
+        while matches!(tokens.get(*pos), Some(Token::Nullish)) {
+            *pos += 1;
+            if !matches!(left, JsValue::Null | JsValue::Undefined) {
+                skip_logical_operand(tokens, pos, false);
+            } else {
+                left = self.eval_or(tokens, pos, dom, steps);
+            }
+        }
+        left
     }
 
     fn eval_or(
@@ -3262,6 +3385,59 @@ impl JsRuntime {
                         val = JsValue::Array(apply_array_splice(&mut clone_vec, &args));
                         continue;
                     }
+                    JsValue::Array(items) if prop == "sort" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let cmp_cb = args
+                            .first()
+                            .filter(|v| !matches!(v, JsValue::Undefined))
+                            .map(JsValue::to_js_string);
+                        let mut sorted = items.clone();
+                        self.sort_js_array(&mut sorted, cmp_cb.as_deref(), dom);
+                        val = JsValue::Array(sorted);
+                        continue;
+                    }
+                    JsValue::Array(items) if prop == "flat" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let depth = args
+                            .first()
+                            .filter(|v| !matches!(v, JsValue::Undefined))
+                            .map_or(1usize, |v| {
+                                let n = v.to_number();
+                                if n.is_infinite() && n > 0.0 {
+                                    64
+                                } else {
+                                    n.clamp(0.0, 64.0) as usize
+                                }
+                            });
+                        val = JsValue::Array(flatten_js_array(items, depth));
+                        continue;
+                    }
+                    JsValue::Array(items) if prop == "flatMap" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
+                        *pos += 3;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let cb_code = args.first().map_or_else(String::new, JsValue::to_js_string);
+                        let items_owned = items.clone();
+                        let mut out = Vec::new();
+                        for (idx, item) in items_owned.into_iter().enumerate() {
+                            let res = if cb_code.trim().is_empty() {
+                                item
+                            } else {
+                                self.invoke_callback(
+                                    &cb_code,
+                                    vec![item, JsValue::Number(idx as f64)],
+                                    dom,
+                                )
+                            };
+                            match res {
+                                JsValue::Array(inner) => out.extend(inner),
+                                other => out.push(other),
+                            }
+                        }
+                        val = JsValue::Array(out);
+                        continue;
+                    }
                     JsValue::Promise(pid) if prop == "then" && matches!(tokens.get(*pos + 2), Some(Token::LParen)) => {
                         let promise_id = *pid;
                         *pos += 3;
@@ -3413,6 +3589,41 @@ impl JsRuntime {
                         continue;
                     }
                     JsValue::Object(map)
+                        if map.contains_key("__regex_pattern") =>
+                    {
+                        let pat = map
+                            .get("__regex_pattern")
+                            .map_or_else(String::new, JsValue::to_js_string);
+                        let flags = map
+                            .get("__regex_flags")
+                            .map_or_else(String::new, JsValue::to_js_string);
+                        if matches!(tokens.get(*pos + 2), Some(Token::LParen)) {
+                            *pos += 3;
+                            let args = self.parse_call_args(tokens, pos, dom, steps);
+                            let input = args.first().map_or_else(String::new, JsValue::to_js_string);
+                            val = match prop.as_str() {
+                                "test" => JsValue::Bool(regex_test(&pat, &flags, &input)),
+                                "exec" => match regex_exec(&pat, &flags, &input) {
+                                    Some((_, _, caps)) => caps_to_js_array(caps),
+                                    None => JsValue::Null,
+                                },
+                                "toString" => JsValue::Str(format!("/{pat}/{flags}")),
+                                _ => JsValue::Undefined,
+                            };
+                            continue;
+                        }
+                        *pos += 2;
+                        val = match prop.as_str() {
+                            "source" => JsValue::Str(pat),
+                            "flags" => JsValue::Str(flags),
+                            "global" => JsValue::Bool(flags.contains('g')),
+                            "ignoreCase" => JsValue::Bool(flags.contains('i')),
+                            "multiline" => JsValue::Bool(flags.contains('m')),
+                            _ => map.get(&prop).cloned().unwrap_or(JsValue::Undefined),
+                        };
+                        continue;
+                    }
+                    JsValue::Object(map)
                         if map.contains_key("__abort_signal_id") =>
                     {
                         let sid = match map.get("__abort_signal_id") {
@@ -3509,6 +3720,10 @@ impl JsRuntime {
                 *pos += 1;
                 JsValue::Str(s)
             }
+            Token::Regex(pat, flags) => {
+                *pos += 1;
+                build_regex_object(&pat, &flags)
+            }
             Token::True => {
                 *pos += 1;
                 JsValue::Bool(true)
@@ -3523,12 +3738,12 @@ impl JsRuntime {
             }
             Token::Bang => {
                 *pos += 1;
-                let v = self.eval_primary(tokens, pos, dom, steps);
+                let v = self.eval_postfix(tokens, pos, dom, steps);
                 JsValue::Bool(!v.is_truthy())
             }
             Token::Minus => {
                 *pos += 1;
-                let v = self.eval_primary(tokens, pos, dom, steps);
+                let v = self.eval_postfix(tokens, pos, dom, steps);
                 JsValue::Number(-v.to_number())
             }
             Token::LParen => {
@@ -3771,6 +3986,11 @@ impl JsRuntime {
                                 *pos += 2;
                                 let args = self.parse_call_args(tokens, pos, dom, steps);
                                 return build_response_value(&args);
+                            }
+                            "RegExp" => {
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                return build_regex_from_args(&args);
                             }
                             _ if self.classes.contains_key(&ctor) => {
                                 *pos += 2;
@@ -4043,36 +4263,47 @@ impl JsRuntime {
                     return JsValue::Undefined;
                 }
 
-                // 2.5. `setTimeout(fnOrCode, delayMs)`, `setInterval(fnOrCode, intervalMs)` ve `clearTimeout`/`clearInterval(id)`
-                if (name == "setTimeout" || name == "setInterval")
+                if name == "RegExp" && matches!(tokens.get(*pos), Some(Token::LParen)) {
+                    *pos += 1;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    return build_regex_from_args(&args);
+                }
+                if name == "performance"
+                    && matches!(tokens.get(*pos), Some(Token::Dot))
+                    && matches!(tokens.get(*pos + 1), Some(Token::Ident(m)) if m == "now")
+                    && matches!(tokens.get(*pos + 2), Some(Token::LParen))
+                {
+                    *pos += 3;
+                    let _ = self.parse_call_args(tokens, pos, dom, steps);
+                    return JsValue::Number(self.performance_now_ms());
+                }
+
+                // 2.5. `setTimeout`, `setInterval`, `requestAnimationFrame` ve temizleyiciler
+                if (name == "setTimeout"
+                    || name == "setInterval"
+                    || name == "requestAnimationFrame")
                     && matches!(tokens.get(*pos), Some(Token::LParen))
                 {
                     let is_interval = name == "setInterval";
+                    let is_raf = name == "requestAnimationFrame";
                     *pos += 1;
                     let args = self.parse_call_args(tokens, pos, dom, steps);
-                    self.next_timer_id += 1;
-                    let id = self.next_timer_id;
-                    if let Some(cb) = args.first() {
-                        let raw_cb = cb.to_js_string();
-                        let h = raw_cb.trim();
-                        if !h.is_empty() {
-                            let code = if h.contains('(') || h.contains(';') {
-                                h.to_string()
-                            } else {
-                                format!("{h}()")
-                            };
-                            let delay_ms = args.get(1).map_or(0, |v| v.to_number().max(0.0) as u64);
-                            self.pending_timers.push(JsTimer {
-                                id,
-                                delay_ms: if is_interval { delay_ms.max(16) } else { delay_ms },
-                                code,
-                                repeat_ms: is_interval.then(|| delay_ms.max(16)),
-                            });
-                        }
-                    }
+                    let delay_ms = if is_raf {
+                        16
+                    } else {
+                        args.get(1).map_or(0, |v| v.to_number().max(0.0) as u64)
+                    };
+                    let id = self.schedule_timer_callback(
+                        args.first(),
+                        delay_ms,
+                        is_interval,
+                        is_raf,
+                    );
                     return JsValue::Number(id as f64);
                 }
-                if (name == "clearTimeout" || name == "clearInterval")
+                if (name == "clearTimeout"
+                    || name == "clearInterval"
+                    || name == "cancelAnimationFrame")
                     && matches!(tokens.get(*pos), Some(Token::LParen))
                 {
                     *pos += 1;
@@ -4084,7 +4315,7 @@ impl JsRuntime {
                     return JsValue::Undefined;
                 }
 
-                // 2.6. `Promise.resolve(v)`, `Promise.reject(e)`, `Promise.all([...])` ve `fetch(url, { method, headers, body })`
+                // 2.6. `Promise.resolve(v)`, `Promise.reject(e)`, `Promise.all/allSettled/race([...])`
                 if name == "Promise"
                     && matches!(tokens.get(*pos), Some(Token::Dot))
                     && let Some(Token::Ident(m)) = tokens.get(*pos + 1).cloned()
@@ -4109,50 +4340,19 @@ impl JsRuntime {
                             .insert(pid, PromiseOutcome::Rejected(reason));
                         return JsValue::Promise(pid);
                     }
-                    if m == "all" {
-                        let all_pid = self.alloc_promise();
+                    let kind_opt = match m.as_str() {
+                        "all" => Some(PromiseGroupKind::All),
+                        "allSettled" => Some(PromiseGroupKind::AllSettled),
+                        "race" => Some(PromiseGroupKind::Race),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind_opt {
                         let items = match args.first() {
                             Some(JsValue::Array(list)) => list.clone(),
-                            _ => Vec::new(),
+                            Some(other) => js_value_to_iterable(other),
+                            None => Vec::new(),
                         };
-                        if items.is_empty() {
-                            self.resolved_promises
-                                .insert(all_pid, PromiseOutcome::Fulfilled(JsValue::Array(Vec::new())));
-                            return JsValue::Promise(all_pid);
-                        }
-                        let mut slots = vec![None; items.len()];
-                        let mut member_ids = vec![None; items.len()];
-                        let mut first_rejected: Option<JsValue> = None;
-                        for (i, item) in items.into_iter().enumerate() {
-                            if let JsValue::Promise(cpid) = item {
-                                match self.resolved_promises.get(&cpid).cloned() {
-                                    Some(PromiseOutcome::Fulfilled(val)) => slots[i] = Some(val),
-                                    Some(PromiseOutcome::Rejected(err)) => {
-                                        if first_rejected.is_none() {
-                                            first_rejected = Some(err);
-                                        }
-                                    }
-                                    None => member_ids[i] = Some(cpid),
-                                }
-                            } else {
-                                slots[i] = Some(item);
-                            }
-                        }
-                        if let Some(err) = first_rejected {
-                            self.resolved_promises
-                                .insert(all_pid, PromiseOutcome::Rejected(err));
-                        } else if slots.iter().all(Option::is_some) {
-                            let collected = slots.into_iter().flatten().collect();
-                            self.resolved_promises
-                                .insert(all_pid, PromiseOutcome::Fulfilled(JsValue::Array(collected)));
-                        } else {
-                            self.promise_all_waiters.push(JsPromiseAllWaiter {
-                                target_promise_id: all_pid,
-                                slots,
-                                member_ids,
-                            });
-                        }
-                        return JsValue::Promise(all_pid);
+                        return JsValue::Promise(self.create_promise_group(kind, items));
                     }
                     return JsValue::Undefined;
                 }
@@ -4283,12 +4483,25 @@ impl JsRuntime {
                 {
                     if matches!(
                         method.as_str(),
-                        "push" | "pop" | "shift" | "unshift" | "reverse" | "splice"
+                        "push" | "pop" | "shift" | "unshift" | "reverse" | "splice" | "sort"
                     ) && matches!(tokens.get(*pos + 2), Some(Token::LParen))
                         && matches!(self.variables.get(&name), Some(JsValue::Array(_)))
                     {
                         *pos += 3;
                         let args = self.parse_call_args(tokens, pos, dom, steps);
+                        if method == "sort" {
+                            let cmp_cb = args
+                                .first()
+                                .filter(|v| !matches!(v, JsValue::Undefined))
+                                .map(JsValue::to_js_string);
+                            if let Some(JsValue::Array(mut owned)) = self.variables.remove(&name) {
+                                self.sort_js_array(&mut owned, cmp_cb.as_deref(), dom);
+                                self.variables
+                                    .insert(name.clone(), JsValue::Array(owned.clone()));
+                                return JsValue::Array(owned);
+                            }
+                            return JsValue::Undefined;
+                        }
                         if let Some(JsValue::Array(items)) = self.variables.get_mut(&name) {
                             match method.as_str() {
                                 "push" => {
@@ -5244,6 +5457,30 @@ impl JsRuntime {
                 self.pending_scroll_y = Some(y.max(0.0) as i32);
                 Some(JsValue::Undefined)
             }
+            "performance"
+                if matches!(tokens.get(*pos + 1), Some(Token::Dot))
+                    && matches!(tokens.get(*pos + 2), Some(Token::Ident(m)) if m == "now")
+                    && matches!(tokens.get(*pos + 3), Some(Token::LParen)) =>
+            {
+                *pos += 4;
+                let _ = self.parse_call_args(tokens, pos, dom, steps);
+                Some(JsValue::Number(self.performance_now_ms()))
+            }
+            "requestAnimationFrame" if matches!(tokens.get(*pos + 1), Some(Token::LParen)) => {
+                *pos += 2;
+                let args = self.parse_call_args(tokens, pos, dom, steps);
+                let id = self.schedule_timer_callback(args.first(), 16, false, true);
+                Some(JsValue::Number(id as f64))
+            }
+            "cancelAnimationFrame" if matches!(tokens.get(*pos + 1), Some(Token::LParen)) => {
+                *pos += 2;
+                let args = self.parse_call_args(tokens, pos, dom, steps);
+                let id = args.first().map_or(0, |v| v.to_number().max(0.0) as u64);
+                if id > 0 {
+                    self.pending_timers.retain(|t| t.id != id);
+                }
+                Some(JsValue::Undefined)
+            }
             _ => None,
         }
     }
@@ -5427,6 +5664,168 @@ impl JsRuntime {
         }
         (JsValue::Undefined, false)
     }
+
+    fn schedule_timer_callback(
+        &mut self,
+        cb_val: Option<&JsValue>,
+        delay_ms: u64,
+        is_interval: bool,
+        pass_timestamp: bool,
+    ) -> u64 {
+        self.next_timer_id += 1;
+        let id = self.next_timer_id;
+        if let Some(cb) = cb_val {
+            let raw_cb = cb.to_js_string();
+            let h = raw_cb.trim();
+            if !h.is_empty() {
+                let code = if h.contains('(') || h.contains(';') {
+                    h.to_string()
+                } else {
+                    format!("{h}()")
+                };
+                self.pending_timers.push(JsTimer {
+                    id,
+                    delay_ms: if is_interval { delay_ms.max(16) } else { delay_ms },
+                    code,
+                    repeat_ms: is_interval.then(|| delay_ms.max(16)),
+                    pass_timestamp,
+                });
+            }
+        }
+        id
+    }
+
+    fn create_promise_group(&mut self, kind: PromiseGroupKind, items: Vec<JsValue>) -> u64 {
+        let group_pid = self.alloc_promise();
+        if items.is_empty() {
+            if kind != PromiseGroupKind::Race {
+                self.resolved_promises
+                    .insert(group_pid, PromiseOutcome::Fulfilled(JsValue::Array(Vec::new())));
+            }
+            return group_pid;
+        }
+        let mut slots = vec![None; items.len()];
+        let mut member_ids = vec![None; items.len()];
+        let mut first_rejected: Option<JsValue> = None;
+
+        for (i, item) in items.into_iter().enumerate() {
+            if let JsValue::Promise(cpid) = item {
+                match self.resolved_promises.get(&cpid).cloned() {
+                    Some(outcome) => match kind {
+                        PromiseGroupKind::Race => {
+                            self.resolved_promises.insert(group_pid, outcome);
+                            return group_pid;
+                        }
+                        PromiseGroupKind::All => match outcome {
+                            PromiseOutcome::Fulfilled(val) => slots[i] = Some(val),
+                            PromiseOutcome::Rejected(err) => {
+                                if first_rejected.is_none() {
+                                    first_rejected = Some(err);
+                                }
+                            }
+                        },
+                        PromiseGroupKind::AllSettled => {
+                            slots[i] = Some(make_settled_outcome_obj(&outcome));
+                        }
+                    },
+                    None => member_ids[i] = Some(cpid),
+                }
+            } else {
+                let outcome = PromiseOutcome::Fulfilled(item);
+                match kind {
+                    PromiseGroupKind::Race => {
+                        self.resolved_promises.insert(group_pid, outcome);
+                        return group_pid;
+                    }
+                    PromiseGroupKind::All => {
+                        if let PromiseOutcome::Fulfilled(v) = outcome {
+                            slots[i] = Some(v);
+                        }
+                    }
+                    PromiseGroupKind::AllSettled => {
+                        slots[i] = Some(make_settled_outcome_obj(&outcome));
+                    }
+                }
+            }
+        }
+
+        if kind == PromiseGroupKind::All
+            && let Some(err) = first_rejected
+        {
+            self.resolved_promises
+                .insert(group_pid, PromiseOutcome::Rejected(err));
+        } else if kind != PromiseGroupKind::Race && slots.iter().all(Option::is_some) {
+            let collected = slots.into_iter().flatten().collect();
+            self.resolved_promises
+                .insert(group_pid, PromiseOutcome::Fulfilled(JsValue::Array(collected)));
+        } else {
+            self.promise_all_waiters.push(JsPromiseAllWaiter {
+                kind,
+                target_promise_id: group_pid,
+                slots,
+                member_ids,
+            });
+        }
+        group_pid
+    }
+
+    fn compare_js_sort_items(
+        &mut self,
+        a: &JsValue,
+        b: &JsValue,
+        cmp_cb: Option<&str>,
+        dom: &mut DomNode,
+    ) -> std::cmp::Ordering {
+        if matches!(a, JsValue::Undefined) && matches!(b, JsValue::Undefined) {
+            return std::cmp::Ordering::Equal;
+        }
+        if matches!(a, JsValue::Undefined) {
+            return std::cmp::Ordering::Greater;
+        }
+        if matches!(b, JsValue::Undefined) {
+            return std::cmp::Ordering::Less;
+        }
+        if let Some(cb) = cmp_cb
+            && !cb.trim().is_empty()
+        {
+            let res = self.invoke_callback(cb, vec![a.clone(), b.clone()], dom).to_number();
+            if res < 0.0 {
+                return std::cmp::Ordering::Less;
+            }
+            if res > 0.0 {
+                return std::cmp::Ordering::Greater;
+            }
+            return std::cmp::Ordering::Equal;
+        }
+        a.to_js_string().cmp(&b.to_js_string())
+    }
+
+    fn sort_js_array(&mut self, items: &mut [JsValue], cmp_cb: Option<&str>, dom: &mut DomNode) {
+        if items.len() <= 1 {
+            return;
+        }
+        let mid = items.len() / 2;
+        self.sort_js_array(&mut items[..mid], cmp_cb, dom);
+        self.sort_js_array(&mut items[mid..], cmp_cb, dom);
+        let left = items[..mid].to_vec();
+        let right = items[mid..].to_vec();
+        let mut merged = Vec::with_capacity(items.len());
+        let (mut li, mut ri) = (0usize, 0usize);
+        while li < left.len() && ri < right.len() {
+            if self.compare_js_sort_items(&left[li], &right[ri], cmp_cb, dom)
+                != std::cmp::Ordering::Greater
+            {
+                merged.push(left[li].clone());
+                li += 1;
+            } else {
+                merged.push(right[ri].clone());
+                ri += 1;
+            }
+        }
+        merged.extend(left[li..].iter().cloned());
+        merged.extend(right[ri..].iter().cloned());
+        items.clone_from_slice(&merged);
+    }
 }
 
 fn try_parse_arrow_params_after_lparen(
@@ -5588,13 +5987,57 @@ fn skip_logical_operand(tokens: &[Token], pos: &mut usize, stop_at_and: bool) {
                 }
                 brace -= 1;
             }
-            Token::OrOr if paren == 0 && bracket == 0 && brace == 0 => break,
+            Token::OrOr | Token::Nullish if paren == 0 && bracket == 0 && brace == 0 => break,
             Token::AndAnd if stop_at_and && paren == 0 && bracket == 0 && brace == 0 => break,
-            Token::Semicolon | Token::Comma | Token::Colon
+            Token::Question | Token::Semicolon | Token::Comma | Token::Colon
                 if paren == 0 && bracket == 0 && brace == 0 =>
             {
                 break;
             }
+            _ => {}
+        }
+        *pos += 1;
+    }
+}
+
+fn skip_ternary_branch(tokens: &[Token], pos: &mut usize, stop_at_colon: bool) {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut nested_q = 0usize;
+    while *pos < tokens.len() {
+        match tokens[*pos] {
+            Token::LParen => paren += 1,
+            Token::RParen => {
+                if paren == 0 {
+                    break;
+                }
+                paren -= 1;
+            }
+            Token::LBracket => bracket += 1,
+            Token::RBracket => {
+                if bracket == 0 {
+                    break;
+                }
+                bracket -= 1;
+            }
+            Token::LBrace => brace += 1,
+            Token::RBrace => {
+                if brace == 0 {
+                    break;
+                }
+                brace -= 1;
+            }
+            Token::Question if paren == 0 && bracket == 0 && brace == 0 && stop_at_colon => {
+                nested_q += 1;
+            }
+            Token::Colon if paren == 0 && bracket == 0 && brace == 0 && stop_at_colon => {
+                if nested_q == 0 {
+                    break;
+                }
+                nested_q -= 1;
+            }
+            Token::Semicolon | Token::Comma if paren == 0 && bracket == 0 && brace == 0 => break,
             _ => {}
         }
         *pos += 1;
@@ -5870,6 +6313,8 @@ fn is_internal_obj_key(k: &str) -> bool {
     matches!(
         k,
         "__date_ms"
+            | "__regex_pattern"
+            | "__regex_flags"
             | "__usp_pairs"
             | "__set_items"
             | "__map_entries"
@@ -7597,26 +8042,85 @@ fn eval_string_method(s: &str, prop: &str, args: &[JsValue]) -> Option<JsValue> 
             let Some(sep_val) = args.first().filter(|v| !matches!(v, JsValue::Undefined)) else {
                 return Some(JsValue::Array(vec![JsValue::Str(s.to_string())]));
             };
-            let sep = sep_val.to_js_string();
             let limit = args
                 .get(1)
                 .filter(|v| !matches!(v, JsValue::Undefined))
                 .map(|v| v.to_number().max(0.0) as usize);
-            let mut parts: Vec<JsValue> = if sep.is_empty() {
-                chars.iter().map(|c| JsValue::Str(c.to_string())).collect()
-            } else {
-                s.split(&sep)
-                    .map(|p| JsValue::Str(p.to_string()))
+            let mut parts: Vec<JsValue> = if let Some((pat, flags)) = extract_regex_parts(sep_val) {
+                regex_split(s, &pat, &flags)
+                    .into_iter()
+                    .map(JsValue::Str)
                     .collect()
+            } else {
+                let sep = sep_val.to_js_string();
+                if sep.is_empty() {
+                    chars.iter().map(|c| JsValue::Str(c.to_string())).collect()
+                } else {
+                    s.split(&sep)
+                        .map(|p| JsValue::Str(p.to_string()))
+                        .collect()
+                }
             };
             if let Some(lim) = limit {
                 parts.truncate(lim);
             }
             Some(JsValue::Array(parts))
         }
+        "match" => {
+            let Some(arg0) = args.first() else {
+                return Some(JsValue::Null);
+            };
+            let (pat, flags) = if let Some(pair) = extract_regex_parts(arg0) {
+                pair
+            } else {
+                (regex_escape_literal(&arg0.to_js_string()), String::new())
+            };
+            if flags.contains('g') {
+                let matches = regex_find_all(&pat, &flags, s);
+                if matches.is_empty() {
+                    Some(JsValue::Null)
+                } else {
+                    Some(JsValue::Array(
+                        matches
+                            .into_iter()
+                            .filter_map(|(_, _, caps)| caps.into_iter().next().flatten())
+                            .map(JsValue::Str)
+                            .collect(),
+                    ))
+                }
+            } else {
+                Some(match regex_exec(&pat, &flags, s) {
+                    Some((_, _, caps)) => caps_to_js_array(caps),
+                    None => JsValue::Null,
+                })
+            }
+        }
+        "search" => {
+            let Some(arg0) = args.first() else {
+                return Some(JsValue::Number(0.0));
+            };
+            let (pat, flags) = if let Some(pair) = extract_regex_parts(arg0) {
+                pair
+            } else {
+                (regex_escape_literal(&arg0.to_js_string()), String::new())
+            };
+            let idx = regex_exec(&pat, &flags, s).map_or(-1.0, |(st, _, _)| st as f64);
+            Some(JsValue::Number(idx))
+        }
         "replace" => {
-            let search = args.first().map_or_else(String::new, JsValue::to_js_string);
             let repl = args.get(1).map_or_else(String::new, JsValue::to_js_string);
+            if let Some(arg0) = args.first()
+                && let Some((pat, flags)) = extract_regex_parts(arg0)
+            {
+                return Some(JsValue::Str(regex_replace(
+                    s,
+                    &pat,
+                    &flags,
+                    &repl,
+                    flags.contains('g'),
+                )));
+            }
+            let search = args.first().map_or_else(String::new, JsValue::to_js_string);
             if search.is_empty() {
                 Some(JsValue::Str(format!("{repl}{s}")))
             } else {
@@ -7624,8 +8128,13 @@ fn eval_string_method(s: &str, prop: &str, args: &[JsValue]) -> Option<JsValue> 
             }
         }
         "replaceAll" => {
-            let search = args.first().map_or_else(String::new, JsValue::to_js_string);
             let repl = args.get(1).map_or_else(String::new, JsValue::to_js_string);
+            if let Some(arg0) = args.first()
+                && let Some((pat, flags)) = extract_regex_parts(arg0)
+            {
+                return Some(JsValue::Str(regex_replace(s, &pat, &flags, &repl, true)));
+            }
+            let search = args.first().map_or_else(String::new, JsValue::to_js_string);
             if search.is_empty() {
                 let mut out = String::from(&repl);
                 for ch in chars {
@@ -7976,6 +8485,827 @@ fn escape_json_str(s: &str) -> String {
             other => out.push(other),
         }
     }
+    out
+}
+
+fn try_lex_regex_literal(chars: &[char], slash_idx: usize) -> Option<(String, String, usize)> {
+    let len = chars.len();
+    let mut i = slash_idx + 1;
+    if i >= len || chars[i] == '\n' || chars[i] == '\r' {
+        return None;
+    }
+    let mut pat = String::new();
+    let mut in_class = false;
+    while i < len {
+        let c = chars[i];
+        if c == '\n' || c == '\r' {
+            return None;
+        }
+        if c == '\\' {
+            pat.push(c);
+            i += 1;
+            if i < len && chars[i] != '\n' && chars[i] != '\r' {
+                pat.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        if c == '[' {
+            in_class = true;
+            pat.push(c);
+            i += 1;
+            continue;
+        }
+        if c == ']' && in_class {
+            in_class = false;
+            pat.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '/' && !in_class {
+            i += 1;
+            let mut flags = String::new();
+            while i < len && chars[i].is_ascii_alphabetic() {
+                flags.push(chars[i]);
+                i += 1;
+            }
+            return Some((pat, flags, i));
+        }
+        pat.push(c);
+        i += 1;
+    }
+    None
+}
+
+fn make_settled_outcome_obj(outcome: &PromiseOutcome) -> JsValue {
+    let mut map = BTreeMap::new();
+    match outcome {
+        PromiseOutcome::Fulfilled(val) => {
+            map.insert("status".to_string(), JsValue::Str("fulfilled".to_string()));
+            map.insert("value".to_string(), val.clone());
+        }
+        PromiseOutcome::Rejected(err) => {
+            map.insert("status".to_string(), JsValue::Str("rejected".to_string()));
+            map.insert("reason".to_string(), err.clone());
+        }
+    }
+    JsValue::Object(map)
+}
+
+fn flatten_js_array(items: &[JsValue], depth: usize) -> Vec<JsValue> {
+    if depth == 0 {
+        return items.to_vec();
+    }
+    let mut out = Vec::new();
+    for item in items {
+        if let JsValue::Array(sub) = item {
+            out.extend(flatten_js_array(sub, depth - 1));
+        } else {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+fn extract_regex_parts(val: &JsValue) -> Option<(String, String)> {
+    if let JsValue::Object(map) = val
+        && let Some(JsValue::Str(pat)) = map.get("__regex_pattern")
+    {
+        let flags = map
+            .get("__regex_flags")
+            .map_or_else(String::new, JsValue::to_js_string);
+        return Some((pat.clone(), flags));
+    }
+    None
+}
+
+fn build_regex_object(pattern: &str, flags: &str) -> JsValue {
+    let mut map = BTreeMap::new();
+    map.insert("__regex_pattern".to_string(), JsValue::Str(pattern.to_string()));
+    map.insert("__regex_flags".to_string(), JsValue::Str(flags.to_string()));
+    map.insert("source".to_string(), JsValue::Str(pattern.to_string()));
+    map.insert("flags".to_string(), JsValue::Str(flags.to_string()));
+    map.insert("global".to_string(), JsValue::Bool(flags.contains('g')));
+    map.insert("ignoreCase".to_string(), JsValue::Bool(flags.contains('i')));
+    map.insert("multiline".to_string(), JsValue::Bool(flags.contains('m')));
+    JsValue::Object(map)
+}
+
+fn build_regex_from_args(args: &[JsValue]) -> JsValue {
+    let Some(first) = args.first() else {
+        return build_regex_object("", "");
+    };
+    if let Some((pat, old_flags)) = extract_regex_parts(first) {
+        let flags = args
+            .get(1)
+            .filter(|v| !matches!(v, JsValue::Undefined))
+            .map_or(old_flags, JsValue::to_js_string);
+        return build_regex_object(&pat, &flags);
+    }
+    let pat = if matches!(first, JsValue::Undefined) {
+        String::new()
+    } else {
+        first.to_js_string()
+    };
+    let flags = args
+        .get(1)
+        .filter(|v| !matches!(v, JsValue::Undefined))
+        .map_or_else(String::new, JsValue::to_js_string);
+    build_regex_object(&pat, &flags)
+}
+
+fn caps_to_js_array(caps: Vec<Option<String>>) -> JsValue {
+    JsValue::Array(
+        caps.into_iter()
+            .map(|c| c.map_or(JsValue::Undefined, JsValue::Str))
+            .collect(),
+    )
+}
+
+fn regex_escape_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(
+            ch,
+            '\\' | '^' | '$' | '.' | '|' | '?' | '*' | '+' | '(' | ')' | '[' | ']' | '{' | '}'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[derive(Clone)]
+enum RxClassItem {
+    Single(char),
+    Range(char, char),
+    Digit,
+    NonDigit,
+    Word,
+    NonWord,
+    Space,
+    NonSpace,
+}
+
+#[derive(Clone)]
+enum RxMatcher {
+    AnchorStart,
+    AnchorEnd,
+    WordBoundary(bool),
+    AnyChar,
+    Char(RxClassItem),
+    Class {
+        items: Vec<RxClassItem>,
+        negated: bool,
+    },
+    Group {
+        cap_idx: Option<usize>,
+        branches: Vec<Vec<RxAtom>>,
+    },
+}
+
+#[derive(Clone)]
+struct RxAtom {
+    kind: RxMatcher,
+    min: usize,
+    max: Option<usize>,
+    lazy: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RxFlags {
+    icase: bool,
+    multiline: bool,
+    dotall: bool,
+}
+
+impl RxFlags {
+    fn parse(flags: &str) -> Self {
+        Self {
+            icase: flags.contains('i'),
+            multiline: flags.contains('m'),
+            dotall: flags.contains('s'),
+        }
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn chars_eq(a: char, b: char, icase: bool) -> bool {
+    if a == b {
+        return true;
+    }
+    if icase {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        false
+    }
+}
+
+fn match_class_item(c: char, item: &RxClassItem, icase: bool) -> bool {
+    match *item {
+        RxClassItem::Single(target) => chars_eq(c, target, icase),
+        RxClassItem::Range(lo, hi) => {
+            if !icase {
+                c >= lo && c <= hi
+            } else {
+                let lc = c.to_ascii_lowercase();
+                lc >= lo.to_ascii_lowercase() && lc <= hi.to_ascii_lowercase()
+            }
+        }
+        RxClassItem::Digit => c.is_ascii_digit(),
+        RxClassItem::NonDigit => !c.is_ascii_digit(),
+        RxClassItem::Word => is_word_char(c),
+        RxClassItem::NonWord => !is_word_char(c),
+        RxClassItem::Space => c.is_whitespace(),
+        RxClassItem::NonSpace => !c.is_whitespace(),
+    }
+}
+
+fn parse_rx_escape(chars: &[char], idx: &mut usize) -> RxClassItem {
+    if *idx >= chars.len() {
+        return RxClassItem::Single('\\');
+    }
+    let esc = chars[*idx];
+    *idx += 1;
+    match esc {
+        'd' => RxClassItem::Digit,
+        'D' => RxClassItem::NonDigit,
+        'w' => RxClassItem::Word,
+        'W' => RxClassItem::NonWord,
+        's' => RxClassItem::Space,
+        'S' => RxClassItem::NonSpace,
+        'n' => RxClassItem::Single('\n'),
+        'r' => RxClassItem::Single('\r'),
+        't' => RxClassItem::Single('\t'),
+        other => RxClassItem::Single(other),
+    }
+}
+
+fn parse_rx_class(chars: &[char], idx: &mut usize) -> RxMatcher {
+    let mut negated = false;
+    if *idx < chars.len() && chars[*idx] == '^' {
+        negated = true;
+        *idx += 1;
+    }
+    let mut items = Vec::new();
+    let mut first = true;
+    while *idx < chars.len() {
+        let ch = chars[*idx];
+        if ch == ']' && !first {
+            *idx += 1;
+            return RxMatcher::Class { items, negated };
+        }
+        first = false;
+        if ch == '\\' {
+            *idx += 1;
+            let esc_item = parse_rx_escape(chars, idx);
+            if let RxClassItem::Single(lo) = esc_item
+                && *idx + 1 < chars.len()
+                && chars[*idx] == '-'
+                && chars[*idx + 1] != ']'
+            {
+                *idx += 1;
+                let hi = if chars[*idx] == '\\' {
+                    *idx += 1;
+                    match parse_rx_escape(chars, idx) {
+                        RxClassItem::Single(c) => c,
+                        _ => '-',
+                    }
+                } else {
+                    let c = chars[*idx];
+                    *idx += 1;
+                    c
+                };
+                items.push(RxClassItem::Range(lo, hi));
+            } else {
+                items.push(esc_item);
+            }
+            continue;
+        }
+        *idx += 1;
+        if *idx + 1 < chars.len() && chars[*idx] == '-' && chars[*idx + 1] != ']' {
+            *idx += 1;
+            let hi = if chars[*idx] == '\\' {
+                *idx += 1;
+                match parse_rx_escape(chars, idx) {
+                    RxClassItem::Single(c) => c,
+                    _ => '-',
+                }
+            } else {
+                let c = chars[*idx];
+                *idx += 1;
+                c
+            };
+            items.push(RxClassItem::Range(ch, hi));
+        } else {
+            items.push(RxClassItem::Single(ch));
+        }
+    }
+    RxMatcher::Class { items, negated }
+}
+
+fn parse_rx_quantifier(chars: &[char], idx: &mut usize) -> (usize, Option<usize>, bool) {
+    if *idx >= chars.len() {
+        return (1, Some(1), false);
+    }
+    let (min, max) = match chars[*idx] {
+        '*' => {
+            *idx += 1;
+            (0, None)
+        }
+        '+' => {
+            *idx += 1;
+            (1, None)
+        }
+        '?' => {
+            *idx += 1;
+            (0, Some(1))
+        }
+        '{' => {
+            let save = *idx;
+            *idx += 1;
+            let s0 = *idx;
+            while *idx < chars.len() && chars[*idx].is_ascii_digit() {
+                *idx += 1;
+            }
+            let min_opt = std::str::from_utf8(
+                &chars[s0..*idx]
+                    .iter()
+                    .map(|c| *c as u8)
+                    .collect::<Vec<_>>(),
+            )
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok());
+            if let Some(m) = min_opt.filter(|_| s0 < *idx) {
+                if *idx < chars.len() && chars[*idx] == '}' {
+                    *idx += 1;
+                    (m.min(1000), Some(m.min(1000)))
+                } else if *idx < chars.len() && chars[*idx] == ',' {
+                    *idx += 1;
+                    if *idx < chars.len() && chars[*idx] == '}' {
+                        *idx += 1;
+                        (m.min(1000), None)
+                    } else {
+                        let s1 = *idx;
+                        while *idx < chars.len() && chars[*idx].is_ascii_digit() {
+                            *idx += 1;
+                        }
+                        let max_opt = chars[s1..*idx]
+                            .iter()
+                            .collect::<String>()
+                            .parse::<usize>()
+                            .ok();
+                        if *idx < chars.len()
+                            && chars[*idx] == '}'
+                            && let Some(mx) = max_opt
+                        {
+                            *idx += 1;
+                            (m.min(1000), Some(mx.max(m).min(1000)))
+                        } else {
+                            *idx = save;
+                            return (1, Some(1), false);
+                        }
+                    }
+                } else {
+                    *idx = save;
+                    return (1, Some(1), false);
+                }
+            } else {
+                *idx = save;
+                return (1, Some(1), false);
+            }
+        }
+        _ => return (1, Some(1), false),
+    };
+    let mut lazy = false;
+    if *idx < chars.len() && chars[*idx] == '?' {
+        lazy = true;
+        *idx += 1;
+    }
+    (min, max, lazy)
+}
+
+fn parse_rx_branches(
+    chars: &[char],
+    idx: &mut usize,
+    stop_rparen: bool,
+    cap_count: &mut usize,
+) -> Vec<Vec<RxAtom>> {
+    let mut branches = Vec::new();
+    let mut cur = Vec::new();
+    while *idx < chars.len() {
+        let ch = chars[*idx];
+        if stop_rparen && ch == ')' {
+            *idx += 1;
+            branches.push(cur);
+            return branches;
+        }
+        if ch == '|' {
+            *idx += 1;
+            branches.push(std::mem::take(&mut cur));
+            continue;
+        }
+        let kind = match ch {
+            '^' => {
+                *idx += 1;
+                cur.push(RxAtom {
+                    kind: RxMatcher::AnchorStart,
+                    min: 1,
+                    max: Some(1),
+                    lazy: false,
+                });
+                continue;
+            }
+            '$' => {
+                *idx += 1;
+                cur.push(RxAtom {
+                    kind: RxMatcher::AnchorEnd,
+                    min: 1,
+                    max: Some(1),
+                    lazy: false,
+                });
+                continue;
+            }
+            '.' => {
+                *idx += 1;
+                RxMatcher::AnyChar
+            }
+            '[' => {
+                *idx += 1;
+                parse_rx_class(chars, idx)
+            }
+            '(' => {
+                *idx += 1;
+                let cap_idx = if *idx + 1 < chars.len()
+                    && chars[*idx] == '?'
+                    && chars[*idx + 1] == ':'
+                {
+                    *idx += 2;
+                    None
+                } else {
+                    *cap_count += 1;
+                    Some(*cap_count)
+                };
+                let sub_branches = parse_rx_branches(chars, idx, true, cap_count);
+                RxMatcher::Group {
+                    cap_idx,
+                    branches: sub_branches,
+                }
+            }
+            '\\' => {
+                *idx += 1;
+                if *idx < chars.len() && chars[*idx] == 'b' {
+                    *idx += 1;
+                    cur.push(RxAtom {
+                        kind: RxMatcher::WordBoundary(true),
+                        min: 1,
+                        max: Some(1),
+                        lazy: false,
+                    });
+                    continue;
+                }
+                if *idx < chars.len() && chars[*idx] == 'B' {
+                    *idx += 1;
+                    cur.push(RxAtom {
+                        kind: RxMatcher::WordBoundary(false),
+                        min: 1,
+                        max: Some(1),
+                        lazy: false,
+                    });
+                    continue;
+                }
+                RxMatcher::Char(parse_rx_escape(chars, idx))
+            }
+            other => {
+                *idx += 1;
+                RxMatcher::Char(RxClassItem::Single(other))
+            }
+        };
+        let (min, max, lazy) = parse_rx_quantifier(chars, idx);
+        cur.push(RxAtom {
+            kind,
+            min,
+            max,
+            lazy,
+        });
+    }
+    branches.push(cur);
+    branches
+}
+
+struct CompiledRx {
+    branches: Vec<Vec<RxAtom>>,
+    cap_count: usize,
+    flags: RxFlags,
+}
+
+fn compile_rx(pattern: &str, flags: &str) -> CompiledRx {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut idx = 0;
+    let mut cap_count = 0;
+    let branches = parse_rx_branches(&chars, &mut idx, false, &mut cap_count);
+    CompiledRx {
+        branches,
+        cap_count,
+        flags: RxFlags::parse(flags),
+    }
+}
+
+fn rx_eval_seq(
+    seq: &[RxAtom],
+    atom_idx: usize,
+    pos: usize,
+    input: &[char],
+    flags: RxFlags,
+    caps: &mut Vec<Option<String>>,
+    budget: &mut usize,
+) -> Option<usize> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+
+    let Some(atom) = seq.get(atom_idx) else {
+        return Some(pos);
+    };
+
+    if matches!(
+        atom.kind,
+        RxMatcher::AnchorStart | RxMatcher::AnchorEnd | RxMatcher::WordBoundary(_)
+    ) {
+        let ok = match atom.kind {
+            RxMatcher::AnchorStart => {
+                pos == 0 || (flags.multiline && pos > 0 && input[pos - 1] == '\n')
+            }
+            RxMatcher::AnchorEnd => {
+                pos == input.len() || (flags.multiline && pos < input.len() && input[pos] == '\n')
+            }
+            RxMatcher::WordBoundary(expect_boundary) => {
+                let left_w = pos > 0 && is_word_char(input[pos - 1]);
+                let right_w = pos < input.len() && is_word_char(input[pos]);
+                (left_w != right_w) == expect_boundary
+            }
+            _ => false,
+        };
+        return if ok {
+            rx_eval_seq(seq, atom_idx + 1, pos, input, flags, caps, budget)
+        } else {
+            None
+        };
+    }
+
+    rx_eval_repeat(
+        seq,
+        atom_idx,
+        atom,
+        0,
+        pos,
+        input,
+        flags,
+        caps,
+        budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rx_eval_repeat(
+    seq: &[RxAtom],
+    atom_idx: usize,
+    atom: &RxAtom,
+    rep_count: usize,
+    pos: usize,
+    input: &[char],
+    flags: RxFlags,
+    caps: &mut Vec<Option<String>>,
+    budget: &mut usize,
+) -> Option<usize> {
+    if *budget == 0 {
+        return None;
+    }
+
+    if atom.lazy && rep_count >= atom.min {
+        let saved_caps = caps.clone();
+        if let Some(end_p) = rx_eval_seq(seq, atom_idx + 1, pos, input, flags, caps, budget) {
+            return Some(end_p);
+        }
+        *caps = saved_caps;
+    }
+
+    let can_more = atom.max.is_none_or(|mx| rep_count < mx);
+    if can_more {
+        let saved_caps = caps.clone();
+        match &atom.kind {
+            RxMatcher::AnyChar | RxMatcher::Char(_) | RxMatcher::Class { .. } => {
+                if pos < input.len() {
+                    let ch = input[pos];
+                    let matched = match &atom.kind {
+                        RxMatcher::AnyChar => flags.dotall || (ch != '\n' && ch != '\r'),
+                        RxMatcher::Char(item) => match_class_item(ch, item, flags.icase),
+                        RxMatcher::Class { items, negated } => {
+                            let any = items
+                                .iter()
+                                .any(|it| match_class_item(ch, it, flags.icase));
+                            any != *negated
+                        }
+                        _ => false,
+                    };
+                    if matched
+                        && let Some(end_p) = rx_eval_repeat(
+                            seq,
+                            atom_idx,
+                            atom,
+                            rep_count + 1,
+                            pos + 1,
+                            input,
+                            flags,
+                            caps,
+                            budget,
+                        )
+                    {
+                        return Some(end_p);
+                    }
+                }
+            }
+            RxMatcher::Group { cap_idx, branches } => {
+                for br in branches {
+                    let br_caps = caps.clone();
+                    if let Some(mid_pos) = rx_eval_seq(br, 0, pos, input, flags, caps, budget) {
+                        if let Some(ci) = cap_idx
+                            && *ci < caps.len()
+                        {
+                            caps[*ci] = Some(input[pos..mid_pos].iter().collect());
+                        }
+                        // Sıfır genişlikte sonsuz döngüyü önle (`(?:)*` vb.)
+                        if mid_pos == pos && rep_count >= atom.min {
+                            *caps = br_caps;
+                            continue;
+                        }
+                        if let Some(end_p) = rx_eval_repeat(
+                            seq,
+                            atom_idx,
+                            atom,
+                            rep_count + 1,
+                            mid_pos,
+                            input,
+                            flags,
+                            caps,
+                            budget,
+                        ) {
+                            return Some(end_p);
+                        }
+                    }
+                    *caps = br_caps;
+                }
+            }
+            _ => {}
+        }
+        *caps = saved_caps;
+    }
+
+    if !atom.lazy && rep_count >= atom.min {
+        return rx_eval_seq(seq, atom_idx + 1, pos, input, flags, caps, budget);
+    }
+    None
+}
+
+fn rx_match_at(
+    rx: &CompiledRx,
+    input: &[char],
+    start: usize,
+) -> Option<(usize, Vec<Option<String>>)> {
+    for br in &rx.branches {
+        let mut caps = vec![None; rx.cap_count + 1];
+        let mut budget = 200_000usize;
+        if let Some(end_pos) = rx_eval_seq(br, 0, start, input, rx.flags, &mut caps, &mut budget) {
+            caps[0] = Some(input[start..end_pos].iter().collect());
+            return Some((end_pos, caps));
+        }
+    }
+    None
+}
+
+fn regex_exec(pattern: &str, flags: &str, input: &str) -> Option<(usize, usize, Vec<Option<String>>)> {
+    let rx = compile_rx(pattern, flags);
+    let chars: Vec<char> = input.chars().collect();
+    for start in 0..=chars.len() {
+        if let Some((end, caps)) = rx_match_at(&rx, &chars, start) {
+            return Some((start, end, caps));
+        }
+    }
+    None
+}
+
+fn regex_test(pattern: &str, flags: &str, input: &str) -> bool {
+    regex_exec(pattern, flags, input).is_some()
+}
+
+fn regex_find_all(
+    pattern: &str,
+    flags: &str,
+    input: &str,
+) -> Vec<(usize, usize, Vec<Option<String>>)> {
+    let rx = compile_rx(pattern, flags);
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos <= chars.len() {
+        let mut found = None;
+        for start in pos..=chars.len() {
+            if let Some((end, caps)) = rx_match_at(&rx, &chars, start) {
+                found = Some((start, end, caps));
+                break;
+            }
+        }
+        let Some((st, en, caps)) = found else {
+            break;
+        };
+        out.push((st, en, caps));
+        pos = if en > st { en } else { en + 1 };
+    }
+    out
+}
+
+fn expand_regex_replacement(repl: &str, caps: &[Option<String>]) -> String {
+    let chars: Vec<char> = repl.chars().collect();
+    let mut out = String::with_capacity(repl.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '$' && i + 1 < chars.len() {
+            match chars[i + 1] {
+                '$' => {
+                    out.push('$');
+                    i += 2;
+                    continue;
+                }
+                '&' => {
+                    if let Some(full) = caps.first().and_then(|c| c.as_deref()) {
+                        out.push_str(full);
+                    }
+                    i += 2;
+                    continue;
+                }
+                d @ '1'..='9' => {
+                    let gi = (d as usize) - ('0' as usize);
+                    if let Some(val) = caps.get(gi).and_then(|c| c.as_deref()) {
+                        out.push_str(val);
+                    }
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn regex_replace(input: &str, pattern: &str, flags: &str, repl: &str, global: bool) -> String {
+    let matches = if global {
+        regex_find_all(pattern, flags, input)
+    } else {
+        regex_exec(pattern, flags, input).into_iter().collect()
+    };
+    if matches.is_empty() {
+        return input.to_string();
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    for (st, en, caps) in matches {
+        if st >= cursor {
+            out.extend(&chars[cursor..st]);
+            out.push_str(&expand_regex_replacement(repl, &caps));
+            cursor = en;
+        }
+    }
+    if cursor < chars.len() {
+        out.extend(&chars[cursor..]);
+    }
+    out
+}
+
+fn regex_split(input: &str, pattern: &str, flags: &str) -> Vec<String> {
+    let matches = regex_find_all(pattern, flags, input);
+    if matches.is_empty() {
+        return vec![input.to_string()];
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    for (st, en, _) in matches {
+        if st >= cursor {
+            out.push(chars[cursor..st].iter().collect());
+            cursor = en;
+        }
+    }
+    out.push(chars[cursor..].iter().collect());
     out
 }
 
@@ -9212,5 +10542,81 @@ mod tests {
         );
         assert_eq!(js.pending_scroll_y, Some(320));
         assert_eq!(js.pending_scroll_target.as_deref(), Some("hedef"));
+    }
+
+    #[test]
+    fn test_v053_promise_race_allsettled_sort_flat_regex_ve_raf() {
+        let mut js = JsRuntime::new();
+        let mut dom = parse_html(
+            "<html><body><p id=\"p\">-</p><p id=\"a\">-</p><p id=\"r\">-</p><p id=\"f\">-</p></body></html>",
+        );
+
+        let p_fast = js.alloc_promise();
+        let p_slow = js.alloc_promise();
+        let p_fail = js.alloc_promise();
+        js.variables.insert("pFast".to_string(), JsValue::Promise(p_fast));
+        js.variables.insert("pSlow".to_string(), JsValue::Promise(p_slow));
+        js.variables.insert("pFail".to_string(), JsValue::Promise(p_fail));
+
+        js.eval(
+            r##"
+            Promise.race([pFast, pSlow]).then(v => {
+                document.getElementById("p").innerText = "race:" + v;
+            });
+            Promise.allSettled([Promise.resolve("ok"), pFail]).then(sonuclar => {
+                document.getElementById("a").innerText =
+                    sonuclar.map(r => r.status == "fulfilled" ? r.value : r.reason).join("|");
+            });
+
+            const sayilar = [10, 2, 30, 5];
+            sayilar.sort((a, b) => a - b);
+            const lex = [10, 2, 30].sort().join(",");
+            const icice = [1, [2, [3, 4]]].flat(2);
+            const cift = [1, 2, 3].flatMap(x => [x, x * 10]);
+
+            const bol = 20 / 4;
+            const re = /anka-(\d+)/gi;
+            const tarihRe = new RegExp("^(\\d{4})-(\\d{2})$");
+            const metin = "Anka-10 ve ANKA-25";
+            const eslesen = metin.match(re);
+            const degisen = "2026-12".replace(tarihRe, "$2/$1");
+            const parcali = "a,  b , c".split(/\s*,\s*/).join("+");
+            const testOk = re.test("anka-99") && !re.test("tarayici");
+
+            const rafId = requestAnimationFrame(ts => {
+                document.getElementById("f").innerText = "raf:" + (ts > 0 && performance.now() >= ts);
+            });
+            const iptalId = requestAnimationFrame(() => {
+                document.getElementById("f").innerText = "IPTAL_EDILMELIYDI";
+            });
+            cancelAnimationFrame(iptalId);
+
+            document.getElementById("r").innerText =
+                `${sayilar.join(",")}|${lex}|${icice.join(",")}|${cift.join(",")}|${bol}|${eslesen.join("+")}|${degisen}|${parcali}|${testOk}|${rafId > 0}`;
+            "##,
+            &mut dom,
+        );
+
+        js.resolve_promise(p_fast, JsValue::Str("birinci".to_string()), &mut dom);
+        js.resolve_promise(p_slow, JsValue::Str("ikinci".to_string()), &mut dom);
+        js.reject_promise(p_fail, JsValue::Str("hata42".to_string()), &mut dom);
+        js.tick_timers(&mut dom, 16);
+
+        assert_eq!(
+            dom.find_by_id_mut("p").unwrap().get_text(),
+            "race:birinci"
+        );
+        assert_eq!(
+            dom.find_by_id_mut("a").unwrap().get_text(),
+            "ok|hata42"
+        );
+        assert_eq!(
+            dom.find_by_id_mut("r").unwrap().get_text(),
+            "2,5,10,30|10,2,30|1,2,3,4|1,10,2,20,3,30|5|Anka-10+ANKA-25|12/2026|a+b+c|true|true"
+        );
+        assert_eq!(
+            dom.find_by_id_mut("f").unwrap().get_text(),
+            "raf:true"
+        );
     }
 }

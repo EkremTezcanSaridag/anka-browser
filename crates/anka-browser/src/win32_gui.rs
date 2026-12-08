@@ -93,6 +93,7 @@ const VK_DELETE: usize = 0x2E;
 const VK_NUMPAD0: usize = 0x60;
 const VK_ADD: usize = 0x6B;
 const VK_SUBTRACT: usize = 0x6D;
+const VK_F3: usize = 0x72;
 const VK_F5: usize = 0x74;
 const VK_F9: usize = 0x78;
 const VK_F12: usize = 0x7B;
@@ -387,6 +388,8 @@ unsafe extern "system" {
     fn SaveDC(hdc: HDC) -> i32;
     fn RestoreDC(hdc: HDC, nSavedDC: i32) -> i32;
     fn IntersectClipRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+    fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> HGDIOBJ;
+    fn ExtSelectClipRgn(hdc: HDC, hrgn: HGDIOBJ, mode: i32) -> i32;
     fn SetGraphicsMode(hdc: HDC, iMode: i32) -> i32;
     fn SetWorldTransform(hdc: HDC, lpxf: *const XFORM) -> i32;
     fn CreateFontW(
@@ -3312,13 +3315,22 @@ unsafe extern "system" fn wnd_proc(
                                     cy0 - scroll_y
                                 };
                                 let dc_c = SaveDC(hdc);
-                                IntersectClipRect(
-                                    hdc,
-                                    scale_px(cx0 + 4, zoom),
-                                    canvas_top + scale_px(clip_top_l, zoom) - pad_y,
-                                    scale_px(cx1 + 4, zoom).min(client.right - 16),
-                                    canvas_top + scale_px(clip_top_l + (cy1 - cy0).max(1), zoom),
-                                );
+                                let cl_l = scale_px(cx0 + 4, zoom);
+                                let cl_t = canvas_top + scale_px(clip_top_l, zoom) - pad_y;
+                                let cl_r = scale_px(cx1 + 4, zoom).min(client.right - 16);
+                                let cl_b = canvas_top + scale_px(clip_top_l + (cy1 - cy0).max(1), zoom);
+                                if komut.clip_radius > 0 {
+                                    let rr = (scale_px(komut.clip_radius as i32, zoom) * 2).max(2);
+                                    let rgn = CreateRoundRectRgn(cl_l, cl_t, cl_r, cl_b, rr, rr);
+                                    if !rgn.is_null() {
+                                        ExtSelectClipRgn(hdc, rgn, 1); // RGN_AND
+                                        DeleteObject(rgn);
+                                    } else {
+                                        IntersectClipRect(hdc, cl_l, cl_t, cl_r, cl_b);
+                                    }
+                                } else {
+                                    IntersectClipRect(hdc, cl_l, cl_t, cl_r, cl_b);
+                                }
                                 Some(dc_c)
                             } else {
                                 None
@@ -4536,6 +4548,22 @@ pub fn pencereyi_baslat(baslangic_adresi: &str) {
                         ID_BTN_FIND_NEXT
                     };
                     SendMessageW(hwnd, WM_COMMAND, cmd, 0);
+                    continue;
+                } else if msg.wParam == VK_F3 || (ctrl && msg.wParam == b'G' as usize) {
+                    if let Ok(mut guard) = DURUM.lock()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        if st.state.is_find_open() {
+                            st.state.find_next(shift);
+                            pencereyi_yenile(hwnd, st);
+                        } else {
+                            st.state.open_find();
+                            pencereyi_yenile(hwnd, st);
+                            if st.find_edit != 0 {
+                                SetFocus(st.find_edit as HWND);
+                            }
+                        }
+                    }
                     continue;
                 } else if msg.wParam == VK_F9 || (ctrl && shift && msg.wParam == b'R' as usize) {
                     SendMessageW(hwnd, WM_COMMAND, ID_BTN_READER, 0);

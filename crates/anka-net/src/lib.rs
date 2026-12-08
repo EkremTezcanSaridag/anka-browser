@@ -241,18 +241,28 @@ fn fetch_request_with_control(
     let mut redirect_jar = cookies.is_none().then(cookies::CookieJar::new);
     let mut redirect_set_cookies: Vec<(String, String)> = Vec::new();
 
-    for _ in 0..=MAX_REDIRECTS {
+    let initial_site = url.host.clone();
+    for hop_idx in 0..=MAX_REDIRECTS {
         if shield_enabled && shield::is_blocked_url(&current_url) {
             return Err(NetError::BlockedByShield(current_url.host));
         }
 
+        let initiator_host = (hop_idx > 0 && !cookies::is_same_site(&current_url.host, &initial_site))
+            .then_some(initial_site.as_str());
         let cookie_header = cookies
             .as_deref()
-            .and_then(|jar| jar.cookie_header_for(&current_url))
+            .and_then(|jar| {
+                jar.cookie_header_for_context(&current_url, initiator_host, true, &current_method)
+            })
             .or_else(|| {
-                let hop_cookies = redirect_jar
-                    .as_ref()
-                    .and_then(|jar| jar.cookie_header_for(&current_url));
+                let hop_cookies = redirect_jar.as_ref().and_then(|jar| {
+                    jar.cookie_header_for_context(
+                        &current_url,
+                        initiator_host,
+                        true,
+                        &current_method,
+                    )
+                });
                 match (cookie_override, hop_cookies) {
                     (Some(base), Some(hop)) if !base.is_empty() => Some(format!("{base}; {hop}")),
                     (Some(base), _) if !base.is_empty() => Some(base.to_string()),
@@ -383,7 +393,7 @@ pub(crate) fn build_http_request_with_conn(
         None => url.path.clone(),
     };
     let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.5.2 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.5.3 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
         method, request_path, url.host
     );
     if accept_gzip {
@@ -852,9 +862,11 @@ pub struct CachedEntry {
     pub last_modified: Option<String>,
     pub expires_at: Option<std::time::Instant>,
     pub stale_until: Option<std::time::Instant>,
+    pub last_accessed: u64,
     pub response: HttpResponse,
 }
 
+const MAX_MEMORY_CACHE_ENTRIES: usize = 128;
 const MAX_DISK_CACHE_ENTRIES: usize = 64;
 const MAX_DISK_BODY_BYTES: usize = 512 * 1024;
 
@@ -918,30 +930,105 @@ pub fn default_http_cache_path() -> Option<PathBuf> {
     None
 }
 
-/// Tarayıcı sekmesi/işçisi için bellek içi + opsiyonel kalıcı disk HTTP önbelleği (`max-age` + `stale-while-revalidate` + `304`).
-#[derive(Debug, Default, Clone)]
+/// Tarayıcı sekmesi/işçisi için bellek içi + opsiyonel kalıcı disk HTTP önbelleği (`max-age` + `stale-while-revalidate` + `304` + LRU).
+#[derive(Debug, Clone)]
 pub struct HttpCache {
     entries: std::collections::HashMap<String, CachedEntry>,
     swr_updates: Arc<Mutex<HashMap<String, CachedEntry>>>,
     swr_inflight: Arc<Mutex<HashSet<String>>>,
     disk_path: Option<PathBuf>,
+    max_memory_entries: usize,
+    max_disk_entries: usize,
+    access_seq: u64,
     pub hits: u64,
     pub misses: u64,
 }
 
+impl Default for HttpCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HttpCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            entries: std::collections::HashMap::new(),
+            swr_updates: Arc::new(Mutex::new(HashMap::new())),
+            swr_inflight: Arc::new(Mutex::new(HashSet::new())),
+            disk_path: None,
+            max_memory_entries: MAX_MEMORY_CACHE_ENTRIES,
+            max_disk_entries: MAX_DISK_CACHE_ENTRIES,
+            access_seq: 0,
+            hits: 0,
+            misses: 0,
+        }
     }
 
     /// Disk tabanlı kalıcı HTTP önbelleği (`http_cache.tsv`) yükler veya oluşturur.
     pub fn with_disk_path(path: PathBuf) -> Self {
         let mut cache = Self {
             disk_path: Some(path),
-            ..Self::default()
+            ..Self::new()
         };
         cache.load_from_disk();
         cache
+    }
+
+    /// Bellek ve disk önbelleği kapasite sınırlarını yapılandırır ve aşan eski kayıtları tahliye eder.
+    pub fn set_limits(&mut self, max_memory: usize, max_disk: usize) {
+        self.max_memory_entries = max_memory.max(1);
+        self.max_disk_entries = max_disk;
+        if self.evict_lru_if_needed() > 0 {
+            self.persist_to_disk();
+        }
+    }
+
+    fn next_access_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.saturating_add(1);
+        self.access_seq
+    }
+
+    fn is_dead_entry(entry: &CachedEntry, now: Instant) -> bool {
+        let has_validator = entry.etag.is_some() || entry.last_modified.is_some();
+        if has_validator {
+            return false;
+        }
+        let fresh = entry.expires_at.is_some_and(|exp| now < exp);
+        let stale = entry.stale_until.is_some_and(|st| now < st);
+        !fresh && !stale
+    }
+
+    /// Süresi tamamen dolmuş ve `ETag` / `Last-Modified` doğrulayıcısı taşımayan ölü kayıtları temizler.
+    pub fn prune_expired(&mut self) -> usize {
+        let before = self.entries.len();
+        let now = Instant::now();
+        self.entries
+            .retain(|_, entry| !Self::is_dead_entry(entry, now));
+        let removed = before.saturating_sub(self.entries.len());
+        if removed > 0 {
+            self.persist_to_disk();
+        }
+        removed
+    }
+
+    fn evict_lru_if_needed(&mut self) -> usize {
+        let now = Instant::now();
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, entry| !Self::is_dead_entry(entry, now));
+        while self.entries.len() > self.max_memory_entries {
+            let Some(victim_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(k, e)| (e.last_accessed, k.as_str()))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&victim_key);
+        }
+        before.saturating_sub(self.entries.len())
     }
 
     fn load_from_disk(&mut self) {
@@ -951,7 +1038,12 @@ impl HttpCache {
         };
         let now_inst = Instant::now();
         let now_epoch = epoch_secs_now();
+        let mut loaded_lines: Vec<(String, CachedEntry)> = Vec::new();
+        let cap = self.max_disk_entries.min(self.max_memory_entries);
         for line in raw.lines() {
+            if loaded_lines.len() >= cap {
+                break;
+            }
             let cols: Vec<&str> = line.split('\t').collect();
             if cols.len() < 8 {
                 continue;
@@ -988,24 +1080,28 @@ impl HttpCache {
             let stale_until = (stale_epoch > now_epoch)
                 .then(|| now_inst + Duration::from_secs(stale_epoch - now_epoch));
             let body = String::from_utf8_lossy(&raw_body).into_owned();
-            self.entries.insert(
-                url.to_string(),
-                CachedEntry {
-                    etag,
-                    last_modified,
-                    expires_at,
-                    stale_until,
-                    response: HttpResponse {
-                        status_code,
-                        headers,
-                        body,
-                        raw_body,
-                    },
+            let entry = CachedEntry {
+                etag,
+                last_modified,
+                expires_at,
+                stale_until,
+                last_accessed: 0,
+                response: HttpResponse {
+                    status_code,
+                    headers,
+                    body,
+                    raw_body,
                 },
-            );
-            if self.entries.len() >= MAX_DISK_CACHE_ENTRIES {
-                break;
+            };
+            if Self::is_dead_entry(&entry, now_inst) {
+                continue;
             }
+            loaded_lines.push((url.to_string(), entry));
+        }
+        // `http_cache.tsv` en güncel erişimden eskiye sıralı olduğu için sıra numarasını tersinden ver:
+        for (url, mut entry) in loaded_lines.into_iter().rev() {
+            entry.last_accessed = self.next_access_seq();
+            self.entries.insert(url, entry);
         }
     }
 
@@ -1016,15 +1112,16 @@ impl HttpCache {
         }
         let now_inst = Instant::now();
         let now_epoch = epoch_secs_now();
+        let mut sorted: Vec<(&String, &CachedEntry)> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| {
+                e.response.raw_body.len() <= MAX_DISK_BODY_BYTES && !Self::is_dead_entry(e, now_inst)
+            })
+            .collect();
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.1.last_accessed));
         let mut out = String::new();
-        let mut written = 0usize;
-        for (url, entry) in &self.entries {
-            if written >= MAX_DISK_CACHE_ENTRIES {
-                break;
-            }
-            if entry.response.raw_body.len() > MAX_DISK_BODY_BYTES {
-                continue;
-            }
+        for (url, entry) in sorted.into_iter().take(self.max_disk_entries) {
             let exp_epoch = entry
                 .expires_at
                 .and_then(|e| e.checked_duration_since(now_inst))
@@ -1048,7 +1145,6 @@ impl HttpCache {
                 "{clean_url}\t{}\t{exp_epoch}\t{stale_epoch}\t{etag_hex}\t{lm_hex}\t{hdr_hex}\t{body_hex}\n",
                 entry.response.status_code
             ));
-            written += 1;
         }
         let _ = std::fs::write(path, out);
     }
@@ -1061,11 +1157,13 @@ impl HttpCache {
             guard.drain().collect()
         };
         let mut changed = false;
-        for (k, entry) in pending {
+        for (k, mut entry) in pending {
+            entry.last_accessed = self.next_access_seq();
             self.entries.insert(k, entry);
             changed = true;
         }
         if changed {
+            self.evict_lru_if_needed();
             self.persist_to_disk();
         }
     }
@@ -1089,6 +1187,7 @@ impl HttpCache {
             last_modified,
             expires_at,
             stale_until,
+            last_accessed: 0,
             response,
         }
     }
@@ -1098,15 +1197,20 @@ impl HttpCache {
     fn fresh_or_stale_entry(&mut self, url: &str) -> Option<(HttpResponse, bool)> {
         self.drain_swr_updates();
         let now = std::time::Instant::now();
-        let state = match self.entries.get(url) {
+        let seq = self.next_access_seq();
+        let state = match self.entries.get_mut(url) {
             Some(entry) => {
                 if entry.expires_at.is_some_and(|exp| now < exp) {
+                    entry.last_accessed = seq;
+                    let resp = entry.response.clone();
                     self.hits += 1;
-                    return Some((entry.response.clone(), false));
+                    return Some((resp, false));
                 }
                 if entry.stale_until.is_some_and(|stale| now < stale) {
+                    entry.last_accessed = seq;
+                    let resp = entry.response.clone();
                     self.hits += 1;
-                    return Some((entry.response.clone(), true));
+                    return Some((resp, true));
                 }
                 false
             }
@@ -1221,7 +1325,7 @@ impl HttpCache {
         let (no_store, max_age, swr) = parse_cache_control(&response);
 
         if response.status_code == 304
-            && let Some(cached) = self.entries.get_mut(url)
+            && let Some(cached_existing) = self.entries.get(url).cloned()
         {
             if no_store {
                 self.entries.remove(url);
@@ -1229,16 +1333,23 @@ impl HttpCache {
                 self.persist_to_disk();
                 return (response, false);
             }
-            let updated = Self::build_cached_entry(
-                response.get_header("etag").map(str::to_string).or(cached.etag.clone()),
-                response.get_header("last-modified").map(str::to_string).or(cached.last_modified.clone()),
+            let mut updated = Self::build_cached_entry(
+                response
+                    .get_header("etag")
+                    .map(str::to_string)
+                    .or(cached_existing.etag),
+                response
+                    .get_header("last-modified")
+                    .map(str::to_string)
+                    .or(cached_existing.last_modified),
                 max_age,
                 swr,
-                cached.response.clone(),
+                cached_existing.response,
             );
-            *cached = updated;
+            updated.last_accessed = self.next_access_seq();
+            let resp_out = updated.response.clone();
+            self.entries.insert(url.to_string(), updated);
             self.hits += 1;
-            let resp_out = cached.response.clone();
             self.persist_to_disk();
             return (resp_out, true);
         }
@@ -1254,13 +1365,16 @@ impl HttpCache {
         if (200..=299).contains(&response.status_code) {
             let etag = response.get_header("etag").map(str::to_string);
             let last_modified = response.get_header("last-modified").map(str::to_string);
-            let entry = Self::build_cached_entry(etag, last_modified, max_age, swr, response.clone());
+            let mut entry =
+                Self::build_cached_entry(etag, last_modified, max_age, swr, response.clone());
             if entry.etag.is_some()
                 || entry.last_modified.is_some()
                 || entry.expires_at.is_some()
                 || entry.stale_until.is_some()
             {
+                entry.last_accessed = self.next_access_seq();
                 self.entries.insert(url.to_string(), entry);
+                self.evict_lru_if_needed();
                 self.persist_to_disk();
             }
         }
@@ -2054,6 +2168,93 @@ mod tests {
         assert_eq!(r3.body, "EtagGovde");
 
         srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_http_cache_if_modified_since_ve_lru_tahliye() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let lm = "Wed, 01 Dec 2026 10:00:00 GMT";
+        let srv = std::thread::spawn(move || {
+            for step in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if step == 0 {
+                    let body = "LastModifiedGovde";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nLast-Modified: {lm}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else {
+                    assert!(
+                        req.contains(&format!("If-Modified-Since: {lm}")),
+                        "If-Modified-Since bekleniyordu: {req}"
+                    );
+                    let resp = "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n";
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("anka_lru_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache_file = dir.join("http_cache.tsv");
+
+        let mut cache = HttpCache::with_disk_path(cache_file.clone());
+        let lm_url = Url::parse(&format!("http://127.0.0.1:{port}/ims.txt")).unwrap();
+        let (r1, hit1) = fetch_with_cache(&mut cache, &lm_url, "GET", None, None, None, false).unwrap();
+        assert!(!hit1);
+        assert_eq!(r1.body, "LastModifiedGovde");
+
+        let (r2, hit2) = fetch_with_cache(&mut cache, &lm_url, "GET", None, None, None, false).unwrap();
+        assert!(hit2);
+        assert_eq!(r2.body, "LastModifiedGovde");
+        srv.join().unwrap();
+
+        // LRU sınırını 2'ye çek ve 3 kayıt ekle; ilk erişilip dokunulan kayıt kalmalı, ikinci tahliye edilmeli:
+        cache.clear();
+        cache.set_limits(2, 2);
+        for (idx, ep) in ["a", "b"].iter().enumerate() {
+            let u = format!("http://127.0.0.1:{port}/{ep}");
+            cache.resolve_or_store(
+                &u,
+                "GET",
+                HttpResponse {
+                    status_code: 200,
+                    headers: vec![("Cache-Control".to_string(), "max-age=300".to_string())],
+                    body: format!("body-{idx}"),
+                    raw_body: format!("body-{idx}").into_bytes(),
+                },
+            );
+        }
+        // `a`'ya yeniden dokun ki MRU olsun; `b` LRU kalsın:
+        assert!(cache.fresh_entry(&format!("http://127.0.0.1:{port}/a")).is_some());
+        cache.resolve_or_store(
+            &format!("http://127.0.0.1:{port}/c"),
+            "GET",
+            HttpResponse {
+                status_code: 200,
+                headers: vec![("Cache-Control".to_string(), "max-age=300".to_string())],
+                body: "body-c".to_string(),
+                raw_body: b"body-c".to_vec(),
+            },
+        );
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&format!("http://127.0.0.1:{port}/a")).is_some());
+        assert!(cache.get(&format!("http://127.0.0.1:{port}/b")).is_none());
+        assert!(cache.get(&format!("http://127.0.0.1:{port}/c")).is_some());
+
+        // Disk dosyasından yüklenen örnekte `a` ve `c` korunmuş olmalı:
+        let reloaded = HttpCache::with_disk_path(cache_file);
+        assert_eq!(reloaded.len(), 2);
+        assert!(reloaded.get(&format!("http://127.0.0.1:{port}/a")).is_some());
+        assert!(reloaded.get(&format!("http://127.0.0.1:{port}/c")).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
