@@ -213,7 +213,14 @@ pub fn request_https_with_headers(
                 headers.push(("Set-Cookie".to_string(), val));
             }
         }
-        for header_name in ["ETag", "Last-Modified", "Content-Type"] {
+        for header_name in [
+            "ETag",
+            "Last-Modified",
+            "Content-Type",
+            "Cache-Control",
+            "Strict-Transport-Security",
+            "Content-Security-Policy",
+        ] {
             let name_w = to_wide(header_name);
             let mut buf_w = [0u16; 512];
             let mut buf_bytes: DWORD = (buf_w.len() * 2) as DWORD;

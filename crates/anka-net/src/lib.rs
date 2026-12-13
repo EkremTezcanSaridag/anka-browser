@@ -12,11 +12,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // Böylece anka-net, anka-url'in parçaladığı adresleri anlayabilir.
 use anka_url::Url;
 
+pub mod brotli;
 pub mod cookies;
 pub mod csp;
 mod gzip;
 pub mod hsts;
+pub mod http2;
 pub mod shield;
+pub mod sse;
+pub mod websocket;
 
 use cookies::CookieJar;
 
@@ -457,11 +461,15 @@ pub(crate) fn build_http_request_with_conn(
         None => url.path.clone(),
     };
     let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.5.5 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.6.0 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
         method, request_path, url.host
     );
     if accept_gzip {
-        req.push_str("Accept-Encoding: gzip\r\n");
+        if brotli::is_brotli_supported() {
+            req.push_str("Accept-Encoding: gzip, deflate, br\r\n");
+        } else {
+            req.push_str("Accept-Encoding: gzip, deflate\r\n");
+        }
     }
     if let Some(cookie) = cookie_header
         && !cookie.is_empty()
@@ -1573,12 +1581,73 @@ pub fn fetch_many_cached_with_context(
     let net_results: Vec<Result<HttpResponse, NetError>> = if net_jobs.is_empty() {
         Vec::new()
     } else {
-        std::thread::scope(|scope| {
+        #[allow(unused_mut)]
+        let mut batch_slots: Vec<Option<Result<HttpResponse, NetError>>> =
+            (0..net_jobs.len()).map(|_| None).collect();
+
+        #[cfg(not(windows))]
+        {
+            // Aynı `(https, host, port)` hedefine giden engellenmemiş alt kaynakları
+            // tek TLS bağlantısı üzerinde HTTP/2 multiplexing ile indirmeyi dene!
+            let mut h2_groups: HashMap<(String, u16), Vec<usize>> = HashMap::new();
+            for (job_idx, (url_idx, _, _, _)) in net_jobs.iter().enumerate() {
+                let u = &urls[*url_idx];
+                if u.scheme == "https"
+                    && !(shield_enabled && shield::is_blocked_url(u))
+                    && let Some(port) = u.effective_port()
+                {
+                    h2_groups.entry((u.host.clone(), port)).or_default().push(job_idx);
+                }
+            }
+            for ((host, port), indices) in h2_groups {
+                if indices.len() < 2 {
+                    continue;
+                }
+                let cond_slices: Vec<Vec<(&str, &str)>> = indices
+                    .iter()
+                    .map(|&ji| {
+                        net_jobs[ji]
+                            .2
+                            .iter()
+                            .map(|(k, v)| (*k, v.as_str()))
+                            .collect()
+                    })
+                    .collect();
+                let batch_args: Vec<linux_tls::H2BatchItem<'_>> = indices
+                    .iter()
+                    .enumerate()
+                    .map(|(bi, &ji)| {
+                        let (url_idx, _, _, ref sub_cookie) = net_jobs[ji];
+                        (&urls[url_idx], sub_cookie.as_deref(), cond_slices[bi].as_slice())
+                    })
+                    .collect();
+                if let Some(res_vec) =
+                    linux_tls::try_fetch_same_origin_h2_batch(&host, port, &batch_args, read_timeout)
+                {
+                    for (bi, res) in res_vec.into_iter().enumerate() {
+                        // Yönlendirme gerekiyorsa tam yönlendirme çözücüye bırak:
+                        let needs_redirect = matches!(
+                            &res,
+                            Ok(r) if matches!(r.status_code, 301 | 302 | 303 | 307 | 308)
+                        );
+                        if !needs_redirect && res.is_ok() {
+                            batch_slots[indices[bi]] = Some(res);
+                        }
+                    }
+                }
+            }
+        }
+
+        let rem_results: Vec<Option<Result<HttpResponse, NetError>>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(net_jobs.len());
-            for (idx, _, cond, sub_cookie) in &net_jobs {
+            for (job_idx, (idx, _, cond, sub_cookie)) in net_jobs.iter().enumerate() {
+                if batch_slots[job_idx].is_some() {
+                    handles.push(None);
+                    continue;
+                }
                 let url = &urls[*idx];
                 let cookie_ref = sub_cookie.as_deref();
-                handles.push(scope.spawn(move || {
+                handles.push(Some(scope.spawn(move || {
                     let cond_refs: Vec<(&str, &str)> =
                         cond.iter().map(|(k, v)| (*k, v.as_str())).collect();
                     fetch_request_with_context(
@@ -1593,16 +1662,23 @@ pub fn fetch_many_cached_with_context(
                         false,
                         read_timeout,
                     )
-                }));
+                })));
             }
             handles
                 .into_iter()
-                .map(|h| match h.join() {
-                    Ok(res) => res,
-                    Err(_) => Err(NetError::InvalidResponse),
+                .map(|opt_h| {
+                    opt_h.map(|h| match h.join() {
+                        Ok(res) => res,
+                        Err(_) => Err(NetError::InvalidResponse),
+                    })
                 })
                 .collect()
-        })
+        });
+        batch_slots
+            .into_iter()
+            .zip(rem_results)
+            .map(|(pre, rem)| pre.or(rem).unwrap_or(Err(NetError::InvalidResponse)))
+            .collect()
     };
 
     let mut out: Vec<Option<Result<(HttpResponse, bool), NetError>>> = fresh_hits
@@ -1672,13 +1748,19 @@ pub fn parse_http_response_bytes(raw: &[u8]) -> Result<HttpResponse, NetError> {
         body_bytes.to_vec()
     };
 
-    // 4B. ADIM: Eğer sunucu veriyi `Content-Encoding: gzip` ile sıkıştırıp gönderdiyse
-    // saf Rust GZIP/DEFLATE açıcımızla (`gzip::decompress_gzip`) aç!
-    let is_gzip = headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("content-encoding") && v.to_lowercase().contains("gzip")
-    });
-    let final_raw_body = if is_gzip {
+    // 4B. ADIM: Eğer sunucu veriyi `Content-Encoding: br | gzip | deflate` ile sıkıştırıp
+    // gönderdiyse ilgili çözücüyle aç!
+    let ce = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    let final_raw_body = if ce.contains("br") {
+        brotli::decompress_brotli(&unchunked_body).unwrap_or(unchunked_body)
+    } else if ce.contains("gzip") {
         gzip::decompress_gzip(&unchunked_body).unwrap_or(unchunked_body)
+    } else if ce.contains("deflate") {
+        gzip::decompress_deflate(&unchunked_body).unwrap_or(unchunked_body)
     } else {
         unchunked_body
     };
@@ -2436,5 +2518,28 @@ mod tests {
         assert!(slow_res.is_err());
         assert!(started.elapsed() < Duration::from_millis(550));
         slow_srv.join().unwrap();
+    }
+
+    #[test]
+    fn test_v060_http_brotli_ve_deflate_yanit_acma() {
+        // 1. Content-Encoding: br uncompressed RFC 7932 meta-block HTTP yaniti:
+        let br_body: [u8; 9] = [0x40, 0x00, 0x10, b'H', b'E', b'L', b'L', b'O', 0x03];
+        let mut raw_br = b"HTTP/1.1 200 OK\r\nContent-Encoding: br\r\n\r\n".to_vec();
+        raw_br.extend_from_slice(&br_body);
+        let resp_br = parse_http_response_bytes(&raw_br).unwrap();
+        assert_eq!(resp_br.body, "HELLO");
+
+        // 2. Content-Encoding: deflate (zlib sarmalayıcılı RFC 1950 stored block "OK"):
+        let zlib_ok: [u8; 13] = [
+            0x78, 0x9c, // zlib CMF/FLG (cmf=0x78, flg=0x9c -> mod 31 == 0)
+            0x01, // bfinal=1, btype=00 (stored)
+            0x02, 0x00, 0xfd, 0xff, // len=2, nlen=0xfffd
+            b'O', b'K', // payload
+            0x01, 0x2c, 0x00, 0x9b, // adler32 (yoksayılır)
+        ];
+        let mut raw_def = b"HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\n\r\n".to_vec();
+        raw_def.extend_from_slice(&zlib_ok);
+        let resp_def = parse_http_response_bytes(&raw_def).unwrap();
+        assert_eq!(resp_def.body, "OK");
     }
 }

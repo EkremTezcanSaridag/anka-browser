@@ -8,6 +8,11 @@ use std::sync::{Arc, Mutex};
 
 use anka_html::{DomNode, NodeType};
 
+pub mod canvas2d;
+pub mod realtime;
+
+type CanvasGradientSpec = (f64, f64, f64, f64, Vec<(f64, canvas2d::CanvasRgba)>);
+
 /// JavaScript dilindeki temel veri tipleri:
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsValue {
@@ -806,6 +811,15 @@ pub struct JsRuntime {
     /// Canlı DOM değişim gözlemcileri (`MutationObserver`)
     mutation_observers: Vec<MutationObserverEntry>,
     next_observer_id: u64,
+    /// `<canvas>` 2D piksel yüzeyleri (`data-anka-canvas` -> `CanvasSurface`)
+    canvases: HashMap<String, canvas2d::CanvasSurface>,
+    next_canvas_id: u64,
+    canvas_gradients: HashMap<u64, CanvasGradientSpec>,
+    next_canvas_grad_id: u64,
+    /// Gerçek zamanlı ağ (`WebSocket` & `EventSource`) köprüsü ve açık oturumlar
+    realtime_bridge: realtime::RealtimeBridgeSlot,
+    realtime_handles: Vec<realtime::RealtimeHandle>,
+    next_realtime_id: u64,
 }
 
 impl JsRuntime {
@@ -888,9 +902,359 @@ impl JsRuntime {
         }
     }
 
-    /// Bekleyen `setTimeout` veya `fetch` görevi varsa `true` döner (GUI timer döngüsü için).
+    /// Bekleyen `setTimeout`, `fetch` veya açık `WebSocket`/`EventSource` görevi varsa `true` döner (GUI timer döngüsü için).
     pub fn has_pending_async(&self) -> bool {
-        !self.pending_timers.is_empty() || !self.pending_fetches.is_empty()
+        !self.pending_timers.is_empty()
+            || !self.pending_fetches.is_empty()
+            || self.realtime_handles.iter().any(|h| match h.kind {
+                realtime::RealtimeKind::WebSocket => h.ready_state < 3,
+                realtime::RealtimeKind::EventSource => h.ready_state < 2,
+            })
+    }
+
+    pub fn set_realtime_bridge(&mut self, bridge: Box<dyn realtime::JsRealtimeBridge>) {
+        self.realtime_bridge = realtime::RealtimeBridgeSlot(Some(Arc::new(Mutex::new(bridge))));
+    }
+
+    pub fn snapshot_canvases(&self) -> HashMap<String, (u32, u32, Vec<u8>)> {
+        self.canvases
+            .iter()
+            .map(|(k, surf)| (k.clone(), (surf.width, surf.height, surf.rgba.clone())))
+            .collect()
+    }
+
+    pub fn get_canvas_bitmap(&self, cid: &str) -> Option<(u32, u32, Vec<u8>)> {
+        self.canvases
+            .get(cid)
+            .map(|surf| (surf.width, surf.height, surf.rgba.clone()))
+    }
+
+    pub fn canvas_revision_sum(&self) -> u64 {
+        self.canvases.values().map(|s| s.revision).sum()
+    }
+
+    fn ensure_canvas_surface(&mut self, dom: &mut DomNode, target_id: &str) -> (String, u32, u32) {
+        let mut next_cid = self.next_canvas_id;
+        let info = self.with_target_node_mut(dom, target_id, |node| {
+            let cid = if let Some(existing) = node.get_attribute("data-anka-canvas")
+                && !existing.trim().is_empty()
+            {
+                existing.trim().to_string()
+            } else {
+                next_cid += 1;
+                let fresh = format!("cv_{next_cid}");
+                node.set_attribute("data-anka-canvas", &fresh);
+                fresh
+            };
+            let w = node
+                .get_attribute("width")
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(300)
+                .clamp(1, 2048);
+            let h = node
+                .get_attribute("height")
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(150)
+                .clamp(1, 2048);
+            (cid, w, h)
+        });
+        self.next_canvas_id = next_cid;
+        let (cid, w, h) = info.unwrap_or_else(|| {
+            self.next_canvas_id += 1;
+            (format!("cv_{}", self.next_canvas_id), 300, 150)
+        });
+        self.canvases
+            .entry(cid.clone())
+            .or_insert_with(|| canvas2d::CanvasSurface::new(w, h));
+        (cid, w, h)
+    }
+
+    fn sync_canvas_prop(&mut self, canvas_id: &str, prop: &str, val: &JsValue) {
+        let grad_opt = if let JsValue::Object(gm) = val
+            && let Some(JsValue::Number(gid_f)) = gm.get("__canvas_grad_id")
+            && let Some((x0, y0, x1, y1, stops)) = self.canvas_gradients.get(&(*gid_f as u64))
+        {
+            Some(canvas2d::CanvasPaint::LinearGradient {
+                x0: *x0,
+                y0: *y0,
+                x1: *x1,
+                y1: *y1,
+                stops: stops.clone(),
+            })
+        } else {
+            None
+        };
+        let Some(surf) = self.canvases.get_mut(canvas_id) else {
+            return;
+        };
+        match prop {
+            "fillStyle" => {
+                if let Some(g) = grad_opt {
+                    surf.state.fill_paint = g;
+                } else if let Some(c) = canvas2d::parse_canvas_color(&val.to_js_string()) {
+                    surf.state.fill_paint = canvas2d::CanvasPaint::Color(c);
+                }
+            }
+            "strokeStyle" => {
+                if let Some(g) = grad_opt {
+                    surf.state.stroke_paint = g;
+                } else if let Some(c) = canvas2d::parse_canvas_color(&val.to_js_string()) {
+                    surf.state.stroke_paint = canvas2d::CanvasPaint::Color(c);
+                }
+            }
+            "lineWidth" => {
+                let lw = val.to_number();
+                if lw > 0.0 && lw.is_finite() {
+                    surf.state.line_width = lw.clamp(0.1, 200.0);
+                }
+            }
+            "globalAlpha" => {
+                let a = val.to_number();
+                if a.is_finite() && (0.0..=1.0).contains(&a) {
+                    surf.state.global_alpha = a;
+                }
+            }
+            "font" => {
+                if let Some(px) = canvas2d::parse_css_font_px(&val.to_js_string()) {
+                    surf.state.font_px = px;
+                }
+            }
+            "textAlign" => {
+                surf.state.text_align = val.to_js_string().to_ascii_lowercase();
+            }
+            _ => {}
+        }
+    }
+
+    fn create_websocket(&mut self, raw_url: &str, protocols: &[String]) -> JsValue {
+        self.next_realtime_id += 1;
+        let js_id = self.next_realtime_id;
+        let bridge_arc = self.realtime_bridge.0.clone();
+        let conn_res = if let Some(ref b) = bridge_arc
+            && let Ok(mut g) = b.lock()
+        {
+            g.ws_connect(raw_url, protocols)
+        } else {
+            Err("No realtime bridge configured".to_string())
+        };
+        let (bridge_id, init_state, immediate_err) = match conn_res {
+            Ok(bid) => {
+                let rs = bridge_arc
+                    .as_ref()
+                    .and_then(|b| b.lock().ok().map(|g| g.ws_ready_state(bid)))
+                    .unwrap_or(0);
+                (bid, rs, None)
+            }
+            Err(e) => (0, 3, Some(e)),
+        };
+        if let Some(err) = immediate_err {
+            self.logs.push(format!("WebSocket hatasi ({raw_url}): {err}"));
+        }
+        let handle = realtime::RealtimeHandle {
+            js_id,
+            bridge_id,
+            kind: realtime::RealtimeKind::WebSocket,
+            url: raw_url.to_string(),
+            protocol: protocols.first().cloned().unwrap_or_default(),
+            ready_state: init_state,
+            onopen: None,
+            onmessage: None,
+            onclose: None,
+            onerror: None,
+            listeners: Vec::new(),
+        };
+        let out = handle.build_js_object();
+        self.realtime_handles.push(handle);
+        out
+    }
+
+    fn create_eventsource(&mut self, raw_url: &str, last_id: Option<&str>) -> JsValue {
+        self.next_realtime_id += 1;
+        let js_id = self.next_realtime_id;
+        let bridge_arc = self.realtime_bridge.0.clone();
+        let conn_res = if let Some(ref b) = bridge_arc
+            && let Ok(mut g) = b.lock()
+        {
+            g.sse_connect(raw_url, last_id)
+        } else {
+            Err("No realtime bridge configured".to_string())
+        };
+        let (bridge_id, init_state, immediate_err) = match conn_res {
+            Ok(bid) => {
+                let rs = bridge_arc
+                    .as_ref()
+                    .and_then(|b| b.lock().ok().map(|g| g.sse_ready_state(bid)))
+                    .unwrap_or(0);
+                (bid, rs, None)
+            }
+            Err(e) => (0, 2, Some(e)),
+        };
+        if let Some(err) = immediate_err {
+            self.logs.push(format!("EventSource hatasi ({raw_url}): {err}"));
+        }
+        let handle = realtime::RealtimeHandle {
+            js_id,
+            bridge_id,
+            kind: realtime::RealtimeKind::EventSource,
+            url: raw_url.to_string(),
+            protocol: String::new(),
+            ready_state: init_state,
+            onopen: None,
+            onmessage: None,
+            onclose: None,
+            onerror: None,
+            listeners: Vec::new(),
+        };
+        let out = handle.build_js_object();
+        self.realtime_handles.push(handle);
+        out
+    }
+
+    fn sync_realtime_prop(&mut self, map: &BTreeMap<String, JsValue>, prop: &str, val: &JsValue) {
+        let (kind, js_id) = if let Some(JsValue::Number(id_f)) = map.get("__ws_id") {
+            (realtime::RealtimeKind::WebSocket, *id_f as u64)
+        } else if let Some(JsValue::Number(id_f)) = map.get("__sse_id") {
+            (realtime::RealtimeKind::EventSource, *id_f as u64)
+        } else {
+            return;
+        };
+        let Some(h) = self
+            .realtime_handles
+            .iter_mut()
+            .find(|h| h.kind == kind && h.js_id == js_id)
+        else {
+            return;
+        };
+        let cb_opt = if matches!(val, JsValue::Null | JsValue::Undefined) {
+            None
+        } else {
+            Some(val.clone())
+        };
+        match prop {
+            "onopen" => h.onopen = cb_opt,
+            "onmessage" => h.onmessage = cb_opt,
+            "onclose" => h.onclose = cb_opt,
+            "onerror" => h.onerror = cb_opt,
+            _ => {}
+        }
+    }
+
+    fn read_realtime_prop(&self, map: &BTreeMap<String, JsValue>, prop: &str) -> Option<JsValue> {
+        let (kind, js_id) = if let Some(JsValue::Number(id_f)) = map.get("__ws_id") {
+            (realtime::RealtimeKind::WebSocket, *id_f as u64)
+        } else if let Some(JsValue::Number(id_f)) = map.get("__sse_id") {
+            (realtime::RealtimeKind::EventSource, *id_f as u64)
+        } else {
+            return None;
+        };
+        let h = self
+            .realtime_handles
+            .iter()
+            .find(|h| h.kind == kind && h.js_id == js_id)?;
+        match prop {
+            "readyState" => Some(JsValue::Number(h.ready_state as f64)),
+            "protocol" => Some(JsValue::Str(h.protocol.clone())),
+            "url" => Some(JsValue::Str(h.url.clone())),
+            _ => None,
+        }
+    }
+
+    /// Açık `WebSocket` ve `EventSource` bağlantılarından gelen ağ olaylarını ilgili JS dinleyicilerine dağıtır.
+    pub fn poll_realtime_network(&mut self, dom: &mut DomNode) -> usize {
+        let Some(bridge_arc) = self.realtime_bridge.0.clone() else {
+            return 0;
+        };
+        let mut total_dispatched = 0usize;
+        for _pass in 0..4 {
+            let (ws_evs, sse_evs) = {
+                let Ok(mut g) = bridge_arc.lock() else {
+                    break;
+                };
+                (g.ws_drain(), g.sse_drain())
+            };
+            let mut dispatch_list = Vec::new();
+            for (bid, ev) in ws_evs {
+                if let Some(h) = self.realtime_handles.iter_mut().find(|h| {
+                    h.kind == realtime::RealtimeKind::WebSocket && h.bridge_id == bid
+                }) {
+                    match &ev {
+                        realtime::RealtimeEventKind::Open { protocol } => {
+                            h.ready_state = 1;
+                            if !protocol.is_empty() {
+                                h.protocol = protocol.clone();
+                            }
+                        }
+                        realtime::RealtimeEventKind::Close { .. } => {
+                            h.ready_state = 3;
+                        }
+                        _ => {}
+                    }
+                    dispatch_list.push((h.clone(), ev));
+                }
+            }
+            for (bid, ev) in sse_evs {
+                if let Some(h) = self.realtime_handles.iter_mut().find(|h| {
+                    h.kind == realtime::RealtimeKind::EventSource && h.bridge_id == bid
+                }) {
+                    match &ev {
+                        realtime::RealtimeEventKind::Open { .. } => h.ready_state = 1,
+                        realtime::RealtimeEventKind::Error(_) => h.ready_state = 2,
+                        _ => {}
+                    }
+                    dispatch_list.push((h.clone(), ev));
+                }
+            }
+
+            // Olay öncesi güncel readyState sorgusu için bridge ile senkronize et
+            if let Ok(g) = bridge_arc.lock() {
+                for h in &mut self.realtime_handles {
+                    if h.bridge_id != 0 {
+                        h.ready_state = match h.kind {
+                            realtime::RealtimeKind::WebSocket => g.ws_ready_state(h.bridge_id),
+                            realtime::RealtimeKind::EventSource => g.sse_ready_state(h.bridge_id),
+                        };
+                    }
+                }
+            }
+
+            let mut pass_dispatched = 0usize;
+            for (h, ev) in dispatch_list {
+                let ev_js = realtime::build_realtime_event_js(&ev, &h.url);
+                let ev_name = match &ev {
+                    realtime::RealtimeEventKind::Open { .. } => "open".to_string(),
+                    realtime::RealtimeEventKind::Message { event_type, .. } => event_type.clone(),
+                    realtime::RealtimeEventKind::Close { .. } => "close".to_string(),
+                    realtime::RealtimeEventKind::Error(_) => "error".to_string(),
+                };
+                let prop_cb = match &ev {
+                    realtime::RealtimeEventKind::Open { .. } => h.onopen.as_ref(),
+                    realtime::RealtimeEventKind::Message { event_type, .. }
+                        if event_type == "message" =>
+                    {
+                        h.onmessage.as_ref()
+                    }
+                    realtime::RealtimeEventKind::Close { .. } => h.onclose.as_ref(),
+                    realtime::RealtimeEventKind::Error(_) => h.onerror.as_ref(),
+                    _ => None,
+                };
+                if let Some(cb) = prop_cb {
+                    let _ = self.invoke_callback_value(cb, vec![ev_js.clone()], dom);
+                    pass_dispatched += 1;
+                }
+                for (lt, lcb) in &h.listeners {
+                    if lt == &ev_name {
+                        let _ = self.invoke_callback_value(lcb, vec![ev_js.clone()], dom);
+                        pass_dispatched += 1;
+                    }
+                }
+            }
+            if pass_dispatched == 0 {
+                break;
+            }
+            total_dispatched += pass_dispatched;
+            self.flush_mutation_observers(dom);
+        }
+        total_dispatched
     }
 
     fn alloc_promise(&mut self) -> u64 {
@@ -1957,7 +2321,7 @@ impl JsRuntime {
             }
         }
         self.pending_timers = remaining;
-        let count = due.len();
+        let mut count = due.len();
         for (code, pass_ts) in due {
             let cb_args = if pass_ts {
                 vec![JsValue::Number(self.performance_now_ms())]
@@ -1966,6 +2330,7 @@ impl JsRuntime {
             };
             self.invoke_callback(&code, cb_args, dom);
         }
+        count += self.poll_realtime_network(dom);
         count
     }
 
@@ -2381,6 +2746,222 @@ impl JsRuntime {
                 _ => {}
             }
         }
+        if let Some(JsValue::Number(ws_id_f)) = map.get("__ws_id")
+            && matches!(tokens.get(*pos), Some(Token::LParen))
+        {
+            let ws_id = *ws_id_f as u64;
+            *pos += 1;
+            let args = self.parse_call_args(tokens, pos, dom, steps);
+            match prop {
+                "send" => {
+                    let txt = args.first().map_or_else(String::new, JsValue::to_js_string);
+                    let bid = self
+                        .realtime_handles
+                        .iter()
+                        .find(|h| {
+                            h.kind == realtime::RealtimeKind::WebSocket && h.js_id == ws_id
+                        })
+                        .map_or(0, |h| h.bridge_id);
+                    if bid != 0
+                        && let Some(ref b) = self.realtime_bridge.0
+                        && let Ok(mut g) = b.lock()
+                    {
+                        let _ = g.ws_send(bid, &txt);
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                "close" => {
+                    let code = args
+                        .first()
+                        .filter(|v| !matches!(v, JsValue::Undefined))
+                        .map(|v| v.to_number() as u16);
+                    let reason = args.get(1).map_or_else(String::new, JsValue::to_js_string);
+                    let bid = if let Some(h) = self.realtime_handles.iter_mut().find(|h| {
+                        h.kind == realtime::RealtimeKind::WebSocket && h.js_id == ws_id
+                    }) {
+                        h.ready_state = 2;
+                        h.bridge_id
+                    } else {
+                        0
+                    };
+                    if bid != 0
+                        && let Some(ref b) = self.realtime_bridge.0
+                        && let Ok(mut g) = b.lock()
+                    {
+                        g.ws_close(bid, code, &reason);
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                "addEventListener" => {
+                    if args.len() >= 2 {
+                        let ev_t = args[0].to_js_string().trim().to_ascii_lowercase();
+                        let cb = args[1].clone();
+                        if let Some(h) = self.realtime_handles.iter_mut().find(|h| {
+                            h.kind == realtime::RealtimeKind::WebSocket && h.js_id == ws_id
+                        }) {
+                            h.listeners.push((ev_t, cb));
+                        }
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                "removeEventListener" => {
+                    if args.len() >= 2 {
+                        let ev_t = args[0].to_js_string().trim().to_ascii_lowercase();
+                        let cb_s = args[1].to_js_string();
+                        if let Some(h) = self.realtime_handles.iter_mut().find(|h| {
+                            h.kind == realtime::RealtimeKind::WebSocket && h.js_id == ws_id
+                        }) {
+                            h.listeners
+                                .retain(|(t, c)| !(t == &ev_t && c.to_js_string() == cb_s));
+                        }
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                _ => {}
+            }
+        }
+        if let Some(JsValue::Number(sse_id_f)) = map.get("__sse_id")
+            && matches!(tokens.get(*pos), Some(Token::LParen))
+        {
+            let sse_id = *sse_id_f as u64;
+            *pos += 1;
+            let args = self.parse_call_args(tokens, pos, dom, steps);
+            match prop {
+                "close" => {
+                    let bid = if let Some(h) = self.realtime_handles.iter_mut().find(|h| {
+                        h.kind == realtime::RealtimeKind::EventSource && h.js_id == sse_id
+                    }) {
+                        h.ready_state = 2;
+                        h.bridge_id
+                    } else {
+                        0
+                    };
+                    if bid != 0
+                        && let Some(ref b) = self.realtime_bridge.0
+                        && let Ok(mut g) = b.lock()
+                    {
+                        g.sse_close(bid);
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                "addEventListener" => {
+                    if args.len() >= 2 {
+                        let ev_t = args[0].to_js_string().trim().to_string();
+                        let cb = args[1].clone();
+                        if let Some(h) = self.realtime_handles.iter_mut().find(|h| {
+                            h.kind == realtime::RealtimeKind::EventSource && h.js_id == sse_id
+                        }) {
+                            h.listeners.push((ev_t, cb));
+                        }
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                "removeEventListener" => {
+                    if args.len() >= 2 {
+                        let ev_t = args[0].to_js_string().trim().to_string();
+                        let cb_s = args[1].to_js_string();
+                        if let Some(h) = self.realtime_handles.iter_mut().find(|h| {
+                            h.kind == realtime::RealtimeKind::EventSource && h.js_id == sse_id
+                        }) {
+                            h.listeners
+                                .retain(|(t, c)| !(t == &ev_t && c.to_js_string() == cb_s));
+                        }
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                _ => {}
+            }
+        }
+        if let Some(JsValue::Number(gid_f)) = map.get("__canvas_grad_id")
+            && prop == "addColorStop"
+            && matches!(tokens.get(*pos), Some(Token::LParen))
+        {
+            let gid = *gid_f as u64;
+            *pos += 1;
+            let args = self.parse_call_args(tokens, pos, dom, steps);
+            if args.len() >= 2 {
+                let offset = args[0].to_number().clamp(0.0, 1.0);
+                if let Some(col) = canvas2d::parse_canvas_color(&args[1].to_js_string())
+                    && let Some((_, _, _, _, stops)) = self.canvas_gradients.get_mut(&gid)
+                {
+                    stops.push((offset, col));
+                    stops.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                }
+            }
+            return Some(JsValue::Undefined);
+        }
+        if let Some(JsValue::Str(cid)) = map.get("__canvas2d_ref")
+            && matches!(tokens.get(*pos), Some(Token::LParen))
+        {
+            *pos += 1;
+            let args = self.parse_call_args(tokens, pos, dom, steps);
+            if prop == "createLinearGradient" {
+                let x0 = args.first().map_or(0.0, JsValue::to_number);
+                let y0 = args.get(1).map_or(0.0, JsValue::to_number);
+                let x1 = args.get(2).map_or(0.0, JsValue::to_number);
+                let y1 = args.get(3).map_or(0.0, JsValue::to_number);
+                self.next_canvas_grad_id += 1;
+                let gid = self.next_canvas_grad_id;
+                self.canvas_gradients
+                    .insert(gid, (x0, y0, x1, y1, Vec::new()));
+                let mut gmap = BTreeMap::new();
+                gmap.insert(
+                    "__canvas_grad_id".to_string(),
+                    JsValue::Number(gid as f64),
+                );
+                return Some(JsValue::Object(gmap));
+            }
+            if let Some(surf) = self.canvases.get_mut(cid) {
+                let n = |idx: usize, def: f64| args.get(idx).map_or(def, JsValue::to_number);
+                match prop {
+                    "save" => surf.save(),
+                    "restore" => surf.restore(),
+                    "translate" => surf.translate(n(0, 0.0), n(1, 0.0)),
+                    "scale" => surf.scale(n(0, 1.0), n(1, 1.0)),
+                    "rotate" => surf.rotate(n(0, 0.0)),
+                    "setTransform" => surf.set_transform(
+                        n(0, 1.0),
+                        n(1, 0.0),
+                        n(2, 0.0),
+                        n(3, 1.0),
+                        n(4, 0.0),
+                        n(5, 0.0),
+                    ),
+                    "resetTransform" => surf.reset_transform(),
+                    "fillRect" => surf.fill_rect(n(0, 0.0), n(1, 0.0), n(2, 0.0), n(3, 0.0)),
+                    "strokeRect" => surf.stroke_rect(n(0, 0.0), n(1, 0.0), n(2, 0.0), n(3, 0.0)),
+                    "clearRect" => surf.clear_rect(n(0, 0.0), n(1, 0.0), n(2, 0.0), n(3, 0.0)),
+                    "beginPath" => surf.begin_path(),
+                    "closePath" => surf.close_path(),
+                    "moveTo" => surf.move_to(n(0, 0.0), n(1, 0.0)),
+                    "lineTo" => surf.line_to(n(0, 0.0), n(1, 0.0)),
+                    "rect" => surf.rect(n(0, 0.0), n(1, 0.0), n(2, 0.0), n(3, 0.0)),
+                    "arc" => surf.arc(
+                        n(0, 0.0),
+                        n(1, 0.0),
+                        n(2, 0.0),
+                        n(3, 0.0),
+                        n(4, std::f64::consts::PI * 2.0),
+                        args.get(5).is_some_and(JsValue::is_truthy),
+                    ),
+                    "quadraticCurveTo" => {
+                        surf.quadratic_curve_to(n(0, 0.0), n(1, 0.0), n(2, 0.0), n(3, 0.0));
+                    }
+                    "fill" => surf.fill(),
+                    "stroke" => surf.stroke(),
+                    "fillText" => {
+                        let txt = args.first().map_or_else(String::new, JsValue::to_js_string);
+                        surf.draw_text(&txt, n(1, 0.0), n(2, 0.0), true);
+                    }
+                    "strokeText" => {
+                        let txt = args.first().map_or_else(String::new, JsValue::to_js_string);
+                        surf.draw_text(&txt, n(1, 0.0), n(2, 0.0), false);
+                    }
+                    _ => {}
+                }
+                return Some(JsValue::Undefined);
+            }
+        }
         None
     }
 
@@ -2508,6 +3089,23 @@ impl JsRuntime {
             "parentNode" | "parentElement" => {
                 let found = dom.parent_ref(target_id, &mut self.next_created_id);
                 Some(found.map_or(JsValue::Null, JsValue::ElementRef))
+            }
+            "width" | "height" => {
+                let dim = self
+                    .with_target_node_mut(dom, target_id, |n| {
+                        if let Some(raw) = n.get_attribute(prop)
+                            && let Ok(v) = raw.trim().parse::<u32>()
+                        {
+                            return v as f64;
+                        }
+                        if matches!(&n.node_type, NodeType::Element(t) if t.eq_ignore_ascii_case("canvas"))
+                        {
+                            return if prop == "width" { 300.0 } else { 150.0 };
+                        }
+                        0.0
+                    })
+                    .unwrap_or(0.0);
+                Some(JsValue::Number(dim))
             }
             _ => None,
         }
@@ -3107,6 +3705,8 @@ impl JsRuntime {
                         *pos = cursor + 1;
                         let val = self.eval_expr(tokens, pos, dom, steps);
                         let mut ds_target: Option<String> = None;
+                        let mut canvas_sync: Option<(String, String)> = None;
+                        let mut rt_sync: Option<(BTreeMap<String, JsValue>, String)> = None;
                         self.with_var_mut(&var_name, |v| {
                             let mut cur = v;
                             for seg in &path[..path.len() - 1] {
@@ -3119,15 +3719,28 @@ impl JsRuntime {
                                 }
                             }
                             if let JsValue::Object(map) = cur {
+                                let last_k = path[path.len() - 1].clone();
                                 if path.len() == 1
                                     && let Some(JsValue::ElementRef(tid)) =
                                         map.get("__dataset_target")
                                 {
                                     ds_target = Some(tid.clone());
                                 }
-                                map.insert(path[path.len() - 1].clone(), val.clone());
+                                if let Some(JsValue::Str(cid)) = map.get("__canvas2d_ref") {
+                                    canvas_sync = Some((cid.clone(), last_k.clone()));
+                                }
+                                map.insert(last_k.clone(), val.clone());
+                                if map.contains_key("__ws_id") || map.contains_key("__sse_id") {
+                                    rt_sync = Some((map.clone(), last_k));
+                                }
                             }
                         });
+                        if let Some((cid, cprop)) = canvas_sync {
+                            self.sync_canvas_prop(&cid, &cprop, &val);
+                        }
+                        if let Some((rmap, rprop)) = rt_sync {
+                            self.sync_realtime_prop(&rmap, &rprop, &val);
+                        }
                         if let Some(tid) = ds_target {
                             let attr = dataset_key_to_attr(&path[0]);
                             let s = val.to_js_string();
@@ -3317,6 +3930,40 @@ impl JsRuntime {
             {
                 *pos += 2;
                 return self.eval_classlist_access(dom, &target_id, tokens, pos, steps);
+            }
+
+            // `.width = ...` / `.height = ...` (`<canvas>` / `<img>` boyutu + tuval yüzeyi sıfırlama)
+            if let (Some(Token::Dot), Some(Token::Ident(prop)), Some(Token::Eq)) = (
+                tokens.get(*pos),
+                tokens.get(*pos + 1),
+                tokens.get(*pos + 2),
+            ) && (prop == "width" || prop == "height")
+            {
+                let is_w = prop == "width";
+                *pos += 3;
+                let val = self.eval_expr(tokens, pos, dom, steps);
+                let num = (val.to_number().round().max(1.0) as u32).clamp(1, 2048);
+                let resize_info = self.with_target_node_mut(dom, &target_id, |node| {
+                    node.set_attribute(if is_w { "width" } else { "height" }, &num.to_string());
+                    let cid = node
+                        .get_attribute("data-anka-canvas")
+                        .map(str::to_string);
+                    let w = node
+                        .get_attribute("width")
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or(300);
+                    let h = node
+                        .get_attribute("height")
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or(150);
+                    (cid, w, h)
+                });
+                if let Some((Some(cid), w, h)) = resize_info
+                    && let Some(surf) = self.canvases.get_mut(&cid)
+                {
+                    surf.resize(w, h);
+                }
+                return val;
             }
 
             // `.checked = ...` (`<input type="checkbox|radio">` işaretini canlı güncelle)
@@ -4363,7 +5010,11 @@ impl JsRuntime {
                     JsValue::Object(map)
                         if (map.contains_key("__event_obj")
                             || map.contains_key("type")
-                            || map.contains_key("__mutation_observer_id"))
+                            || map.contains_key("__mutation_observer_id")
+                            || map.contains_key("__ws_id")
+                            || map.contains_key("__sse_id")
+                            || map.contains_key("__canvas2d_ref")
+                            || map.contains_key("__canvas_grad_id"))
                             && matches!(tokens.get(*pos + 2), Some(Token::LParen)) =>
                     {
                         let map_cloned = map.clone();
@@ -4426,7 +5077,11 @@ impl JsRuntime {
                     }
                     JsValue::Object(map) => {
                         *pos += 2;
-                        val = map.get(&prop).cloned().unwrap_or(JsValue::Undefined);
+                        if let Some(live) = self.read_realtime_prop(map, &prop) {
+                            val = live;
+                        } else {
+                            val = map.get(&prop).cloned().unwrap_or(JsValue::Undefined);
+                        }
                         continue;
                     }
                     _ => {}
@@ -4702,6 +5357,27 @@ impl JsRuntime {
                                 );
                                 return JsValue::Object(map);
                             }
+                            "WebSocket" => {
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                let raw_url =
+                                    args.first().map_or_else(String::new, JsValue::to_js_string);
+                                let protocols = match args.get(1) {
+                                    Some(JsValue::Str(p)) => vec![p.clone()],
+                                    Some(JsValue::Array(arr)) => {
+                                        arr.iter().map(JsValue::to_js_string).collect()
+                                    }
+                                    _ => Vec::new(),
+                                };
+                                return self.create_websocket(&raw_url, &protocols);
+                            }
+                            "EventSource" => {
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                let raw_url =
+                                    args.first().map_or_else(String::new, JsValue::to_js_string);
+                                return self.create_eventsource(&raw_url, None);
+                            }
                             "AbortController" => {
                                 *pos += 2;
                                 let _args = self.parse_call_args(tokens, pos, dom, steps);
@@ -4815,6 +5491,37 @@ impl JsRuntime {
                     *pos += 1;
                     let args = self.parse_call_args(tokens, pos, dom, steps);
                     return build_usp_object(args.first());
+                }
+                if name == "WebSocket"
+                    && matches!(tokens.get(*pos), Some(Token::Dot))
+                    && let Some(Token::Ident(c)) = tokens.get(*pos + 1).cloned()
+                {
+                    let val = match c.as_str() {
+                        "CONNECTING" => Some(0.0),
+                        "OPEN" => Some(1.0),
+                        "CLOSING" => Some(2.0),
+                        "CLOSED" => Some(3.0),
+                        _ => None,
+                    };
+                    if let Some(num) = val {
+                        *pos += 2;
+                        return JsValue::Number(num);
+                    }
+                }
+                if name == "EventSource"
+                    && matches!(tokens.get(*pos), Some(Token::Dot))
+                    && let Some(Token::Ident(c)) = tokens.get(*pos + 1).cloned()
+                {
+                    let val = match c.as_str() {
+                        "CONNECTING" => Some(0.0),
+                        "OPEN" => Some(1.0),
+                        "CLOSED" => Some(2.0),
+                        _ => None,
+                    };
+                    if let Some(num) = val {
+                        *pos += 2;
+                        return JsValue::Number(num);
+                    }
                 }
                 if name == "Response"
                     && matches!(tokens.get(*pos), Some(Token::Dot))
@@ -5428,6 +6135,10 @@ impl JsRuntime {
                         if map.contains_key("__event_obj")
                             || map.contains_key("type")
                             || map.contains_key("__mutation_observer_id")
+                            || map.contains_key("__ws_id")
+                            || map.contains_key("__sse_id")
+                            || map.contains_key("__canvas2d_ref")
+                            || map.contains_key("__canvas_grad_id")
                         {
                             let saved_pos = *pos;
                             *pos += 2;
@@ -5542,6 +6253,26 @@ impl JsRuntime {
 
         if matches!(tokens.get(*pos + 2), Some(Token::LParen)) {
             match member.as_str() {
+                "getContext" => {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let kind = args.first().map_or_else(String::new, JsValue::to_js_string);
+                    if kind.trim() == "2d" {
+                        let (cid, w, h) = self.ensure_canvas_surface(dom, target_id);
+                        return Some(canvas2d::build_canvas_context_js(&cid, w, h));
+                    }
+                    return Some(JsValue::Null);
+                }
+                "toDataURL" => {
+                    *pos += 3;
+                    let _ = self.parse_call_args(tokens, pos, dom, steps);
+                    let (cid, _, _) = self.ensure_canvas_surface(dom, target_id);
+                    let uri = self
+                        .canvases
+                        .get(&cid)
+                        .map_or_else(String::new, canvas2d::CanvasSurface::to_data_url);
+                    return Some(JsValue::Str(uri));
+                }
                 "getAttribute" => {
                     *pos += 3;
                     let args = self.parse_call_args(tokens, pos, dom, steps);
@@ -11920,5 +12651,191 @@ mod tests {
             "mutasyon kayitlari beklenenden farkli: {cikti}"
         );
         // disconnect oncesi flush bekleyen silme kaydinin da temiz oldugunu dogrula (disconnect temizlemis olmali)
+    }
+
+    #[test]
+    fn test_v060_canvas_2d_ve_websocket_eventsource() {
+        use crate::realtime::{JsRealtimeBridge, RealtimeEventKind};
+
+        struct MockRtBridge {
+            sent: Arc<Mutex<Vec<String>>>,
+            ws_ev: Vec<(u64, RealtimeEventKind)>,
+            sse_ev: Vec<(u64, RealtimeEventKind)>,
+            ws_state: u16,
+            sse_state: u16,
+        }
+        impl JsRealtimeBridge for MockRtBridge {
+            fn ws_connect(&mut self, _url: &str, _protocols: &[String]) -> Result<u64, String> {
+                self.ws_state = 1;
+                self.ws_ev.push((
+                    10,
+                    RealtimeEventKind::Open {
+                        protocol: "anka-ws".to_string(),
+                    },
+                ));
+                Ok(10)
+            }
+            fn ws_send(&mut self, _id: u64, text: &str) -> bool {
+                self.sent.lock().unwrap().push(text.to_string());
+                self.ws_ev.push((
+                    10,
+                    RealtimeEventKind::Message {
+                        event_type: "message".to_string(),
+                        data: format!("echo:{text}"),
+                        last_event_id: String::new(),
+                    },
+                ));
+                true
+            }
+            fn ws_close(&mut self, _id: u64, code: Option<u16>, reason: &str) {
+                self.ws_state = 3;
+                self.ws_ev.push((
+                    10,
+                    RealtimeEventKind::Close {
+                        code: code.unwrap_or(1000),
+                        reason: reason.to_string(),
+                    },
+                ));
+            }
+            fn ws_ready_state(&self, _id: u64) -> u16 {
+                self.ws_state
+            }
+            fn ws_drain(&mut self) -> Vec<(u64, RealtimeEventKind)> {
+                std::mem::take(&mut self.ws_ev)
+            }
+            fn sse_connect(&mut self, _url: &str, _last_id: Option<&str>) -> Result<u64, String> {
+                self.sse_state = 1;
+                self.sse_ev.push((
+                    20,
+                    RealtimeEventKind::Message {
+                        event_type: "skor".to_string(),
+                        data: "99".to_string(),
+                        last_event_id: "7".to_string(),
+                    },
+                ));
+                self.sse_ev.push((
+                    20,
+                    RealtimeEventKind::Message {
+                        event_type: "message".to_string(),
+                        data: "hazir".to_string(),
+                        last_event_id: "8".to_string(),
+                    },
+                ));
+                Ok(20)
+            }
+            fn sse_close(&mut self, _id: u64) {
+                self.sse_state = 2;
+            }
+            fn sse_ready_state(&self, _id: u64) -> u16 {
+                self.sse_state
+            }
+            fn sse_drain(&mut self) -> Vec<(u64, RealtimeEventKind)> {
+                std::mem::take(&mut self.sse_ev)
+            }
+        }
+
+        let sent_log = Arc::new(Mutex::new(Vec::new()));
+        let mut dom = anka_html::parse_html(
+            r#"<html><body><canvas id="tuval" width="120" height="80">Desteklenmiyor</canvas><p id="cikti"></p></body></html>"#,
+        );
+        let mut js = JsRuntime::new();
+        js.set_realtime_bridge(Box::new(MockRtBridge {
+            sent: Arc::clone(&sent_log),
+            ws_ev: Vec::new(),
+            sse_ev: Vec::new(),
+            ws_state: 0,
+            sse_state: 0,
+        }));
+
+        js.eval(
+            r##"
+            const c = document.getElementById("tuval");
+            const ctx = c.getContext("2d");
+            const grd = ctx.createLinearGradient(0, 0, 120, 0);
+            grd.addColorStop(0, "#2563eb");
+            grd.addColorStop(1, "#16a34a");
+            ctx.fillStyle = grd;
+            ctx.fillRect(0, 0, 100, 50);
+
+            ctx.save();
+            ctx.translate(60, 40);
+            ctx.rotate(0.5);
+            ctx.fillStyle = "#ef4444";
+            ctx.fillRect(-10, -10, 20, 20);
+            ctx.restore();
+
+            ctx.beginPath();
+            ctx.strokeStyle = "#0f172a";
+            ctx.lineWidth = 2;
+            ctx.arc(90, 60, 14, 0, 6.28, false);
+            ctx.stroke();
+
+            ctx.font = "14px sans-serif";
+            ctx.fillStyle = "#ffffff";
+            ctx.fillText("ANKA", 12, 30);
+
+            const dataUri = c.toDataURL();
+            const durum = [];
+
+            const ws = new WebSocket("ws://anka.local/live", "anka-ws");
+            ws.onopen = function(ev) {
+                durum.push("ws_open:" + ws.readyState + ":" + ws.protocol);
+                ws.send("selam");
+            };
+            ws.addEventListener("message", function(ev) {
+                durum.push("ws_msg:" + ev.data);
+                ws.close(1000, "tamam");
+            });
+            ws.onclose = function(ev) {
+                durum.push("ws_close:" + ev.code + ":" + ev.wasClean + ":" + WebSocket.CLOSED);
+            };
+
+            const sse = new EventSource("http://anka.local/olaylar");
+            sse.addEventListener("skor", function(ev) {
+                durum.push("sse_skor:" + ev.data + "#" + ev.lastEventId);
+            });
+            sse.onmessage = function(ev) {
+                durum.push("sse_msg:" + ev.data);
+            };
+            document.getElementById("cikti").innerText = (dataUri.startsWith("data:image/bmp;base64,")) + "|" + c.width + "x" + c.height;
+            "##,
+            &mut dom,
+        );
+
+        // BMP Data URI ve piksel çizimlerini kontrol et:
+        let init_out = dom.find_by_id_mut("cikti").unwrap().get_text();
+        assert_eq!(init_out, "true|120x80");
+        let snaps = js.snapshot_canvases();
+        let (cw, ch, rgba) = snaps.values().next().unwrap();
+        assert_eq!((*cw, *ch), (120, 80));
+        // (2, 2) gradyanın sol başlangıcı maviye yakın ve opak olmalı, (118, 78) şeffaf (0) kalmalı:
+        let idx_top = (2 * 120 + 2) * 4;
+        assert_eq!(rgba[idx_top + 3], 255);
+        assert!(rgba[idx_top + 2] > rgba[idx_top]);
+        let idx_empty = (78 * 120 + 118) * 4;
+        assert_eq!(rgba[idx_empty + 3], 0);
+
+        // Gerçek zamanlı WebSocket & EventSource olay turları:
+        js.tick_timers(&mut dom, 10);
+        js.tick_timers(&mut dom, 10);
+        js.tick_timers(&mut dom, 10);
+        js.eval(
+            r#"document.getElementById("cikti").innerText = durum.join("|");"#,
+            &mut dom,
+        );
+        let rt_out = dom.find_by_id_mut("cikti").unwrap().get_text();
+        assert!(rt_out.contains("ws_open:1:anka-ws"), "cikti: {rt_out}");
+        assert!(rt_out.contains("ws_msg:echo:selam"), "cikti: {rt_out}");
+        assert!(rt_out.contains("ws_close:1000:true:3"), "cikti: {rt_out}");
+        assert!(rt_out.contains("sse_skor:99#7"), "cikti: {rt_out}");
+        assert!(rt_out.contains("sse_msg:hazir"), "cikti: {rt_out}");
+        assert_eq!(sent_log.lock().unwrap().as_slice(), ["selam"]);
+
+        // Resize (<canvas>.width = 64) yüzeyi sıfırlamalı:
+        js.eval(r#"document.getElementById("tuval").width = 64;"#, &mut dom);
+        let snaps2 = js.snapshot_canvases();
+        let (cw2, ch2, rgba2) = snaps2.values().next().unwrap();
+        assert_eq!((*cw2, *ch2), (64, 80));
+        assert!(rgba2.iter().all(|&b| b == 0));
     }
 }

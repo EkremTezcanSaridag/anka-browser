@@ -190,6 +190,24 @@ pub fn decompress_gzip(input: &[u8]) -> Option<Vec<u8>> {
     inflate_raw(&input[pos..input.len() - 8])
 }
 
+/// HTTP `Content-Encoding: deflate` (RFC 1950 `zlib` sarmalayıcılı veya ham RFC 1951 DEFLATE) açar.
+pub fn decompress_deflate(input: &[u8]) -> Option<Vec<u8>> {
+    if input.len() >= 6 {
+        let cmf = input[0];
+        let flg = input[1];
+        if (cmf & 0x0f) == 8 && u16::from_be_bytes([cmf, flg]).is_multiple_of(31) {
+            let fdict = (flg & 0x20) != 0;
+            let hdr_len = if fdict { 6 } else { 2 };
+            if input.len() >= hdr_len + 4
+                && let Some(out) = inflate_raw(&input[hdr_len..input.len() - 4])
+            {
+                return Some(out);
+            }
+        }
+    }
+    inflate_raw(input)
+}
+
 /// Ham DEFLATE (`RFC 1951`) bayt akışını (Stored + Fixed Huffman + Dynamic Huffman) açar.
 pub fn inflate_raw(input: &[u8]) -> Option<Vec<u8>> {
     let mut reader = BitReader::new(input);

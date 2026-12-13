@@ -1593,7 +1593,7 @@ mod tests {
         let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
 
         assert!(dec.display_list.iter().any(|c| {
-            c.text.contains("Telek v0.5.5")
+            c.text.contains("Telek v0.6.0")
                 && c.text.contains("JS Dizi+Dongu+JSON")
                 && c.text.contains("CSS Tablo+SVG Path")
         }));
@@ -1937,5 +1937,53 @@ mod tests {
                 .iter()
                 .any(|c| c.text == "Aralikli" && c.letter_spacing == 2)
         );
+    }
+
+    #[test]
+    fn test_v060_canvas_ve_realtime_ipc_boru_hatti() {
+        let mut worker = WorkerState::new();
+        let html = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+            "<html><body>",
+            "<canvas id=\"cv\" width=\"160\" height=\"50\"></canvas>",
+            "<p id=\"ws_durum\">bekleniyor</p>",
+            "<p id=\"sse_durum\">bekleniyor</p>",
+            "<script>",
+            "var c = document.getElementById('cv');",
+            "var ctx = c.getContext('2d');",
+            "ctx.fillStyle = '#0ea5e9';",
+            "ctx.fillRect(0, 0, 160, 50);",
+            "ctx.fillStyle = '#ffffff';",
+            "ctx.fillText('ANKA', 12, 16);",
+            "var ws = new WebSocket('ws://anka.local/yanki');",
+            "ws.onopen = function() { ws.send('selam'); };",
+            "ws.onmessage = function(e) { document.getElementById('ws_durum').textContent = e.data; };",
+            "var es = new EventSource('http://anka.local/olay-akisi');",
+            "es.onmessage = function(e) { document.getElementById('sse_durum').textContent = e.data; };",
+            "</script>",
+            "</body></html>",
+        );
+        let load_req = format!(
+            "LOAD_HTML\t860\t1\t{}\t{}\n",
+            encode_hex(b"http://anka.local/tuval-demo"),
+            encode_hex(html.as_bytes()),
+        );
+        let snap = worker.process_request_line(&load_req).unwrap();
+        let wire = serialize_snapshot(&snap);
+        let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
+
+        let cv_cmd = dec
+            .display_list
+            .iter()
+            .find(|c| c.tag == "canvas")
+            .expect("canvas PaintCommand uretilmeli");
+        assert_eq!(cv_cmd.width, 160);
+        assert_eq!(cv_cmd.height, 50);
+        let img = cv_cmd.image.as_ref().expect("canvas bitmap IPC'den gecmeli");
+        assert_eq!((img.width, img.height), (160, 50));
+        // #0ea5e9 = (14, 165, 233, 255) piksel dogrulamasi:
+        assert_eq!(&img.rgba[0..4], &[14, 165, 233, 255]);
+        assert!(dec.display_list.iter().any(|c| c.text == "Yankı: selam"));
+        assert!(dec.display_list.iter().any(|c| c.text == "Telek SSE akisi canli"));
     }
 }
