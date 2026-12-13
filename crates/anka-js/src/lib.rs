@@ -6632,6 +6632,14 @@ impl JsRuntime {
                     }
                     return JsValue::Undefined;
                 }
+                if name == "queueMicrotask"
+                    && matches!(tokens.get(*pos), Some(Token::LParen))
+                {
+                    *pos += 1;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let _ = self.schedule_timer_callback(args.first(), 0, false, false);
+                    return JsValue::Undefined;
+                }
 
                 // 2.6. `Promise.resolve(v)`, `Promise.reject(e)`, `Promise.all/allSettled/race([...])`
                 if name == "Promise"
@@ -14150,6 +14158,28 @@ mod tests {
         assert_eq!(
             dom_b.find_by_id_mut("b_out").unwrap().get_text(),
             "guncelle#7@http://anka.local"
+        );
+    }
+
+    #[test]
+    fn test_queue_microtask_yurutme() {
+        let mut dom = parse_html(r##"<html><body><div id="out"></div></body></html>"##);
+        let mut js = JsRuntime::new();
+        js.eval(
+            r##"
+            const el = document.getElementById("out");
+            const ret = queueMicrotask(function() {
+                el.innerText = el.innerText + "mikro:" + typeof ret;
+            });
+            el.innerText = "senkron-";
+            "##,
+            &mut dom,
+        );
+        assert!(js.has_pending_async());
+        js.tick_timers(&mut dom, 0);
+        assert_eq!(
+            dom.find_by_id_mut("out").unwrap().get_text(),
+            "senkron-mikro:undefined"
         );
     }
 }
