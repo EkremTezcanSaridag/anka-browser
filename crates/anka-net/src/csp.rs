@@ -47,32 +47,35 @@ impl CspPolicy {
 
     /// HTTP yanıt başlıklarından `Content-Security-Policy` kurallarını çıkarır.
     pub fn from_headers(headers: &[(String, String)]) -> Self {
-        let mut layers = Vec::new();
+        let mut policy = Self::empty();
         for (k, v) in headers {
             if !k.eq_ignore_ascii_case("content-security-policy") {
                 continue;
             }
-            // RFC: virgülle ayrılmış çoklu politika başlıklarını veya tekil politikayı ayrıştır:
             for policy_chunk in v.split(',') {
-                let mut directives: HashMap<CspDirective, Vec<String>> = HashMap::new();
-                for dir_part in policy_chunk.split(';') {
-                    let tokens: Vec<&str> = dir_part.split_whitespace().collect();
-                    let Some((first, rest)) = tokens.split_first() else {
-                        continue;
-                    };
-                    if let Some(dir) = CspDirective::from_name(first) {
-                        let sources: Vec<String> =
-                            rest.iter().map(|s| s.to_ascii_lowercase()).collect();
-                        // Aynı başlık içinde yinelenen direktifte ilk tanım geçerlidir
-                        directives.entry(dir).or_insert(sources);
-                    }
-                }
-                if !directives.is_empty() {
-                    layers.push(directives);
-                }
+                policy.merge_policy_str(policy_chunk);
             }
         }
-        Self { layers }
+        policy
+    }
+
+    /// Tek bir CSP politika metnini (`<meta http-equiv="Content-Security-Policy">` veya başlık parçası) katman olarak ekler.
+    pub fn merge_policy_str(&mut self, policy_str: &str) {
+        let mut directives: HashMap<CspDirective, Vec<String>> = HashMap::new();
+        for dir_part in policy_str.split(';') {
+            let tokens: Vec<&str> = dir_part.split_whitespace().collect();
+            let Some((first, rest)) = tokens.split_first() else {
+                continue;
+            };
+            if let Some(dir) = CspDirective::from_name(first) {
+                let sources: Vec<String> =
+                    rest.iter().map(|s| s.to_ascii_lowercase()).collect();
+                directives.entry(dir).or_insert(sources);
+            }
+        }
+        if !directives.is_empty() {
+            self.layers.push(directives);
+        }
     }
 
     /// Sayfa içi (`<script>...</script>`) betiklerin çalışmasına izin verilip verilmediğini döndürür.
@@ -246,6 +249,32 @@ mod tests {
         assert!(csp.allows_url(
             CspDirective::ImgSrc,
             &Url::parse("https://anka.local/p.png").unwrap(),
+            &doc
+        ));
+    }
+
+    #[test]
+    fn test_csp_meta_politika_birlestirme() {
+        let doc = Url::parse("https://anka.local/meta").unwrap();
+        let headers = vec![(
+            "Content-Security-Policy".to_string(),
+            "img-src 'self' https://cdn.example.com".to_string(),
+        )];
+        let mut csp = CspPolicy::from_headers(&headers);
+        csp.merge_policy_str("script-src 'none'; img-src 'self'");
+        assert!(!csp.allows_url(
+            CspDirective::ScriptSrc,
+            &Url::parse("https://anka.local/app.js").unwrap(),
+            &doc
+        ));
+        assert!(!csp.allows_url(
+            CspDirective::ImgSrc,
+            &Url::parse("https://cdn.example.com/pic.png").unwrap(),
+            &doc
+        ));
+        assert!(csp.allows_url(
+            CspDirective::ImgSrc,
+            &Url::parse("https://anka.local/logo.png").unwrap(),
             &doc
         ));
     }

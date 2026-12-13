@@ -196,15 +196,64 @@ fn format_thrown_message(val: &JsValue) -> String {
 }
 
 fn wrap_error_object(val: JsValue) -> JsValue {
-    if let JsValue::Object(ref map) = val
+    wrap_error_object_with_stack(val, &[])
+}
+
+fn wrap_error_object_with_stack(mut val: JsValue, call_stack: &[String]) -> JsValue {
+    let stack_str = if call_stack.is_empty() {
+        "    at <anonymous>".to_string()
+    } else {
+        call_stack
+            .iter()
+            .rev()
+            .map(|f| format!("    at {f}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if let JsValue::Object(ref mut map) = val
         && map.contains_key("message")
     {
+        if !map.contains_key("stack") {
+            let name = map
+                .get("name")
+                .map_or_else(|| "Error".to_string(), JsValue::to_js_string);
+            let msg = map
+                .get("message")
+                .map_or_else(String::new, JsValue::to_js_string);
+            map.insert(
+                "stack".to_string(),
+                JsValue::Str(format!("{name}: {msg}\n{stack_str}")),
+            );
+        }
         return val;
     }
+    let msg_s = val.to_js_string();
     let mut err_map = BTreeMap::new();
     err_map.insert("name".to_string(), JsValue::Str("Error".to_string()));
-    err_map.insert("message".to_string(), JsValue::Str(val.to_js_string()));
+    err_map.insert("message".to_string(), JsValue::Str(msg_s.clone()));
+    err_map.insert(
+        "stack".to_string(),
+        JsValue::Str(format!("Error: {msg_s}\n{stack_str}")),
+    );
     JsValue::Object(err_map)
+}
+
+#[derive(Debug, Clone)]
+struct MutationObservation {
+    target_ref: String,
+    child_list: bool,
+    attributes: bool,
+    attribute_old_value: bool,
+    subtree: bool,
+}
+
+#[derive(Debug, Clone)]
+struct MutationObserverEntry {
+    id: u64,
+    callback: JsValue,
+    active: bool,
+    observations: Vec<MutationObservation>,
+    queue: Vec<JsValue>,
 }
 
 /// Sözlüksel kapanım (closure) ve yerel kapsam çerçevesi:
@@ -748,6 +797,15 @@ pub struct JsRuntime {
     pub pending_scroll_target: Option<String>,
     /// `performance.now()` / `requestAnimationFrame` başlangıç zamanı
     start_instant: Option<std::time::Instant>,
+    /// `new Error().stack` izi için etkin çağrı yığını
+    call_stack: Vec<String>,
+    /// Kanonik DOM öğesi referansı -> `(olay_turu, dinleyici_cb)` listesi (`addEventListener` / `dispatchEvent`)
+    dom_event_listeners: HashMap<String, Vec<(String, JsValue)>>,
+    /// Son `dispatchEvent` içinde `event.stopPropagation()` çağrıldı mı?
+    active_event_stop_propagation: bool,
+    /// Canlı DOM değişim gözlemcileri (`MutationObserver`)
+    mutation_observers: Vec<MutationObserverEntry>,
+    next_observer_id: u64,
 }
 
 impl JsRuntime {
@@ -1157,8 +1215,10 @@ impl JsRuntime {
             vars: frame_vars,
             parent: func.captured_env.clone(),
         }));
+        self.call_stack.push(format!("{class_name}.{ctor_or_method}", ctor_or_method = "method"));
         let prev_closure = self.active_closure.replace(Arc::clone(&frame));
         let mut body_flow = self.exec_block_flow(&func.body, dom, steps);
+        self.call_stack.pop();
         this_obj = frame
             .lock()
             .unwrap()
@@ -1249,9 +1309,11 @@ impl JsRuntime {
             vars: frame_vars,
             parent: func.captured_env.clone(),
         }));
+        self.call_stack.push(name.to_string());
         let prev_closure = self.active_closure.replace(frame);
         let mut body_flow = self.exec_block_flow(&func.body, dom, steps);
         self.active_closure = prev_closure;
+        self.call_stack.pop();
         match &mut body_flow {
             LoopFlow::Throw(err) => {
                 self.pending_throw = Some(err.clone());
@@ -1659,7 +1721,7 @@ impl JsRuntime {
         while let Some(frame) = catch_frames.pop() {
             if !frame.catch_body.is_empty() {
                 if let Some(ref cp) = frame.catch_param {
-                    let wrapped = wrap_error_object(err_val);
+                    let wrapped = wrap_error_object_with_stack(err_val, &self.call_stack);
                     self.declare_var(cp.clone(), wrapped.clone());
                     if let Some((_, bv)) = param_bindings.iter_mut().find(|(p, _)| p == cp) {
                         *bv = wrapped;
@@ -1923,6 +1985,405 @@ impl JsRuntime {
         resolve_dom_node(dom, target_id).map(f)
     }
 
+    fn canonical_node_ref(&mut self, dom: &mut DomNode, target_id: &str) -> String {
+        if target_id == "__document" || target_id == "__window" {
+            return target_id.to_string();
+        }
+        let mut next_id = self.next_created_id;
+        let out = self
+            .with_target_node_mut(dom, target_id, |node| node.ensure_element_ref(&mut next_id))
+            .unwrap_or_else(|| target_id.to_string());
+        self.next_created_id = next_id;
+        out
+    }
+
+    fn collect_ancestor_refs(&mut self, dom: &mut DomNode, canon_ref: &str) -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut cur = canon_ref.to_string();
+        for _ in 0..64 {
+            let mut next_id = self.next_created_id;
+            let parent_opt = dom.parent_ref(&cur, &mut next_id);
+            self.next_created_id = next_id;
+            let Some(p) = parent_opt else {
+                break;
+            };
+            if chain.iter().any(|x| x == &p) {
+                break;
+            }
+            chain.push(p.clone());
+            cur = p;
+        }
+        chain
+    }
+
+    fn invoke_callback_value(
+        &mut self,
+        callback: &JsValue,
+        args: Vec<JsValue>,
+        dom: &mut DomNode,
+    ) -> JsValue {
+        let cb_str = callback.to_js_string();
+        if cb_str.trim().is_empty() {
+            return JsValue::Undefined;
+        }
+        self.invoke_callback(&cb_str, args, dom)
+    }
+
+    fn register_dom_listener(
+        &mut self,
+        dom: &mut DomNode,
+        target_id: &str,
+        event_type: &str,
+        listener: JsValue,
+    ) {
+        let ev_lc = event_type.trim().to_ascii_lowercase();
+        if ev_lc.is_empty() {
+            return;
+        }
+        let canon = self.canonical_node_ref(dom, target_id);
+        let entry = self.dom_event_listeners.entry(canon).or_default();
+        if !entry
+            .iter()
+            .any(|(t, l)| t == &ev_lc && l.to_js_string() == listener.to_js_string())
+        {
+            entry.push((ev_lc, listener));
+        }
+    }
+
+    fn unregister_dom_listener(
+        &mut self,
+        dom: &mut DomNode,
+        target_id: &str,
+        event_type: &str,
+        listener: &JsValue,
+    ) {
+        let ev_lc = event_type.trim().to_ascii_lowercase();
+        let canon = self.canonical_node_ref(dom, target_id);
+        let needle = listener.to_js_string();
+        if let Some(list) = self.dom_event_listeners.get_mut(&canon) {
+            list.retain(|(t, l)| !(t == &ev_lc && l.to_js_string() == needle));
+        }
+    }
+
+    fn dispatch_dom_event(
+        &mut self,
+        dom: &mut DomNode,
+        target_id: &str,
+        ev_val: JsValue,
+    ) -> JsValue {
+        let mut ev_map = match ev_val {
+            JsValue::Object(m) => m,
+            JsValue::Str(t) => BTreeMap::from([("type".to_string(), JsValue::Str(t))]),
+            _ => return JsValue::Bool(true),
+        };
+        let ev_type = ev_map
+            .get("type")
+            .map_or_else(String::new, JsValue::to_js_string)
+            .trim()
+            .to_ascii_lowercase();
+        if ev_type.is_empty() {
+            return JsValue::Bool(true);
+        }
+        let bubbles = ev_map.get("bubbles").is_some_and(JsValue::is_truthy);
+        let cancelable = ev_map.get("cancelable").is_none_or(JsValue::is_truthy);
+        let target_canon = self.canonical_node_ref(dom, target_id);
+        let target_js = if target_canon == "__document" {
+            JsValue::Null
+        } else {
+            JsValue::ElementRef(target_canon.clone())
+        };
+        ev_map.insert("target".to_string(), target_js);
+        ev_map.insert("defaultPrevented".to_string(), JsValue::Bool(false));
+        ev_map.insert("__stopped".to_string(), JsValue::Bool(false));
+
+        let mut path = vec![target_canon.clone()];
+        if bubbles && target_canon != "__document" {
+            path.extend(self.collect_ancestor_refs(dom, &target_canon));
+            path.push("__document".to_string());
+        }
+
+        let prev_event = self.variables.get("event").cloned();
+        let prev_def = self.event_default_prevented;
+        let prev_stop = self.active_event_stop_propagation;
+        self.event_default_prevented = false;
+        self.active_event_stop_propagation = false;
+        let mut default_prevented = false;
+
+        for node_ref in path {
+            let listeners = self
+                .dom_event_listeners
+                .get(&node_ref)
+                .map(|list| {
+                    list.iter()
+                        .filter(|(t, _)| t == &ev_type)
+                        .map(|(_, cb)| cb.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if listeners.is_empty() {
+                continue;
+            }
+            let cur_target = if node_ref == "__document" {
+                JsValue::Null
+            } else {
+                JsValue::ElementRef(node_ref)
+            };
+            ev_map.insert("currentTarget".to_string(), cur_target);
+            for cb in listeners {
+                self.event_default_prevented = false;
+                self.active_event_stop_propagation = false;
+                let ev_arg = JsValue::Object(ev_map.clone());
+                self.variables.insert("event".to_string(), ev_arg.clone());
+                let ret = self.invoke_callback_value(&cb, vec![ev_arg], dom);
+                if cancelable && (self.event_default_prevented || matches!(ret, JsValue::Bool(false)))
+                {
+                    default_prevented = true;
+                    ev_map.insert("defaultPrevented".to_string(), JsValue::Bool(true));
+                }
+                if self.active_event_stop_propagation {
+                    ev_map.insert("__stopped".to_string(), JsValue::Bool(true));
+                    break;
+                }
+            }
+            if ev_map.get("__stopped").is_some_and(JsValue::is_truthy) {
+                break;
+            }
+        }
+
+        match prev_event {
+            Some(old) => {
+                self.variables.insert("event".to_string(), old);
+            }
+            None => {
+                self.variables.remove("event");
+            }
+        }
+        self.event_default_prevented = prev_def;
+        self.active_event_stop_propagation = prev_stop;
+        self.flush_mutation_observers(dom);
+        JsValue::Bool(!default_prevented)
+    }
+
+    fn alloc_observer(&mut self, callback: JsValue) -> u64 {
+        self.next_observer_id += 1;
+        let id = self.next_observer_id;
+        self.mutation_observers.push(MutationObserverEntry {
+            id,
+            callback,
+            active: false,
+            observations: Vec::new(),
+            queue: Vec::new(),
+        });
+        id
+    }
+
+    fn observe_target(
+        &mut self,
+        dom: &mut DomNode,
+        obs_id: u64,
+        target_id: &str,
+        opts: Option<&JsValue>,
+    ) {
+        let target_ref = self.canonical_node_ref(dom, target_id);
+        let (child_list, attributes, attribute_old_value, subtree) = match opts {
+            Some(JsValue::Object(map)) => (
+                map.get("childList").is_some_and(JsValue::is_truthy),
+                map.get("attributes").is_some_and(JsValue::is_truthy)
+                    || map.get("attributeOldValue").is_some_and(JsValue::is_truthy),
+                map.get("attributeOldValue").is_some_and(JsValue::is_truthy),
+                map.get("subtree").is_some_and(JsValue::is_truthy),
+            ),
+            _ => (true, false, false, false),
+        };
+        if let Some(entry) = self.mutation_observers.iter_mut().find(|o| o.id == obs_id) {
+            entry.active = true;
+            entry
+                .observations
+                .retain(|ob| ob.target_ref != target_ref);
+            entry.observations.push(MutationObservation {
+                target_ref,
+                child_list,
+                attributes,
+                attribute_old_value,
+                subtree,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_dom_mutation(
+        &mut self,
+        dom: &mut DomNode,
+        target_id: &str,
+        mut_type: &str,
+        added: Vec<JsValue>,
+        removed: Vec<JsValue>,
+        attr_name: Option<String>,
+        old_value: Option<String>,
+    ) {
+        if !self.mutation_observers.iter().any(|o| o.active) {
+            return;
+        }
+        let target_canon = self.canonical_node_ref(dom, target_id);
+        let need_ancestors = self
+            .mutation_observers
+            .iter()
+            .any(|o| o.active && o.observations.iter().any(|ob| ob.subtree));
+        let ancestors = if need_ancestors {
+            self.collect_ancestor_refs(dom, &target_canon)
+        } else {
+            Vec::new()
+        };
+
+        for entry in &mut self.mutation_observers {
+            if !entry.active {
+                continue;
+            }
+            let matching_ob = entry.observations.iter().find(|ob| {
+                let target_ok = ob.target_ref == target_canon
+                    || (ob.subtree && ancestors.iter().any(|a| a == &ob.target_ref));
+                let type_ok = match mut_type {
+                    "childList" => ob.child_list,
+                    "attributes" => ob.attributes,
+                    _ => false,
+                };
+                target_ok && type_ok
+            });
+            let Some(ob) = matching_ob else {
+                continue;
+            };
+            let mut rec = BTreeMap::new();
+            rec.insert("type".to_string(), JsValue::Str(mut_type.to_string()));
+            rec.insert(
+                "target".to_string(),
+                JsValue::ElementRef(target_canon.clone()),
+            );
+            rec.insert("addedNodes".to_string(), JsValue::Array(added.clone()));
+            rec.insert("removedNodes".to_string(), JsValue::Array(removed.clone()));
+            rec.insert(
+                "attributeName".to_string(),
+                attr_name.clone().map_or(JsValue::Null, JsValue::Str),
+            );
+            rec.insert(
+                "oldValue".to_string(),
+                if ob.attribute_old_value {
+                    old_value.clone().map_or(JsValue::Null, JsValue::Str)
+                } else {
+                    JsValue::Null
+                },
+            );
+            entry.queue.push(JsValue::Object(rec));
+        }
+    }
+
+    pub fn flush_mutation_observers(&mut self, dom: &mut DomNode) {
+        for _ in 0..16 {
+            let mut work: Vec<(u64, JsValue, Vec<JsValue>)> = Vec::new();
+            for entry in &mut self.mutation_observers {
+                if entry.active && !entry.queue.is_empty() {
+                    let recs = std::mem::take(&mut entry.queue);
+                    work.push((entry.id, entry.callback.clone(), recs));
+                }
+            }
+            if work.is_empty() {
+                break;
+            }
+            for (obs_id, cb, recs) in work {
+                let mut obs_obj = BTreeMap::new();
+                obs_obj.insert(
+                    "__mutation_observer_id".to_string(),
+                    JsValue::Number(obs_id as f64),
+                );
+                let _ = self.invoke_callback_value(
+                    &cb,
+                    vec![JsValue::Array(recs), JsValue::Object(obs_obj)],
+                    dom,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_special_object_call(
+        &mut self,
+        map: &BTreeMap<String, JsValue>,
+        prop: &str,
+        tokens: &[Token],
+        pos: &mut usize,
+        dom: &mut DomNode,
+        steps: &mut usize,
+        var_name_opt: Option<&str>,
+    ) -> Option<JsValue> {
+        if map.contains_key("__event_obj") || map.contains_key("type") {
+            match prop {
+                "preventDefault" if matches!(tokens.get(*pos), Some(Token::LParen)) => {
+                    *pos += 1;
+                    let _ = self.parse_call_args(tokens, pos, dom, steps);
+                    let cancelable = map.get("cancelable").is_none_or(JsValue::is_truthy);
+                    if cancelable {
+                        self.event_default_prevented = true;
+                        if let Some(vn) = var_name_opt {
+                            let mut updated = map.clone();
+                            updated.insert("defaultPrevented".to_string(), JsValue::Bool(true));
+                            self.assign_var(vn.to_string(), JsValue::Object(updated));
+                        }
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                "stopPropagation" | "stopImmediatePropagation"
+                    if matches!(tokens.get(*pos), Some(Token::LParen)) =>
+                {
+                    *pos += 1;
+                    let _ = self.parse_call_args(tokens, pos, dom, steps);
+                    self.active_event_stop_propagation = true;
+                    if let Some(vn) = var_name_opt {
+                        let mut updated = map.clone();
+                        updated.insert("__stopped".to_string(), JsValue::Bool(true));
+                        self.assign_var(vn.to_string(), JsValue::Object(updated));
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                _ => {}
+            }
+        }
+        if let Some(JsValue::Number(id_f)) = map.get("__mutation_observer_id")
+            && matches!(tokens.get(*pos), Some(Token::LParen))
+        {
+            let obs_id = *id_f as u64;
+            *pos += 1;
+            let args = self.parse_call_args(tokens, pos, dom, steps);
+            match prop {
+                "observe" => {
+                    if let Some(JsValue::ElementRef(tid)) = args.first() {
+                        self.observe_target(dom, obs_id, tid, args.get(1));
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                "disconnect" => {
+                    if let Some(entry) =
+                        self.mutation_observers.iter_mut().find(|o| o.id == obs_id)
+                    {
+                        entry.active = false;
+                        entry.observations.clear();
+                        entry.queue.clear();
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                "takeRecords" => {
+                    let recs = self
+                        .mutation_observers
+                        .iter_mut()
+                        .find(|o| o.id == obs_id)
+                        .map(|o| std::mem::take(&mut o.queue))
+                        .unwrap_or_default();
+                    return Some(JsValue::Array(recs));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Yeni üretilen veya mevcut canlı DOM ağacında duran düğümü referansına göre ayırıp döndürür.
     fn take_node_by_ref(&mut self, dom: &mut DomNode, node_ref: &str) -> Option<DomNode> {
         if let Some(uid) = node_ref.strip_prefix("created:") {
@@ -2059,7 +2520,9 @@ impl JsRuntime {
         self.pending_throw = None;
         let tokens = tokenize(code);
         let mut steps = 0usize;
-        self.exec_block(&tokens, dom, &mut steps)
+        let out = self.exec_block(&tokens, dom, &mut steps);
+        self.flush_mutation_observers(dom);
+        out
     }
 
     /// Bir token bloğunu sırayla çalıştırır. `steps` sayacı sonsuz döngülere karşı güvenlik sınırıdır.
@@ -2423,7 +2886,10 @@ impl JsRuntime {
                     if let LoopFlow::Throw(err_val) = flow_res {
                         let prev = catch_param.as_ref().map(|p| {
                             let old = self.get_var(p);
-                            self.declare_var(p.clone(), wrap_error_object(err_val.clone()));
+                            self.declare_var(
+                                p.clone(),
+                                wrap_error_object_with_stack(err_val.clone(), &self.call_stack),
+                            );
                             (p.clone(), old)
                         });
                         flow_res = self.exec_block_flow(&catch_body, dom, steps);
@@ -2626,30 +3092,87 @@ impl JsRuntime {
                     return val;
                 }
                 Some(Token::Dot) => {
-                    if let (Some(Token::Ident(field)), Some(Token::Eq)) =
-                        (tokens.get(*pos + 2).cloned(), tokens.get(*pos + 3))
+                    let mut cursor = *pos + 1;
+                    let mut path: Vec<String> = Vec::new();
+                    while matches!(tokens.get(cursor), Some(Token::Dot))
+                        && let Some(field) = token_prop_name(tokens.get(cursor + 1))
+                    {
+                        path.push(field);
+                        cursor += 2;
+                    }
+                    if !path.is_empty()
+                        && matches!(tokens.get(cursor), Some(Token::Eq))
                         && matches!(self.get_var(&var_name), Some(JsValue::Object(_)))
                     {
-                        *pos += 4;
+                        *pos = cursor + 1;
                         let val = self.eval_expr(tokens, pos, dom, steps);
                         let mut ds_target: Option<String> = None;
                         self.with_var_mut(&var_name, |v| {
-                            if let JsValue::Object(map) = v {
-                                if let Some(JsValue::ElementRef(tid)) = map.get("__dataset_target")
+                            let mut cur = v;
+                            for seg in &path[..path.len() - 1] {
+                                if let JsValue::Object(map) = cur
+                                    && let Some(next_v) = map.get_mut(seg)
+                                {
+                                    cur = next_v;
+                                } else {
+                                    return;
+                                }
+                            }
+                            if let JsValue::Object(map) = cur {
+                                if path.len() == 1
+                                    && let Some(JsValue::ElementRef(tid)) =
+                                        map.get("__dataset_target")
                                 {
                                     ds_target = Some(tid.clone());
                                 }
-                                map.insert(field.clone(), val.clone());
+                                map.insert(path[path.len() - 1].clone(), val.clone());
                             }
                         });
                         if let Some(tid) = ds_target {
-                            let attr = dataset_key_to_attr(&field);
+                            let attr = dataset_key_to_attr(&path[0]);
                             let s = val.to_js_string();
                             self.with_target_node_mut(dom, &tid, |node| {
                                 node.set_attribute(&attr, &s);
                             });
                         }
                         return val;
+                    }
+                    if path.len() >= 2
+                        && matches!(tokens.get(cursor), Some(Token::LParen))
+                        && matches!(
+                            path.last().map(String::as_str),
+                            Some("push" | "pop")
+                        )
+                        && matches!(self.get_var(&var_name), Some(JsValue::Object(_)))
+                    {
+                        *pos = cursor + 1;
+                        let args = self.parse_call_args(tokens, pos, dom, steps);
+                        let method = path.last().unwrap().clone();
+                        let out = self
+                            .with_var_mut(&var_name, |v| {
+                                let mut cur = v;
+                                for seg in &path[..path.len() - 1] {
+                                    if let JsValue::Object(map) = cur
+                                        && let Some(next_v) = map.get_mut(seg)
+                                    {
+                                        cur = next_v;
+                                    } else {
+                                        return JsValue::Undefined;
+                                    }
+                                }
+                                if let JsValue::Array(items) = cur {
+                                    if method == "push" {
+                                        for a in args {
+                                            items.push(a);
+                                        }
+                                        return JsValue::Number(items.len() as f64);
+                                    }
+                                    return items.pop().unwrap_or(JsValue::Undefined);
+                                }
+                                JsValue::Undefined
+                            })
+                            .unwrap_or(JsValue::Undefined);
+                        return out;
                     }
                 }
                 Some(Token::LBracket) => {
@@ -2742,6 +3265,14 @@ impl JsRuntime {
                 *pos += 3;
                 let val = self.eval_expr(tokens, pos, dom, steps);
                 let text = val.to_js_string();
+                let prev_attr = if prop_name == "className" {
+                    self.with_target_node_mut(dom, &target_id, |node| {
+                        node.get_attribute("class").map(str::to_string)
+                    })
+                    .flatten()
+                } else {
+                    None
+                };
                 self.with_target_node_mut(dom, &target_id, |node| {
                     if prop_name == "innerHTML" {
                         node.set_inner_html(&text);
@@ -2755,6 +3286,27 @@ impl JsRuntime {
                         node.set_text(&text);
                     }
                 });
+                if prop_name == "className" {
+                    self.record_dom_mutation(
+                        dom,
+                        &target_id,
+                        "attributes",
+                        Vec::new(),
+                        Vec::new(),
+                        Some("class".to_string()),
+                        prev_attr,
+                    );
+                } else {
+                    self.record_dom_mutation(
+                        dom,
+                        &target_id,
+                        "childList",
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        None,
+                    );
+                }
                 return val;
             }
 
@@ -2777,6 +3329,11 @@ impl JsRuntime {
                 *pos += 3;
                 let val = self.eval_expr(tokens, pos, dom, steps);
                 let is_chk = val.is_truthy();
+                let prev_chk = self
+                    .with_target_node_mut(dom, &target_id, |node| {
+                        node.get_attribute("checked").map(str::to_string)
+                    })
+                    .flatten();
                 self.with_target_node_mut(dom, &target_id, |node| {
                     if is_chk {
                         node.set_attribute("checked", "checked");
@@ -2784,6 +3341,15 @@ impl JsRuntime {
                         node.remove_attribute("checked");
                     }
                 });
+                self.record_dom_mutation(
+                    dom,
+                    &target_id,
+                    "attributes",
+                    Vec::new(),
+                    Vec::new(),
+                    Some("checked".to_string()),
+                    prev_chk,
+                );
                 return JsValue::Bool(is_chk);
             }
 
@@ -3795,6 +4361,29 @@ impl JsRuntime {
                         continue;
                     }
                     JsValue::Object(map)
+                        if (map.contains_key("__event_obj")
+                            || map.contains_key("type")
+                            || map.contains_key("__mutation_observer_id"))
+                            && matches!(tokens.get(*pos + 2), Some(Token::LParen)) =>
+                    {
+                        let map_cloned = map.clone();
+                        let saved_pos = *pos;
+                        *pos += 2;
+                        if let Some(res) = self.eval_special_object_call(
+                            &map_cloned,
+                            &prop,
+                            tokens,
+                            pos,
+                            dom,
+                            steps,
+                            None,
+                        ) {
+                            val = res;
+                            continue;
+                        }
+                        *pos = saved_pos;
+                    }
+                    JsValue::Object(map)
                         if map.contains_key("__abort_ctrl_id")
                             && prop == "abort"
                             && matches!(tokens.get(*pos + 2), Some(Token::LParen)) =>
@@ -4091,7 +4680,27 @@ impl JsRuntime {
                                 *pos += 2;
                                 let args = self.parse_call_args(tokens, pos, dom, steps);
                                 let msg = args.first().map_or_else(String::new, JsValue::to_js_string);
-                                return wrap_error_object(JsValue::Str(msg));
+                                return wrap_error_object_with_stack(JsValue::Str(msg), &self.call_stack);
+                            }
+                            "Event" | "CustomEvent" => {
+                                let is_custom = ctor == "CustomEvent";
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                let ev_type =
+                                    args.first().map_or_else(String::new, JsValue::to_js_string);
+                                return build_event_object(&ev_type, args.get(1), is_custom);
+                            }
+                            "MutationObserver" => {
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                let cb = args.into_iter().next().unwrap_or(JsValue::Undefined);
+                                let id = self.alloc_observer(cb);
+                                let mut map = BTreeMap::new();
+                                map.insert(
+                                    "__mutation_observer_id".to_string(),
+                                    JsValue::Number(id as f64),
+                                );
+                                return JsValue::Object(map);
                             }
                             "AbortController" => {
                                 *pos += 2;
@@ -4267,6 +4876,7 @@ impl JsRuntime {
                         | "Boolean"
                         | "encodeURIComponent"
                         | "decodeURIComponent"
+                        | "structuredClone"
                 ) && matches!(tokens.get(*pos), Some(Token::LParen))
                 {
                     *pos += 1;
@@ -4277,7 +4887,7 @@ impl JsRuntime {
                     *pos += 1;
                     let args = self.parse_call_args(tokens, pos, dom, steps);
                     let msg = args.first().map_or_else(String::new, JsValue::to_js_string);
-                    return wrap_error_object(JsValue::Str(msg));
+                    return wrap_error_object_with_stack(JsValue::Str(msg), &self.call_stack);
                 }
                 if name == "Date" {
                     if matches!(tokens.get(*pos), Some(Token::Dot))
@@ -4438,6 +5048,36 @@ impl JsRuntime {
                         }
                         if prop == "location" {
                             return build_url_object(&self.page_url, None);
+                        }
+                        if matches!(
+                            prop.as_str(),
+                            "addEventListener" | "removeEventListener" | "dispatchEvent"
+                        ) && matches!(tokens.get(*pos), Some(Token::LParen))
+                        {
+                            *pos += 1;
+                            let args = self.parse_call_args(tokens, pos, dom, steps);
+                            return match prop.as_str() {
+                                "addEventListener" => {
+                                    let ev_t =
+                                        args.first().map_or_else(String::new, JsValue::to_js_string);
+                                    if let Some(cb) = args.get(1) {
+                                        self.register_dom_listener(dom, "__document", &ev_t, cb.clone());
+                                    }
+                                    JsValue::Undefined
+                                }
+                                "removeEventListener" => {
+                                    let ev_t =
+                                        args.first().map_or_else(String::new, JsValue::to_js_string);
+                                    if let Some(cb) = args.get(1) {
+                                        self.unregister_dom_listener(dom, "__document", &ev_t, cb);
+                                    }
+                                    JsValue::Undefined
+                                }
+                                _ => {
+                                    let ev = args.into_iter().next().unwrap_or(JsValue::Undefined);
+                                    self.dispatch_dom_event(dom, "__document", ev)
+                                }
+                            };
                         }
                     }
                     return JsValue::Undefined;
@@ -4785,11 +5425,24 @@ impl JsRuntime {
                         && let Some(Token::Ident(m)) = tokens.get(*pos + 1).cloned()
                         && matches!(tokens.get(*pos + 2), Some(Token::LParen))
                     {
-                        if m == "preventDefault" {
-                            *pos += 3;
-                            let _ = self.parse_call_args(tokens, pos, dom, steps);
-                            self.event_default_prevented = true;
-                            return JsValue::Undefined;
+                        if map.contains_key("__event_obj")
+                            || map.contains_key("type")
+                            || map.contains_key("__mutation_observer_id")
+                        {
+                            let saved_pos = *pos;
+                            *pos += 2;
+                            if let Some(res) = self.eval_special_object_call(
+                                map,
+                                &m,
+                                tokens,
+                                pos,
+                                dom,
+                                steps,
+                                Some(&name),
+                            ) {
+                                return res;
+                            }
+                            *pos = saved_pos;
                         }
                         if map.contains_key("__abort_ctrl_id") && m == "abort" {
                             let sid = match map.get("__abort_ctrl_id") {
@@ -4952,9 +5605,22 @@ impl JsRuntime {
                     if args.len() >= 2 {
                         let attr = args[0].to_js_string();
                         let val_s = args[1].to_js_string();
-                        self.with_target_node_mut(dom, target_id, |node| {
-                            node.set_attribute(&attr, &val_s);
-                        });
+                        let old_val = self
+                            .with_target_node_mut(dom, target_id, |node| {
+                                let prev = node.get_attribute(&attr).map(str::to_string);
+                                node.set_attribute(&attr, &val_s);
+                                prev
+                            })
+                            .flatten();
+                        self.record_dom_mutation(
+                            dom,
+                            target_id,
+                            "attributes",
+                            Vec::new(),
+                            Vec::new(),
+                            Some(attr),
+                            old_val,
+                        );
                     }
                     return Some(JsValue::Undefined);
                 }
@@ -4963,9 +5629,22 @@ impl JsRuntime {
                     let args = self.parse_call_args(tokens, pos, dom, steps);
                     if let Some(attr_val) = args.first() {
                         let attr = attr_val.to_js_string();
-                        self.with_target_node_mut(dom, target_id, |node| {
-                            node.remove_attribute(&attr);
-                        });
+                        let old_val = self
+                            .with_target_node_mut(dom, target_id, |node| {
+                                let prev = node.get_attribute(&attr).map(str::to_string);
+                                node.remove_attribute(&attr);
+                                prev
+                            })
+                            .flatten();
+                        self.record_dom_mutation(
+                            dom,
+                            target_id,
+                            "attributes",
+                            Vec::new(),
+                            Vec::new(),
+                            Some(attr),
+                            old_val,
+                        );
                     }
                     return Some(JsValue::Undefined);
                 }
@@ -4973,39 +5652,64 @@ impl JsRuntime {
                     *pos += 3;
                     let args = self.parse_call_args(tokens, pos, dom, steps);
                     let event_type = args.first().map_or_else(String::new, JsValue::to_js_string);
-                    let raw_handler = args.get(1).map_or_else(String::new, JsValue::to_js_string);
-                    let attr_opt = match event_type.to_ascii_lowercase().as_str() {
-                        "click" => Some("onclick"),
-                        "change" => Some("onchange"),
-                        "input" => Some("oninput"),
-                        "keydown" => Some("onkeydown"),
-                        "keyup" => Some("onkeyup"),
-                        "submit" => Some("onsubmit"),
-                        _ => None,
-                    };
-                    if let Some(attr) = attr_opt
-                        && !raw_handler.trim().is_empty()
-                    {
-                        let h = raw_handler.trim();
-                        let call_code = if h.contains('(') || h.contains(';') {
-                            h.to_string()
-                        } else {
-                            format!("{h}()")
+                    if let Some(listener_val) = args.get(1) {
+                        self.register_dom_listener(dom, target_id, &event_type, listener_val.clone());
+                        let raw_handler = listener_val.to_js_string();
+                        let attr_opt = match event_type.to_ascii_lowercase().as_str() {
+                            "click" => Some("onclick"),
+                            "change" => Some("onchange"),
+                            "input" => Some("oninput"),
+                            "keydown" => Some("onkeydown"),
+                            "keyup" => Some("onkeyup"),
+                            "submit" => Some("onsubmit"),
+                            _ => None,
                         };
-                        self.with_target_node_mut(dom, target_id, |node| {
-                            node.set_attribute(attr, &call_code);
-                        });
+                        if let Some(attr) = attr_opt
+                            && !raw_handler.trim().is_empty()
+                        {
+                            let h = raw_handler.trim();
+                            let call_code = if h.contains('(') || h.contains(';') {
+                                h.to_string()
+                            } else {
+                                format!("{h}()")
+                            };
+                            self.with_target_node_mut(dom, target_id, |node| {
+                                node.set_attribute(attr, &call_code);
+                            });
+                        }
                     }
                     return Some(JsValue::Undefined);
+                }
+                "removeEventListener" => {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let event_type = args.first().map_or_else(String::new, JsValue::to_js_string);
+                    if let Some(listener_val) = args.get(1) {
+                        self.unregister_dom_listener(dom, target_id, &event_type, listener_val);
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                "dispatchEvent" => {
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let ev = args.into_iter().next().unwrap_or(JsValue::Undefined);
+                    return Some(self.dispatch_dom_event(dom, target_id, ev));
                 }
                 "appendChild" => {
                     *pos += 3;
                     let args = self.parse_call_args(tokens, pos, dom, steps);
                     if let Some(JsValue::ElementRef(child_ref)) = args.first().cloned() {
+                        let mut added_refs = Vec::new();
                         if let Some(mut child_node) = self.take_node_by_ref(dom, &child_ref) {
                             if matches!(&child_node.node_type, NodeType::Element(t) if t == "__anka_fragment")
                             {
-                                let frag_children = std::mem::take(&mut child_node.children);
+                                let mut frag_children = std::mem::take(&mut child_node.children);
+                                for fc in &mut frag_children {
+                                    if matches!(fc.node_type, NodeType::Element(_)) {
+                                        let r = fc.ensure_element_ref(&mut self.next_created_id);
+                                        added_refs.push(JsValue::ElementRef(r));
+                                    }
+                                }
                                 if let Some(uid) = child_ref.strip_prefix("created:") {
                                     self.created_nodes.insert(uid.to_string(), child_node);
                                 }
@@ -5013,11 +5717,24 @@ impl JsRuntime {
                                     parent.children.extend(frag_children);
                                 });
                             } else {
+                                if matches!(child_node.node_type, NodeType::Element(_)) {
+                                    let r = child_node.ensure_element_ref(&mut self.next_created_id);
+                                    added_refs.push(JsValue::ElementRef(r));
+                                }
                                 self.with_target_node_mut(dom, target_id, |parent| {
                                     parent.children.push(child_node);
                                 });
                             }
                         }
+                        self.record_dom_mutation(
+                            dom,
+                            target_id,
+                            "childList",
+                            added_refs,
+                            Vec::new(),
+                            None,
+                            None,
+                        );
                         return Some(JsValue::ElementRef(child_ref));
                     }
                     return Some(JsValue::Undefined);
@@ -5030,10 +5747,17 @@ impl JsRuntime {
                             Some(JsValue::ElementRef(r)) => Some(r.clone()),
                             _ => None,
                         };
+                        let mut added_refs = Vec::new();
                         if let Some(mut new_node) = self.take_node_by_ref(dom, &new_ref) {
                             if matches!(&new_node.node_type, NodeType::Element(t) if t == "__anka_fragment")
                             {
-                                let frag_children = std::mem::take(&mut new_node.children);
+                                let mut frag_children = std::mem::take(&mut new_node.children);
+                                for fc in &mut frag_children {
+                                    if matches!(fc.node_type, NodeType::Element(_)) {
+                                        let r = fc.ensure_element_ref(&mut self.next_created_id);
+                                        added_refs.push(JsValue::ElementRef(r));
+                                    }
+                                }
                                 if let Some(uid) = new_ref.strip_prefix("created:") {
                                     self.created_nodes.insert(uid.to_string(), new_node);
                                 }
@@ -5050,6 +5774,10 @@ impl JsRuntime {
                                     }
                                 });
                             } else {
+                                if matches!(new_node.node_type, NodeType::Element(_)) {
+                                    let r = new_node.ensure_element_ref(&mut self.next_created_id);
+                                    added_refs.push(JsValue::ElementRef(r));
+                                }
                                 self.with_target_node_mut(dom, target_id, |parent| {
                                     if let Some(ref ref_id) = ref_opt
                                         && let Some(idx) = parent
@@ -5064,6 +5792,15 @@ impl JsRuntime {
                                 });
                             }
                         }
+                        self.record_dom_mutation(
+                            dom,
+                            target_id,
+                            "childList",
+                            added_refs,
+                            Vec::new(),
+                            None,
+                            None,
+                        );
                         return Some(JsValue::ElementRef(new_ref));
                     }
                     return Some(JsValue::Undefined);
@@ -5081,7 +5818,14 @@ impl JsRuntime {
                                 parent.children.iter().any(|c| c.matches_target(&old_ref))
                             })
                             .unwrap_or(false);
-                        if has_old && let Some(new_node) = self.take_node_by_ref(dom, &new_ref) {
+                        if has_old && let Some(mut new_node) = self.take_node_by_ref(dom, &new_ref) {
+                            let added_r = if matches!(new_node.node_type, NodeType::Element(_)) {
+                                vec![JsValue::ElementRef(
+                                    new_node.ensure_element_ref(&mut self.next_created_id),
+                                )]
+                            } else {
+                                Vec::new()
+                            };
                             self.with_target_node_mut(dom, target_id, |parent| {
                                 if let Some(idx) =
                                     parent.children.iter().position(|c| c.matches_target(&old_ref))
@@ -5089,6 +5833,15 @@ impl JsRuntime {
                                     parent.children[idx] = new_node;
                                 }
                             });
+                            self.record_dom_mutation(
+                                dom,
+                                target_id,
+                                "childList",
+                                added_r,
+                                vec![JsValue::ElementRef(old_ref.clone())],
+                                None,
+                                None,
+                            );
                             return Some(JsValue::ElementRef(old_ref));
                         }
                     }
@@ -5111,8 +5864,18 @@ impl JsRuntime {
                             self.next_created_id += 1;
                             let uid = format!("__anka_c_{}", self.next_created_id);
                             node.set_attribute("data-anka-ref", &uid);
-                            self.created_nodes.insert(uid.clone(), node);
-                            return Some(JsValue::ElementRef(format!("created:{uid}")));
+                            let rm_ref = format!("created:{uid}");
+                            self.created_nodes.insert(uid, node);
+                            self.record_dom_mutation(
+                                dom,
+                                target_id,
+                                "childList",
+                                Vec::new(),
+                                vec![JsValue::ElementRef(rm_ref.clone())],
+                                None,
+                                None,
+                            );
+                            return Some(JsValue::ElementRef(rm_ref));
                         }
                     }
                     return Some(JsValue::Null);
@@ -5142,6 +5905,10 @@ impl JsRuntime {
                 "remove" => {
                     *pos += 3;
                     let _ = self.parse_call_args(tokens, pos, dom, steps);
+                    let canon_self = self.canonical_node_ref(dom, target_id);
+                    let mut next_id = self.next_created_id;
+                    let parent_opt = dom.parent_ref(&canon_self, &mut next_id);
+                    self.next_created_id = next_id;
                     if let Some(uid) = target_id.strip_prefix("created:") {
                         if self.created_nodes.remove(uid).is_none() {
                             dom.remove_by_attr("data-anka-ref", uid);
@@ -5152,6 +5919,17 @@ impl JsRuntime {
                         dom.remove_by_attr("data-anka-qsa", qsa);
                     } else {
                         dom.remove_by_selector(&format!("#{target_id}"));
+                    }
+                    if let Some(parent_ref) = parent_opt {
+                        self.record_dom_mutation(
+                            dom,
+                            &parent_ref,
+                            "childList",
+                            Vec::new(),
+                            vec![JsValue::ElementRef(canon_self)],
+                            None,
+                            None,
+                        );
                     }
                     return Some(JsValue::Undefined);
                 }
@@ -5241,7 +6019,12 @@ impl JsRuntime {
         *pos += 1;
         let args = self.parse_call_args(tokens, pos, dom, steps);
 
-        self.with_target_node_mut(dom, target_id, |node| {
+        let prev_class = self
+            .with_target_node_mut(dom, target_id, |node| {
+                node.get_attribute("class").map(str::to_string)
+            })
+            .flatten();
+        let res = self.with_target_node_mut(dom, target_id, |node| {
             let mut classes: Vec<String> = node
                 .get_attribute("class")
                 .unwrap_or("")
@@ -5307,8 +6090,19 @@ impl JsRuntime {
                 }
                 _ => JsValue::Undefined,
             }
-        })
-        .unwrap_or(JsValue::Undefined)
+        });
+        if matches!(member.as_str(), "add" | "remove" | "toggle") {
+            self.record_dom_mutation(
+                dom,
+                target_id,
+                "attributes",
+                Vec::new(),
+                Vec::new(),
+                Some("class".to_string()),
+                prev_class,
+            );
+        }
+        res.unwrap_or(JsValue::Undefined)
     }
 
     /// `localStorage` ve `sessionStorage` erişimlerini ortak yoldan değerlendirir.
@@ -6510,6 +7304,30 @@ pub fn stringify_js_value(val: &JsValue) -> String {
     }
 }
 
+fn build_event_object(event_type: &str, opts: Option<&JsValue>, is_custom: bool) -> JsValue {
+    let mut map = BTreeMap::new();
+    map.insert("__event_obj".to_string(), JsValue::Bool(true));
+    map.insert("type".to_string(), JsValue::Str(event_type.to_string()));
+    let (bubbles, cancelable, detail) = match opts {
+        Some(JsValue::Object(m)) => (
+            m.get("bubbles").is_some_and(JsValue::is_truthy),
+            m.get("cancelable").is_some_and(JsValue::is_truthy),
+            m.get("detail").cloned().unwrap_or(JsValue::Null),
+        ),
+        _ => (false, false, JsValue::Null),
+    };
+    map.insert("bubbles".to_string(), JsValue::Bool(bubbles));
+    map.insert("cancelable".to_string(), JsValue::Bool(cancelable));
+    map.insert("defaultPrevented".to_string(), JsValue::Bool(false));
+    map.insert("target".to_string(), JsValue::Null);
+    map.insert("currentTarget".to_string(), JsValue::Null);
+    map.insert("__stopped".to_string(), JsValue::Bool(false));
+    if is_custom {
+        map.insert("detail".to_string(), detail);
+    }
+    JsValue::Object(map)
+}
+
 fn make_abort_error(reason: Option<JsValue>) -> JsValue {
     if let Some(r) = reason
         && !matches!(r, JsValue::Undefined | JsValue::Null)
@@ -6542,6 +7360,9 @@ fn is_internal_obj_key(k: &str) -> bool {
             | "__abort_ctrl_id"
             | "__abort_signal_id"
             | "__super_class"
+            | "__event_obj"
+            | "__stopped"
+            | "__mutation_observer_id"
     ) || k.starts_with("__url_")
 }
 
@@ -6933,7 +7754,59 @@ fn eval_global_builtin(name: &str, args: &[JsValue]) -> JsValue {
             let raw = args.first().map_or_else(String::new, JsValue::to_js_string);
             JsValue::Str(percent_decode_js(&raw, false))
         }
+        "structuredClone" => js_structured_clone(args.first().unwrap_or(&JsValue::Undefined), 0),
         _ => JsValue::Undefined,
+    }
+}
+
+fn js_structured_clone(val: &JsValue, depth: usize) -> JsValue {
+    if depth > 32 {
+        return JsValue::Null;
+    }
+    match val {
+        JsValue::Number(n) => JsValue::Number(*n),
+        JsValue::Str(s) => JsValue::Str(s.clone()),
+        JsValue::Bool(b) => JsValue::Bool(*b),
+        JsValue::Null => JsValue::Null,
+        JsValue::Undefined => JsValue::Undefined,
+        JsValue::Array(items) => JsValue::Array(
+            items
+                .iter()
+                .map(|it| js_structured_clone(it, depth + 1))
+                .collect(),
+        ),
+        JsValue::Object(map) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                if k == "__set_items"
+                    && let JsValue::Array(items) = v
+                {
+                    out.insert(
+                        k.clone(),
+                        JsValue::Array(
+                            items
+                                .iter()
+                                .map(|it| js_structured_clone(it, depth + 1))
+                                .collect(),
+                        ),
+                    );
+                } else if k == "__map_entries"
+                    && let JsValue::Array(pairs) = v
+                {
+                    let cloned_pairs = pairs
+                        .iter()
+                        .map(|p| js_structured_clone(p, depth + 1))
+                        .collect();
+                    out.insert(k.clone(), JsValue::Array(cloned_pairs));
+                } else {
+                    out.insert(k.clone(), js_structured_clone(v, depth + 1));
+                }
+            }
+            JsValue::Object(out)
+        }
+        JsValue::ElementRef(_) | JsValue::FetchResponse { .. } | JsValue::Promise(_) => {
+            JsValue::Null
+        }
     }
 }
 
@@ -10928,5 +11801,124 @@ mod tests {
             .map(|c| c.get_text())
             .collect();
         assert_eq!(items, vec!["0", "Eski", "A", "B"]);
+    }
+
+    #[test]
+    fn test_v055_custom_event_bubbling_mutation_observer_ve_structured_clone() {
+        let mut dom = DomNode::element("body");
+        let mut container = DomNode::element("div");
+        container.set_attribute("id", "kapsayici");
+        let mut child = DomNode::element("button");
+        child.set_attribute("id", "dugme");
+        container.children.push(child);
+        let mut out = DomNode::element("p");
+        out.set_attribute("id", "cikti");
+        dom.children.push(container);
+        dom.children.push(out);
+
+        let mut js = JsRuntime::new();
+        js.eval(
+            r##"
+            const kapsayici = document.getElementById("kapsayici");
+            const dugme = document.getElementById("dugme");
+            const izler = [];
+
+            const ilkDinleyici = e => {
+                izler.push("dugme1:" + e.detail.kod);
+                e.preventDefault();
+            };
+            const silinen = e => izler.push("SILINMIS_OLMALI");
+            dugme.addEventListener("ozel", ilkDinleyici);
+            dugme.addEventListener("ozel", silinen);
+            dugme.removeEventListener("ozel", silinen);
+
+            kapsayici.addEventListener("ozel", e => {
+                izler.push("bubble:" + e.detail.kod + ":" + e.defaultPrevented);
+            });
+            document.addEventListener("ozel", () => izler.push("doc"));
+
+            const ev = new CustomEvent("ozel", {
+                detail: { kod: 55 },
+                bubbles: true,
+                cancelable: true
+            });
+            const varsayilanDevam = dugme.dispatchEvent(ev);
+
+            // stopPropagation alt agactan dokumana kabarciklanmayi kesmeli:
+            const durBtn = document.createElement("span");
+            kapsayici.appendChild(durBtn);
+            durBtn.addEventListener("dur", e => {
+                izler.push("dur_hedef");
+                e.stopPropagation();
+            });
+            kapsayici.addEventListener("dur", () => izler.push("KABARCIK_DURMALI"));
+            durBtn.dispatchEvent(new Event("dur", { bubbles: true }));
+
+            // MutationObserver (childList + attributes + attributeOldValue + subtree + takeRecords):
+            const mutKayit = [];
+            const obs = new MutationObserver((records) => {
+                records.forEach(r => {
+                    mutKayit.push(r.type + ":" + (r.attributeName || r.addedNodes.length) + ":" + (r.oldValue || ""));
+                });
+            });
+            obs.observe(kapsayici, {
+                childList: true,
+                attributes: true,
+                attributeOldValue: true,
+                subtree: true
+            });
+
+            dugme.setAttribute("data-durum", "aktif");
+            dugme.setAttribute("data-durum", "guncel");
+            const yeniP = document.createElement("p");
+            kapsayici.appendChild(yeniP);
+            const elleAlinan = obs.takeRecords();
+            elleAlinan.forEach(r => {
+                mutKayit.push("take:" + r.type + ":" + (r.attributeName || r.addedNodes.length) + ":" + (r.oldValue || ""));
+            });
+            yeniP.remove();
+            obs.disconnect();
+            dugme.setAttribute("data-durum", "yoksay");
+
+            // structuredClone & Error.stack:
+            const orij = { ic: { dizi: [1, 2], etiket: "a" } };
+            const kopya = structuredClone(orij);
+            kopya.ic.dizi.push(3);
+            kopya.ic.etiket = "b";
+
+            function icHata() {
+                return new Error("YiginTesti");
+            }
+            function disCagir() {
+                return icHata();
+            }
+            const err = disCagir();
+
+            document.getElementById("cikti").innerText =
+                izler.join(">")
+                + "|" + varsayilanDevam
+                + "|" + (orij.ic.dizi.length == 2 && kopya.ic.dizi.length == 3 && orij.ic.etiket == "a")
+                + "|" + err.message
+                + "|" + (err.stack.includes("icHata") && err.stack.includes("disCagir"))
+                + "|" + mutKayit.join(",");
+            "##,
+            &mut dom,
+        );
+
+        let cikti = dom.find_by_id_mut("cikti").unwrap().get_text();
+        assert!(
+            cikti.starts_with("dugme1:55>bubble:55:true>doc>dur_hedef|false|true|YiginTesti|true|"),
+            "beklenmeyen cikti: {cikti}"
+        );
+        assert!(
+            cikti.contains("take:attributes:data-durum:")
+                && cikti.contains("take:attributes:data-durum:aktif")
+                && cikti.contains("take:childList:1:")
+                && !cikti.contains("SILINMIS_OLMALI")
+                && !cikti.contains("KABARCIK_DURMALI")
+                && !cikti.contains("yoksay"),
+            "mutasyon kayitlari beklenenden farkli: {cikti}"
+        );
+        // disconnect oncesi flush bekleyen silme kaydinin da temiz oldugunu dogrula (disconnect temizlemis olmali)
     }
 }

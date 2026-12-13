@@ -12,8 +12,8 @@ use anka_paint::{DecodedImage, PaintCommand, RgbColor};
 use anka_url::Url;
 
 use crate::{
-    LoadedPage, html_motoru_calistir_kalkanli, html_motoru_calistir_tam, motoru_calistir_onbellekli,
-    normalize_address, storage_origin_from_url,
+    DecodedImageLruCache, LoadedPage, html_motoru_calistir_kalkanli, html_motoru_calistir_tam,
+    motoru_calistir_tam_onbellekli, normalize_address, storage_origin_from_url,
 };
 
 /// Bir sekmenin izole işçi sürecinden (`--renderer-worker`) ana arayüz sürecine
@@ -41,6 +41,7 @@ pub struct RenderSnapshot {
     pub anchors: Vec<(String, u32)>,
     pub js_scroll_y: Option<i32>,
     pub js_history_url: Option<String>,
+    pub strict_transport_security: Option<String>,
 }
 
 impl RenderSnapshot {
@@ -67,6 +68,7 @@ impl RenderSnapshot {
             anchors: Vec::new(),
             js_scroll_y: None,
             js_history_url: None,
+            strict_transport_security: None,
         }
     }
 
@@ -108,6 +110,7 @@ impl RenderSnapshot {
             anchors: page.anchors.clone(),
             js_scroll_y: page.pending_scroll_y,
             js_history_url: page.pending_history_url.clone(),
+            strict_transport_security: page.strict_transport_security.clone(),
         }
     }
 
@@ -260,7 +263,7 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             ("0".to_string(), String::new())
         };
         out.push_str(&format!(
-            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             cmd.x,
             cmd.y,
             cmd.width,
@@ -325,6 +328,11 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             cmd.rotate_mdeg,
             cmd.letter_spacing,
             cmd.clip_radius,
+            cmd.shadow_dx,
+            cmd.shadow_dy,
+            cmd.shadow_blur,
+            cmd.shadow_alpha,
+            encode_opt_rgb(cmd.shadow_color),
         ));
     }
     for cookie in &snap.set_cookies {
@@ -359,6 +367,9 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
     }
     if let Some(hu) = &snap.js_history_url {
         out.push_str(&format!("HISTURL\t{}\n", encode_hex(hu.as_bytes())));
+    }
+    if let Some(hsts) = &snap.strict_transport_security {
+        out.push_str(&format!("HSTS\t{}\n", encode_hex(hsts.as_bytes())));
     }
     if snap.local_storage_dirty {
         out.push_str(&format!(
@@ -525,6 +536,11 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
             rotate_mdeg: p.get(55).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0),
             letter_spacing: p.get(56).and_then(|s| s.parse::<i16>().ok()).unwrap_or(0),
             clip_radius: p.get(57).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
+            shadow_dx: p.get(58).and_then(|s| s.parse::<i16>().ok()).unwrap_or(0),
+            shadow_dy: p.get(59).and_then(|s| s.parse::<i16>().ok()).unwrap_or(0),
+            shadow_blur: p.get(60).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0),
+            shadow_alpha: p.get(61).and_then(|s| s.parse::<u8>().ok()).unwrap_or(0),
+            shadow_color: p.get(62).and_then(|s| decode_opt_rgb(s)),
         });
     }
 
@@ -574,6 +590,7 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
     let mut anchors = Vec::new();
     let mut js_scroll_y = None;
     let mut js_history_url = None;
+    let mut strict_transport_security = None;
 
     loop {
         let mut line = String::new();
@@ -601,6 +618,8 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
             js_scroll_y = sy_s.parse::<i32>().ok();
         } else if let Some(hu_hex) = tr.strip_prefix("HISTURL\t") {
             js_history_url = decode_hex_string(hu_hex);
+        } else if let Some(hsts_hex) = tr.strip_prefix("HSTS\t") {
+            strict_transport_security = decode_hex_string(hsts_hex);
         } else if let Some(fav_hex) = tr.strip_prefix("FAV\t") {
             favicon_href = decode_hex_string(fav_hex);
         } else if let Some(sel_rest) = tr.strip_prefix("SELMENU\t") {
@@ -667,6 +686,7 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
         anchors,
         js_scroll_y,
         js_history_url,
+        strict_transport_security,
     })
 }
 
@@ -676,6 +696,7 @@ pub struct WorkerState {
     local_storage_by_origin: HashMap<String, BTreeMap<String, String>>,
     session_storage_by_origin: HashMap<String, BTreeMap<String, String>>,
     http_cache: HttpCache,
+    decoded_image_cache: DecodedImageLruCache,
 }
 
 impl WorkerState {
@@ -692,6 +713,7 @@ impl WorkerState {
             local_storage_by_origin: HashMap::new(),
             session_storage_by_origin: HashMap::new(),
             http_cache,
+            decoded_image_cache: DecodedImageLruCache::default(),
         }
     }
 
@@ -759,7 +781,7 @@ impl WorkerState {
                 let shield_on = *sh_s != "0";
                 let addr = decode_hex_string(addr_hex).unwrap_or_default();
                 let (loc, ses) = self.initial_storages(&addr);
-                let mut page = motoru_calistir_onbellekli(
+                let mut page = motoru_calistir_tam_onbellekli(
                     &addr,
                     "GET",
                     None,
@@ -769,6 +791,7 @@ impl WorkerState {
                     loc,
                     ses,
                     &mut self.http_cache,
+                    Some(&mut self.decoded_image_cache),
                 );
                 let snap = Self::sync_and_snapshot(
                     &mut page,
@@ -785,7 +808,7 @@ impl WorkerState {
                 let addr = decode_hex_string(addr_hex).unwrap_or_default();
                 let cookie_opt = decode_opt_str_hex(cookie_hex);
                 let (loc, ses) = self.initial_storages(&addr);
-                let mut page = motoru_calistir_onbellekli(
+                let mut page = motoru_calistir_tam_onbellekli(
                     &addr,
                     "GET",
                     None,
@@ -795,6 +818,7 @@ impl WorkerState {
                     loc,
                     ses,
                     &mut self.http_cache,
+                    Some(&mut self.decoded_image_cache),
                 );
                 let snap = Self::sync_and_snapshot(
                     &mut page,
@@ -812,7 +836,7 @@ impl WorkerState {
                 let body = decode_hex_string(body_hex).unwrap_or_default();
                 let cookie_opt = decode_opt_str_hex(cookie_hex);
                 let (loc, ses) = self.initial_storages(&addr);
-                let mut page = motoru_calistir_onbellekli(
+                let mut page = motoru_calistir_tam_onbellekli(
                     &addr,
                     "POST",
                     Some(&body),
@@ -822,6 +846,7 @@ impl WorkerState {
                     loc,
                     ses,
                     &mut self.http_cache,
+                    Some(&mut self.decoded_image_cache),
                 );
                 let snap = Self::sync_and_snapshot(
                     &mut page,
@@ -1568,7 +1593,7 @@ mod tests {
         let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
 
         assert!(dec.display_list.iter().any(|c| {
-            c.text.contains("Telek v0.5.4")
+            c.text.contains("Telek v0.5.5")
                 && c.text.contains("JS Dizi+Dongu+JSON")
                 && c.text.contains("CSS Tablo+SVG Path")
         }));
