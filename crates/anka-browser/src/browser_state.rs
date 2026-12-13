@@ -2831,13 +2831,13 @@ impl BrowserState {
         let tab_info = format!("[Sekme {}/{}]{gizli}", self.active_tab + 1, self.tabs.len());
         if self.active().loading_url.is_some() {
             return format!(
-                "{} Yukleniyor... {tab_info} — Anka Browser v0.5.5",
+                "{} Yukleniyor... {tab_info} — Anka Browser v0.6.0",
                 self.loading_spinner_frame()
             );
         }
         match &self.active().page.page_title {
-            Some(t) => format!("{t} {tab_info} — Anka Browser v0.5.5"),
-            None => format!("Anka Browser v0.5.5 {tab_info} — Telek Engine"),
+            Some(t) => format!("{t} {tab_info} — Anka Browser v0.6.0"),
+            None => format!("Anka Browser v0.6.0 {tab_info} — Telek Engine"),
         }
     }
 
@@ -5268,11 +5268,21 @@ impl BrowserState {
             }
             let prev_len = tab.page.display_list.len();
             let prev_logs = tab.page.js_logs.len();
-            let prev_sig: Vec<(u32, u32, u8, u8, u8, String)> = tab
+            let cmd_image_sig = |c: &anka_paint::PaintCommand| -> u64 {
+                c.image.as_ref().map_or(0, |img| {
+                    let mut h = ((img.width as u64) << 32) ^ (img.height as u64) ^ (img.rgba.len() as u64);
+                    let step = (img.rgba.len() / 24).max(1);
+                    for (i, &b) in img.rgba.iter().step_by(step).enumerate() {
+                        h = h.rotate_left(7) ^ ((b as u64).wrapping_add(i as u64));
+                    }
+                    h
+                })
+            };
+            let prev_sig: Vec<(u32, u32, u8, u8, u8, u64, String)> = tab
                 .page
                 .display_list
                 .iter()
-                .map(|c| (c.x, c.y, c.color.r, c.color.g, c.color.b, c.text.clone()))
+                .map(|c| (c.x, c.y, c.color.r, c.color.g, c.color.b, cmd_image_sig(c), c.text.clone()))
                 .collect();
             let new_snap = tab.worker.tick_async(vw, elapsed_ms);
             let changed = new_snap.display_list.len() != prev_len
@@ -5282,10 +5292,10 @@ impl BrowserState {
                 || new_snap
                     .display_list
                     .iter()
-                    .map(|c| (c.x, c.y, c.color.r, c.color.g, c.color.b, c.text.as_str()))
+                    .map(|c| (c.x, c.y, c.color.r, c.color.g, c.color.b, cmd_image_sig(c), c.text.as_str()))
                     .ne(prev_sig
                         .iter()
-                        .map(|(x, y, r, g, b, t)| (*x, *y, *r, *g, *b, t.as_str())));
+                        .map(|(x, y, r, g, b, ih, t)| (*x, *y, *r, *g, *b, *ih, t.as_str())));
             if new_snap.local_storage_dirty {
                 dirty_snaps.push((idx, new_snap.clone()));
             }
@@ -5370,6 +5380,7 @@ impl BrowserState {
                 }
                 if hit_img.is_none()
                     && let Some(img) = &komut.image_src
+                    && !img.starts_with("canvas://")
                 {
                     hit_img = self.resolve_target_url(img);
                 }
@@ -5473,7 +5484,15 @@ impl BrowserState {
                 || cmd.progress_pct.is_some()
                 || matches!(
                     cmd.tag.as_str(),
-                    "button" | "select" | "input" | "textarea" | "legend" | "details_summary" | "img" | "svg"
+                    "button"
+                        | "select"
+                        | "input"
+                        | "textarea"
+                        | "legend"
+                        | "details_summary"
+                        | "img"
+                        | "svg"
+                        | "canvas"
                 )
             {
                 continue;
@@ -7223,7 +7242,7 @@ mod tests {
             state
                 .display_list()
                 .iter()
-                .any(|b| b.text.contains("Anka JS v0.5.5 baslatildi"))
+                .any(|b| b.text.contains("Anka JS v0.6.0 baslatildi"))
         );
 
         // view-source: sayfanin ham HTML kaynağını satır numaralarıyla göstermeli:
@@ -7763,15 +7782,21 @@ mod tests {
     #[test]
     fn test_v041_ozellik_vitrin_ve_svg_hover_kontrol() {
         let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 900);
-        assert!(state.window_title().contains("Anka Browser v0.5.5"));
+        assert!(state.window_title().contains("Anka Browser v0.6.0"));
 
         // `fetch("http://anka.local/durum-json")` + `res.json()` + `forEach` calismis olmali:
         assert!(state.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.5.5") && c.text.contains("CSS Tablo+SVG Path")
+            c.text.contains("Telek v0.6.0") && c.text.contains("CSS Tablo+SVG Path")
         }));
 
-        // `[data-rol="rozet"]`, gradient, monospace ve `<svg>` bulunmali:
-        assert!(state.display_list().iter().any(|c| c.text == "v0.5.5"));
+        // `[data-rol="rozet"]`, gradient, monospace, `<svg>` ve `<canvas>` bulunmali:
+        assert!(state.display_list().iter().any(|c| c.text == "v0.6.0"));
+        assert!(
+            state
+                .display_list()
+                .iter()
+                .any(|c| c.tag == "canvas" && c.image.is_some())
+        );
         assert!(state.display_list().iter().any(|c| c.bg_gradient.is_some()));
         assert!(
             state
@@ -8414,7 +8439,7 @@ mod tests {
         assert_eq!(st_reloaded.tab_favicon_badge(0), "⌂");
         assert!(st_reloaded.site_info_summary().contains("Tema: Koyu"));
         assert!(st_reloaded.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.5.5 (HTTP 200)")
+            c.text.contains("Telek v0.6.0 (HTTP 200)")
         }));
 
         st.navigate("http://anka.local/ayarlar-sifirla", true);
@@ -10152,5 +10177,175 @@ mod tests {
         assert!(st.switch_tab(yerim_hits[0].index));
         assert_eq!(st.current_url(), "http://anka.local/yer-imleri");
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_v060_canvas_websocket_sse_ve_http2_boru_hatti() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // 1. Canli yerel WebSocket yanki sunucusu (RFC 6455):
+        let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let ws_srv = std::thread::spawn(move || {
+            let (mut sock, _) = ws_listener.accept().unwrap();
+            let mut req_buf = [0u8; 2048];
+            let n = sock.read(&mut req_buf).unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let key = req
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let accept = anka_net::websocket::ws_accept_key(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.flush().unwrap();
+
+            let mut hdr = [0u8; 2];
+            if sock.read_exact(&mut hdr).is_ok() {
+                let len = (hdr[1] & 0x7f) as usize;
+                let mut mask = [0u8; 4];
+                sock.read_exact(&mut mask).unwrap();
+                let mut payload = vec![0u8; len];
+                sock.read_exact(&mut payload).unwrap();
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= mask[i % 4];
+                }
+                let text = String::from_utf8_lossy(&payload).into_owned();
+                let reply = format!("TCP-WS:{text}");
+                let rb = reply.as_bytes();
+                let mut frame = vec![0x81u8, rb.len() as u8];
+                frame.extend_from_slice(rb);
+                sock.write_all(&frame).unwrap();
+                sock.flush().unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        });
+
+        // 2. Canli yerel Server-Sent Events (SSE) sunucusu:
+        let sse_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sse_port = sse_listener.local_addr().unwrap().port();
+        let sse_srv = std::thread::spawn(move || {
+            let (mut sock, _) = sse_listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf);
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nid: 7\ndata: canli-sse-verisi\n\n",
+            )
+            .unwrap();
+            sock.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        });
+
+        // 3. Ana HTTP sayfasi (`deflate` sıkıştırmalı + <canvas> + WebSocket + EventSource + tick ile canvas animasyonu):
+        let html_doc = format!(
+            concat!(
+                "<html><body>",
+                "<canvas id=\"cv\" width=\"120\" height=\"40\"></canvas>",
+                "<p id=\"ws_msg\">bekliyor</p>",
+                "<p id=\"sse_msg\">bekliyor</p>",
+                "<script>",
+                "var ctx = document.getElementById('cv').getContext('2d');",
+                "ctx.fillStyle = '#2563eb'; ctx.fillRect(0, 0, 120, 40);",
+                "ctx.fillStyle = '#f59e0b'; ctx.arc(60, 20, 10, 0, 6.283); ctx.fill();",
+                "setTimeout(function() {{ ctx.fillStyle = '#10b981'; ctx.fillRect(0, 0, 20, 20); }}, 25);",
+                "var ws = new WebSocket('ws://127.0.0.1:{ws_port}/canli');",
+                "ws.onopen = function() {{ ws.send('merhaba'); }};",
+                "ws.onmessage = function(e) {{ document.getElementById('ws_msg').textContent = e.data; ws.close(); }};",
+                "var es = new EventSource('http://127.0.0.1:{sse_port}/akis');",
+                "es.onmessage = function(e) {{ document.getElementById('sse_msg').textContent = e.data; es.close(); }};",
+                "</script>",
+                "</body></html>"
+            ),
+            ws_port = ws_port,
+            sse_port = sse_port,
+        );
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let http_srv = std::thread::spawn(move || {
+            let (mut sock, _) = http_listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+                html_doc.len(),
+                html_doc
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let mut st = BrowserState::new("http://anka.local/hosgeldiniz", 860);
+        st.navigate(&format!("http://127.0.0.1:{http_port}/"), false);
+        // İlk tuval piksel rengini (#2563eb) doğrula:
+        let init_img = st
+            .display_list()
+            .iter()
+            .find(|c| c.tag == "canvas")
+            .and_then(|c| c.image.as_ref())
+            .expect("ilk canvas bitmap olusturulmali");
+        assert_eq!(&init_img.rgba[0..4], &[37, 99, 235, 255]);
+
+        // Async ag + zamanlayici olaylari tamamlana kadar tick_async calistir:
+        let mut ws_ok = false;
+        let mut sse_ok = false;
+        let mut canvas_changed = false;
+        for _ in 0..35 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let changed = st.tick_async(30);
+            let dl = st.display_list();
+            if dl.iter().any(|c| c.text == "TCP-WS:merhaba") {
+                ws_ok = true;
+            }
+            if dl.iter().any(|c| c.text == "canli-sse-verisi") {
+                sse_ok = true;
+            }
+            if let Some(img) = dl.iter().find(|c| c.tag == "canvas").and_then(|c| c.image.as_ref())
+                && img.rgba[0..4] == [16, 185, 129, 255]
+                && changed
+            {
+                canvas_changed = true;
+            }
+            if ws_ok && sse_ok && canvas_changed {
+                break;
+            }
+        }
+        assert!(ws_ok, "canli WebSocket yaniti DOM'a yansimali");
+        assert!(sse_ok, "canli EventSource yaniti DOM'a yansimali");
+        assert!(canvas_changed, "setTimeout ile tuval guncellemesi tick_async'i tetiklemeli");
+
+        let _ = http_srv.join();
+        let _ = ws_srv.join();
+        let _ = sse_srv.join();
+
+        // 4. CSP `connect-src 'none'` WebSocket baglantisini engellemeli:
+        let csp_raw = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n",
+            "Content-Security-Policy: connect-src 'none'\r\n\r\n",
+            "<html><body><p id=\"c\">durum</p><script>",
+            "var blockedWs = new WebSocket('ws://127.0.0.1:1/x');",
+            "document.getElementById('c').textContent = 'WS_STATE:' + blockedWs.readyState;",
+            "</script></body></html>"
+        );
+        let csp_page = crate::html_motoru_calistir("http://example.com/csp", csp_raw, 800);
+        assert!(
+            csp_page
+                .display_list
+                .iter()
+                .any(|c| c.text == "WS_STATE:3")
+        );
+        assert!(
+            csp_page
+                .js_runtime
+                .logs
+                .iter()
+                .any(|l| l.contains("CSP connect-src"))
+        );
     }
 }

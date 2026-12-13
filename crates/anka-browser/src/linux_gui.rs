@@ -4496,7 +4496,7 @@ unsafe extern "C" fn on_canvas_draw(
                     komut.text.clone()
                 };
 
-                if (!gorsel_cizildi || komut.tag != "img")
+                if (!gorsel_cizildi || !matches!(komut.tag.as_str(), "img" | "canvas" | "svg"))
                     && komut.progress_pct.is_none()
                     && !render_text.is_empty()
                 {
@@ -4528,7 +4528,7 @@ unsafe extern "C" fn on_canvas_draw(
                         || (komut.href.is_some()
                             && !matches!(
                                 komut.tag.as_str(),
-                                "img" | "svg" | "button" | "input" | "select"
+                                "img" | "svg" | "canvas" | "button" | "input" | "select"
                             ));
                     let has_underline = (komut.text_decoration & 2) != 0
                         || ((komut.text_decoration & 1) == 0 && is_link_text);

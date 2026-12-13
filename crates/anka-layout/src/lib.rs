@@ -5821,6 +5821,106 @@ fn layout_node_inner(
                 return;
             }
 
+            // `<canvas width="300" height="150">` HTML5 2D tuval kutusu:
+            if tag_name == "canvas" {
+                let cv_own = extract_own_attrs(node);
+                let cv_style = sheet.resolve_element_style_pos(
+                    tag_name,
+                    cv_own.id.as_deref(),
+                    &cv_own.classes,
+                    &cv_own.attrs,
+                    ctx.sibling_pos(),
+                    &ctx.parent_siblings,
+                    ctx.current_elem_idx,
+                    &ctx.ancestors,
+                    &cv_own.inline_decls,
+                    ctx.viewport_width,
+                    &ctx.inherited_css_vars,
+                );
+                if cv_style.display == "none" {
+                    return;
+                }
+                let cv_hidden = resolve_visibility_hidden(&cv_style, ctx.visibility_hidden);
+
+                let max_cv_w = avail_width.max(16);
+                let attr_w = node
+                    .get_attribute("width")
+                    .and_then(|w| w.trim_end_matches("px").trim().parse::<u32>().ok());
+                let attr_h = node
+                    .get_attribute("height")
+                    .and_then(|h| h.trim_end_matches("px").trim().parse::<u32>().ok());
+                let css_w = cv_style.width.map(|s| s.resolve(max_cv_w));
+                let css_h = cv_style.height.map(|s| s.resolve(1080));
+                let cv_w = css_w.or(attr_w).unwrap_or(300).clamp(1, max_cv_w);
+                let cv_h = css_h.or(attr_h).unwrap_or(150).clamp(1, 1080);
+
+                let is_block_canvas = cv_style.display == "block" || cv_style.display == "flex";
+                let draw_x = if is_block_canvas {
+                    if *inline_x > base_x {
+                        *current_y += *last_inline_height + 10;
+                        *inline_x = base_x;
+                        *last_inline_height = 0;
+                    }
+                    base_x
+                } else {
+                    if *inline_x + cv_w > base_x + avail_width && *inline_x > base_x {
+                        *current_y += (*last_inline_height).max(cv_h) + 10;
+                        *inline_x = base_x;
+                        *last_inline_height = 0;
+                    }
+                    *inline_x
+                };
+
+                let canvas_id = node
+                    .get_attribute("data-anka-canvas")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let label = node
+                    .get_attribute("aria-label")
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|l| format!("[Canvas: {}]", l.trim()))
+                    .unwrap_or_else(|| "[Canvas]".to_string());
+                let has_border = cv_style.border_color.is_some();
+
+                let cv_idx = boxes.len();
+                boxes.push(LayoutBox {
+                    tag: "canvas".to_string(),
+                    text: label,
+                    x: draw_x,
+                    y: *current_y,
+                    width: cv_w,
+                    height: cv_h,
+                    color: cv_style.color.clone(),
+                    bg_color: cv_style.bg_color.clone(),
+                    border_color: cv_style.border_color.clone(),
+                    font_size: 13,
+                    padding: 0,
+                    text_align: "left".to_string(),
+                    href: ctx.href.clone(),
+                    image_src: canvas_id.map(|cid| format!("canvas://{cid}")),
+                    onclick: ctx.onclick.clone(),
+                    border_radius: resolve_border_radius(&cv_style, cv_w, cv_h),
+                    z_index: ctx.inherited_z_index,
+                    opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
+                    border_sides: if has_border { 15 } else { 0 },
+                    has_onsubmit: ctx.form_has_onsubmit,
+                    object_fit: cv_style.object_fit,
+                    hidden_by_visibility: cv_hidden,
+                    ..Default::default()
+                });
+                apply_transform_to_boxes(&mut boxes[cv_idx..], &cv_style);
+
+                if is_block_canvas {
+                    *current_y += cv_h + 12;
+                    *inline_x = base_x;
+                    *last_inline_height = 0;
+                } else {
+                    *inline_x += cv_w + 10;
+                    *last_inline_height = (*last_inline_height).max(cv_h);
+                }
+                return;
+            }
+
             // `<img src="..." alt="..." width="..." height="...">` etiketi:
             if tag_name == "img" {
                 let img_own = extract_own_attrs(node);
@@ -6402,7 +6502,7 @@ fn layout_node_inner(
             // Ebeveyn bağlamını miras alarak çocuklara aktarılacak `next_ctx` oluştur:
             let allow_pseudo = !matches!(
                 tag_name.as_str(),
-                "img" | "input" | "textarea" | "select" | "hr" | "br" | "svg" | "progress"
+                "img" | "canvas" | "input" | "textarea" | "select" | "hr" | "br" | "svg" | "progress"
             );
             let before_style = if allow_pseudo {
                 sheet.resolve_pseudo_element_style(
@@ -11471,5 +11571,32 @@ mod tests {
         assert_eq!(golgeli.shadow_dy, 6);
         assert!(golgeli.shadow_alpha >= 60);
         assert!(golgeli.shadow_color.is_some());
+    }
+
+    #[test]
+    fn test_v060_canvas_layout_kutusu() {
+        let html = r#"
+            <div>
+                <canvas id="c1" width="320" height="90" data-anka-canvas="cv_1" style="display:block; border: 1px solid #334155;"></canvas>
+                <canvas id="c2"></canvas>
+            </div>
+        "#;
+        let dom = anka_html::parse_html(html);
+        let rules = anka_css::parse_css("");
+        let boxes = compute_layout(&dom, &rules, 800);
+        let c1 = boxes
+            .iter()
+            .find(|b| b.tag == "canvas" && b.image_src.as_deref() == Some("canvas://cv_1"))
+            .expect("canvas://cv_1 kutusu uretilmeli");
+        assert_eq!(c1.width, 320);
+        assert_eq!(c1.height, 90);
+        assert_eq!(c1.border_color.as_deref(), Some("#334155"));
+
+        let c2 = boxes
+            .iter()
+            .find(|b| b.tag == "canvas" && b.image_src.is_none())
+            .expect("varsayilan canvas kutusu uretilmeli");
+        assert_eq!(c2.width, 300);
+        assert_eq!(c2.height, 150);
     }
 }
