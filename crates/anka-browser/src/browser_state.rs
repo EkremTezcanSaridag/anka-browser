@@ -10,12 +10,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anka_net::cookies::CookieJar;
 use anka_net::hsts::{HstsStore, default_hsts_path};
+use anka_net::{download_throttle_kbps, network_telemetry, set_download_throttle_kbps};
 use anka_paint::PaintCommand;
 use anka_url::Url;
 
 use crate::process_ipc::{
     RenderSnapshot, TabWorkerClient, decode_hex_string, encode_hex,
 };
+use crate::search_index::LocalSearchIndex;
 use crate::{extract_form_field, html_escape, normalize_address, storage_origin_from_url};
 
 /// Sekme yakınlaştırma (`Ctrl+` / `Ctrl-` / `Ctrl+0`) adım tablosu (%)
@@ -262,6 +264,9 @@ pub struct BrowserState {
     /// RFC 6797 HSTS (`Strict-Transport-Security`) kalıcı HTTPS yükseltme deposu
     pub hsts: HstsStore,
     hsts_file: Option<PathBuf>,
+    /// Yerel ters indeks arama veritabanı (`http://anka.local/ara` — gizli sekmeler hariç)
+    pub search_index: LocalSearchIndex,
+    search_index_file: Option<PathBuf>,
     /// Açık ve kapalı sekmelerin kaydedileceği oturum kurtarma dosyası (`session.tsv`)
     session_file: Option<PathBuf>,
     suppress_session_persist: bool,
@@ -340,6 +345,11 @@ pub fn default_session_path() -> Option<PathBuf> {
 /// Site bazlı Anka Kalkan muafiyet (`shield_exceptions.tsv`) dosya yolunu döndürür:
 pub fn default_shield_exceptions_path() -> Option<PathBuf> {
     default_config_file("shield_exceptions.tsv")
+}
+
+/// Yerel HTML arama ters indeksi (`search_index.tsv`) dosya yolunu döndürür:
+pub fn default_search_index_path() -> Option<PathBuf> {
+    default_config_file("search_index.tsv")
 }
 
 fn serialize_shield_exceptions(hosts: &HashSet<String>) -> String {
@@ -1066,6 +1076,11 @@ impl BrowserState {
             state.apply_hsts_file(hsts_p);
         }
         if !cfg!(test)
+            && let Some(search_p) = default_search_index_path()
+        {
+            state.apply_search_index_file(search_p);
+        }
+        if !cfg!(test)
             && let Some(sess_p) = default_session_path()
         {
             let restore = initial_address == "http://anka.local/hosgeldiniz";
@@ -1340,6 +1355,8 @@ impl BrowserState {
             shield_exceptions_file: None,
             hsts: HstsStore::new(),
             hsts_file: None,
+            search_index: LocalSearchIndex::new(),
+            search_index_file: None,
             session_file: None,
             suppress_session_persist: false,
             pending_downloads: Vec::new(),
@@ -1568,6 +1585,9 @@ impl BrowserState {
     }
 
     fn sync_snapshot_storage_for_tab(&mut self, tab_idx: usize, snap: &RenderSnapshot) {
+        if !snap.outgoing_broadcasts.is_empty() {
+            self.relay_outgoing_broadcasts(tab_idx, snap);
+        }
         if !snap.local_storage_dirty || snap.storage_origin.is_empty() {
             return;
         }
@@ -1591,6 +1611,78 @@ impl BrowserState {
             self.local_storage.insert(snap.storage_origin.clone(), map);
         }
         self.persist_local_storage();
+    }
+
+    /// Kalıcı yerel HTML arama ters indeks (`search_index.tsv`) dosyasını bağlar ve yükler.
+    pub fn apply_search_index_file(&mut self, path: PathBuf) {
+        self.search_index = LocalSearchIndex::load_from_file(&path);
+        self.search_index_file = Some(path);
+    }
+
+    /// Yerel arama dizinini ve disk dosyasını temizler.
+    pub fn clear_search_index(&mut self) {
+        self.search_index.clear();
+        if let Some(ref path) = self.search_index_file {
+            let _ = self.search_index.save_to_file(path);
+        }
+    }
+
+    fn index_snapshot_if_eligible(
+        &mut self,
+        url: &str,
+        snap: &RenderSnapshot,
+        is_incognito: bool,
+    ) {
+        if is_incognito || snap.crashed || snap.search_plain_text.is_empty() {
+            return;
+        }
+        let now_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let title = snap.page_title.as_deref().unwrap_or("");
+        if self
+            .search_index
+            .index_page(url, title, &snap.search_plain_text, is_incognito, now_s)
+            && let Some(ref path) = self.search_index_file
+        {
+            let _ = self.search_index.save_to_file(path);
+        }
+    }
+
+    fn relay_outgoing_broadcasts(&mut self, src_tab_idx: usize, snap: &RenderSnapshot) {
+        if snap.outgoing_broadcasts.is_empty() || src_tab_idx >= self.tabs.len() {
+            return;
+        }
+        let src_incog = self.tabs[src_tab_idx].incognito;
+        let src_origin = if !snap.storage_origin.is_empty() {
+            snap.storage_origin.clone()
+        } else {
+            Url::parse(&normalize_address(&self.tabs[src_tab_idx].current_url))
+                .map(|u| storage_origin_from_url(&u))
+                .unwrap_or_default()
+        };
+        if src_origin.is_empty() {
+            return;
+        }
+        let vw = self.viewport_width;
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            if idx == src_tab_idx || tab.incognito != src_incog {
+                continue;
+            }
+            let target_origin = Url::parse(&normalize_address(&tab.current_url))
+                .map(|u| storage_origin_from_url(&u))
+                .unwrap_or_default();
+            if target_origin != src_origin {
+                continue;
+            }
+            for (ch, payload) in &snap.outgoing_broadcasts {
+                let updated = tab
+                    .worker
+                    .deliver_broadcast(vw, ch, payload, &src_origin);
+                tab.page = updated;
+            }
+        }
     }
 
     fn storage_entries_for_tab(&self, tab_idx: usize, origin: &str) -> BTreeMap<String, String> {
@@ -2831,13 +2923,13 @@ impl BrowserState {
         let tab_info = format!("[Sekme {}/{}]{gizli}", self.active_tab + 1, self.tabs.len());
         if self.active().loading_url.is_some() {
             return format!(
-                "{} Yukleniyor... {tab_info} — Anka Browser v0.6.0",
+                "{} Yukleniyor... {tab_info} — Anka Browser v0.7.0",
                 self.loading_spinner_frame()
             );
         }
         match &self.active().page.page_title {
-            Some(t) => format!("{t} {tab_info} — Anka Browser v0.6.0"),
-            None => format!("Anka Browser v0.6.0 {tab_info} — Telek Engine"),
+            Some(t) => format!("{t} {tab_info} — Anka Browser v0.7.0"),
+            None => format!("Anka Browser v0.7.0 {tab_info} — Telek Engine"),
         }
     }
 
@@ -3956,6 +4048,14 @@ impl BrowserState {
             ls_html = "<div id=\"duyuru\"><p>Bu origin icin kayitli localStorage anahtari yok.</p></div>".to_string();
         }
 
+        let tel = network_telemetry();
+        let throttle_now = download_throttle_kbps();
+        let throttle_label = if throttle_now == 0 {
+            "Sinirsiz".to_string()
+        } else {
+            format!("{throttle_now} KB/s")
+        };
+
         format!(
             concat!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
@@ -3972,11 +4072,14 @@ impl BrowserState {
                 "<h1>Anka DevTools — Sekme &amp; Ag Mufettisi</h1>",
                 "<nav>",
                 "<a class=\"pill\" href=\"http://anka.local/hosgeldiniz\">Ana Sayfa</a>",
+                "<a class=\"pill\" href=\"http://anka.local/ara\">Yerel Arama ({} Belge)</a>",
                 "<a class=\"pill\" href=\"{}\">Sayfa Kaynagini Gor (Ctrl+U)</a>",
                 "<a class=\"cikis\" href=\"http://anka.local/cerez-temizle\">Cerezleri Temizle</a>",
                 "<a class=\"cikis\" href=\"http://anka.local/depolama-temizle\">Depolamayi Temizle</a>",
                 "</nav>",
-                "<div class=\"kart\"><p>Incelenen Adres: {} | Isci PID: {} | Anka Kalkan Engeli: {}</p></div>",
+                "<div class=\"kart\"><p>Incelenen Adres: {} | Isci PID: {} | Anka Kalkan Engeli: {}</p>",
+                "<p>Ag Telemetrisi: DNS Isabet={}, DNS On-Cozumleme={}, H2 Havuz={}, GOAWAY={}, WS-Deflate={}, Toplam={} KB | Indirme Limiti: {}</p>",
+                "<p><a class=\"pill\" href=\"http://anka.local/gelistirici?throttle=0\">Hiz: Sinirsiz</a> <a class=\"pill\" href=\"http://anka.local/gelistirici?throttle=256\">Hiz: 256 KB/s</a> <a class=\"pill\" href=\"http://anka.local/gelistirici?throttle=64\">Hiz: 64 KB/s (Yavas Ag)</a></p></div>",
                 "<h2>1. JavaScript Konsol Ciktisi ({} Kayit, {} Hata)</h2>",
                 "<div class=\"konsol\"><ul>{}</ul></div>",
                 "<h2>2. Cookie Jar ({} Aktif Cerez)</h2>",
@@ -3985,10 +4088,18 @@ impl BrowserState {
                 "{}",
                 "</body></html>"
             ),
+            self.search_index.doc_count(),
             safe_source_url,
             safe_url,
             snap.pid,
             snap.shield_blocked,
+            tel.dns_cache_hits,
+            tel.dns_prefetched,
+            tel.h2_pool_hits,
+            tel.h2_goaways,
+            tel.ws_deflate_connections,
+            tel.bytes_received / 1024,
+            throttle_label,
             snap.js_logs.len(),
             err_count,
             logs_html,
@@ -3997,6 +4108,65 @@ impl BrowserState {
             html_escape(&inspected_origin),
             ls_count,
             ls_html
+        )
+    }
+
+    fn build_search_http_response(&self, query: &str) -> String {
+        let trimmed_q = query.trim();
+        let hits = if trimmed_q.is_empty() {
+            Vec::new()
+        } else {
+            self.search_index.search(trimmed_q, 25)
+        };
+        let mut results_html = String::new();
+        if trimmed_q.is_empty() {
+            results_html = format!(
+                "<div class=\"kart\"><p>Yerel ters indekste su an {} belge ve {} farkli terim dizinlenmis durumda. Normal sekmelerde gezindiginiz sayfalar otomatik olarak indekslenir; gizli sekmeler kesinlikle disarida birakilir.</p></div>",
+                self.search_index.doc_count(),
+                self.search_index.term_count()
+            );
+        } else if hits.is_empty() {
+            results_html = format!(
+                "<div id=\"duyuru\"><p>&quot;{}&quot; sorgusu ile eslesen dizinlenmis sayfa bulunamadi.</p></div>",
+                html_escape(trimmed_q)
+            );
+        } else {
+            for hit in &hits {
+                results_html.push_str(&format!(
+                    "<div class=\"kart\"><p><a href=\"{}\"><b>{}</b></a> (Puan: {})</p><p class=\"url\">{}</p><p>{}</p></div>",
+                    html_escape(&hit.url),
+                    html_escape(&hit.title),
+                    hit.score,
+                    html_escape(&hit.url),
+                    html_escape(&hit.snippet),
+                ));
+            }
+        }
+        format!(
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+                "<html><head><title>Anka Yerel Arama</title><style>",
+                "h1 {{ color: #1e3a8a; background-color: #eff6ff; border: 1px solid #bfdbfe; border-radius: 8px; padding: 8px; font-size: 24px; }}",
+                "p {{ color: #334155; font-size: 14px; line-height: 20px; }}",
+                ".url {{ color: #0f766e; font-family: monospace; font-size: 12px; }}",
+                ".pill {{ color: #1e40af; background-color: #dbeafe; border: 1px solid #93c5fd; border-radius: 6px; font-size: 14px; padding: 4px 8px; text-decoration: none; }}",
+                ".cikis {{ color: #ffffff; background-color: #dc2626; border: 1px solid #b91c1c; border-radius: 6px; font-size: 14px; padding: 4px 8px; text-decoration: none; }}",
+                ".kart {{ background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px; margin-bottom: 10px; }}",
+                "#duyuru {{ color: #9a3412; background-color: #ffedd5; border: 1px solid #fdba74; border-radius: 8px; padding: 10px; }}",
+                "</style></head><body>",
+                "<h1>Anka Yerel HTML Arama ({} Belge / {} Terim)</h1>",
+                "<nav><a class=\"pill\" href=\"http://anka.local/hosgeldiniz\">Ana Sayfa</a> ",
+                "<a class=\"pill\" href=\"http://anka.local/gelistirici\">DevTools</a> ",
+                "<a class=\"cikis\" href=\"http://anka.local/ara-temizle\">Dizini Temizle</a></nav>",
+                "<form action=\"http://anka.local/ara\">",
+                "<input type=\"text\" name=\"q\" value=\"{}\" placeholder=\"Dizinlenmis sayfalarda ara (orn. rust, tablo, canvas)...\">",
+                "<input type=\"submit\" value=\"Yerel Dizinde Ara\">",
+                "</form><hr>{}</body></html>"
+            ),
+            self.search_index.doc_count(),
+            self.search_index.term_count(),
+            html_escape(trimmed_q),
+            results_html
         )
     }
 
@@ -4179,6 +4349,8 @@ impl BrowserState {
             self.clear_downloads();
         } else if clean_url == "http://anka.local/depolama-temizle" {
             self.clear_local_storage();
+        } else if clean_url == "http://anka.local/ara-temizle" {
+            self.clear_search_index();
         }
         Some(clean_url)
     }
@@ -4464,7 +4636,15 @@ impl BrowserState {
             self.active_mut()
                 .worker
                 .load_html(&clean_url, raw_http, viewport_w, shield_on)
-        } else if clean_url == "http://anka.local/gelistirici" {
+        } else if clean_url == "http://anka.local/gelistirici"
+            || clean_url.starts_with("http://anka.local/gelistirici?")
+        {
+            if let Some((_, q)) = clean_url.split_once('?') {
+                let thr_s = extract_form_field(q, "throttle");
+                if let Ok(kbps) = thr_s.trim().parse::<u64>() {
+                    set_download_throttle_kbps(kbps.min(u64::from(u32::MAX)) as u32);
+                }
+            }
             let inspected_url = if current_url_before.is_empty() {
                 clean_url.clone()
             } else {
@@ -4474,6 +4654,20 @@ impl BrowserState {
             self.active_mut()
                 .worker
                 .load_html(&clean_url, &raw_http, viewport_w, shield_on)
+        } else if clean_url == "http://anka.local/ara"
+            || clean_url.starts_with("http://anka.local/ara?")
+        {
+            let q = clean_url.split_once('?').map(|(_, s)| s).unwrap_or("");
+            let query_txt = extract_form_field(q, "q");
+            let raw_http = self.build_search_http_response(&query_txt);
+            self.active_mut()
+                .worker
+                .load_html(&clean_url, &raw_http, viewport_w, shield_on)
+        } else if clean_url == "http://anka.local/ara-temizle" {
+            let raw_http = self.build_search_http_response("");
+            self.active_mut()
+                .worker
+                .load_html("http://anka.local/ara", &raw_http, viewport_w, shield_on)
         } else if clean_url == "http://anka.local/cerez-temizle" {
             let raw_http = concat!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
@@ -4686,6 +4880,8 @@ impl BrowserState {
 
         if !loaded_crashed && !is_incognito {
             self.record_history_visit(&effective_url, loaded_title.as_deref());
+            let page_ref = self.tabs[tab_idx].page.clone();
+            self.index_snapshot_if_eligible(&effective_url, &page_ref, is_incognito);
         }
         self.persist_session();
     }
@@ -5278,11 +5474,22 @@ impl BrowserState {
                     h
                 })
             };
-            let prev_sig: Vec<(u32, u32, u8, u8, u8, u64, String)> = tab
+            let prev_sig: Vec<_> = tab
                 .page
                 .display_list
                 .iter()
-                .map(|c| (c.x, c.y, c.color.r, c.color.g, c.color.b, cmd_image_sig(c), c.text.clone()))
+                .map(|c| {
+                    (
+                        [c.x, c.y, c.width, c.height],
+                        [c.color.r, c.color.g, c.color.b],
+                        c.bg_color,
+                        c.rotate_mdeg,
+                        c.progress_pct,
+                        c.media_playing,
+                        cmd_image_sig(c),
+                        c.text.clone(),
+                    )
+                })
                 .collect();
             let new_snap = tab.worker.tick_async(vw, elapsed_ms);
             let changed = new_snap.display_list.len() != prev_len
@@ -5292,11 +5499,22 @@ impl BrowserState {
                 || new_snap
                     .display_list
                     .iter()
-                    .map(|c| (c.x, c.y, c.color.r, c.color.g, c.color.b, cmd_image_sig(c), c.text.as_str()))
-                    .ne(prev_sig
-                        .iter()
-                        .map(|(x, y, r, g, b, ih, t)| (*x, *y, *r, *g, *b, *ih, t.as_str())));
-            if new_snap.local_storage_dirty {
+                    .map(|c| {
+                        (
+                            [c.x, c.y, c.width, c.height],
+                            [c.color.r, c.color.g, c.color.b],
+                            c.bg_color,
+                            c.rotate_mdeg,
+                            c.progress_pct,
+                            c.media_playing,
+                            cmd_image_sig(c),
+                            c.text.as_str(),
+                        )
+                    })
+                    .ne(prev_sig.iter().map(|(rect, col, bg, rot, pp, mp, ih, t)| {
+                        (*rect, *col, *bg, *rot, *pp, *mp, *ih, t.as_str())
+                    }));
+            if new_snap.local_storage_dirty || !new_snap.outgoing_broadcasts.is_empty() {
                 dirty_snaps.push((idx, new_snap.clone()));
             }
             if let Some(hu) = new_snap.js_history_url.clone() {
@@ -6808,6 +7026,19 @@ impl BrowserState {
             let draw_bottom = draw_y + komut.height as i32;
 
             if lx >= draw_x && lx <= draw_right && ly >= draw_y && ly <= draw_bottom {
+                if komut.media_kind > 0 {
+                    let ord = tab.page.display_list[..idx]
+                        .iter()
+                        .filter(|c| c.media_kind > 0)
+                        .count();
+                    let action_tag = if lx >= draw_right - 44 {
+                        "media_mute"
+                    } else {
+                        "media_play"
+                    };
+                    found_control = Some((action_tag.to_string(), ord));
+                    break;
+                }
                 if matches!(
                     komut.tag.as_str(),
                     "checkbox" | "radio" | "select" | "details_summary"
@@ -7242,7 +7473,7 @@ mod tests {
             state
                 .display_list()
                 .iter()
-                .any(|b| b.text.contains("Anka JS v0.6.0 baslatildi"))
+                .any(|b| b.text.contains("Anka JS v0.7.0 baslatildi"))
         );
 
         // view-source: sayfanin ham HTML kaynağını satır numaralarıyla göstermeli:
@@ -7782,15 +8013,24 @@ mod tests {
     #[test]
     fn test_v041_ozellik_vitrin_ve_svg_hover_kontrol() {
         let mut state = BrowserState::new("http://anka.local/hosgeldiniz", 900);
-        assert!(state.window_title().contains("Anka Browser v0.6.0"));
+        assert!(state.window_title().contains("Anka Browser v0.7.0"));
 
         // `fetch("http://anka.local/durum-json")` + `res.json()` + `forEach` calismis olmali:
-        assert!(state.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.6.0") && c.text.contains("CSS Tablo+SVG Path")
-        }));
+        assert!(
+            state
+                .display_list()
+                .iter()
+                .any(|c| c.text.contains("Telek v0.7.0 (HTTP 200)"))
+        );
+        assert!(
+            state
+                .display_list()
+                .iter()
+                .any(|c| c.text.contains("BroadcastChannel"))
+        );
 
         // `[data-rol="rozet"]`, gradient, monospace, `<svg>` ve `<canvas>` bulunmali:
-        assert!(state.display_list().iter().any(|c| c.text == "v0.6.0"));
+        assert!(state.display_list().iter().any(|c| c.text == "v0.7.0"));
         assert!(
             state
                 .display_list()
@@ -8439,7 +8679,7 @@ mod tests {
         assert_eq!(st_reloaded.tab_favicon_badge(0), "⌂");
         assert!(st_reloaded.site_info_summary().contains("Tema: Koyu"));
         assert!(st_reloaded.display_list().iter().any(|c| {
-            c.text.contains("Telek v0.6.0 (HTTP 200)")
+            c.text.contains("Telek v0.7.0 (HTTP 200)")
         }));
 
         st.navigate("http://anka.local/ayarlar-sifirla", true);
@@ -10347,5 +10587,157 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("CSP connect-src"))
         );
+    }
+
+    #[test]
+    fn test_v070_yerel_arama_ve_cross_tab_broadcast_ve_medya_tiklama() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join("anka_v070_browser_state_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let search_path = dir.join("search_index.tsv");
+
+        // Yerel HTTP test sunucusu (iki ayri sayfa + gizli sayfa):
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let srv_handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = srv.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    "/alici" => concat!(
+                        "<html><head><title>Sekme B</title></head><body>",
+                        "<p id=\"bc_msg\">bekliyor</p>",
+                        "<script>",
+                        "const ch = new BroadcastChannel('paket2');",
+                        "ch.onmessage = function(e) { document.getElementById('bc_msg').textContent = 'MESAJ:' + e.data; };",
+                        "</script></body></html>"
+                    ),
+                    "/gonderici" => concat!(
+                        "<html><head><title>Sekme A</title></head><body>",
+                        "<p>Rust yerel arama dizini icin ozel rehber metni.</p>",
+                        "<button id=\"yayin\" onclick=\"new BroadcastChannel('paket2').postMessage('merhaba-sekme')\">Yayinla</button>",
+                        "</body></html>"
+                    ),
+                    _ => concat!(
+                        "<html><head><title>Gizli Bolum</title></head><body>",
+                        "<p>Gizli gizlikod burada.</p>",
+                        "<p id=\"inc_msg\">yok</p>",
+                        "<script>",
+                        "const ch = new BroadcastChannel('paket2');",
+                        "ch.onmessage = function(e) { document.getElementById('inc_msg').textContent = e.data; };",
+                        "</script></body></html>"
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut st = BrowserState::new("http://anka.local/hosgeldiniz", 860);
+        st.apply_search_index_file(search_path.clone());
+
+        // 1) Sekme 0: alici sayfasi, Sekme 1: gizli sekme (izolasyon), Sekme 2: gonderici
+        let base = format!("http://127.0.0.1:{port}");
+        st.navigate(&format!("{base}/alici"), true);
+        st.new_incognito_tab(&format!("{base}/gizli-bolum"));
+        st.new_tab(&format!("{base}/gonderici"));
+        let gonderici_idx = st.active_tab;
+
+        // BroadcastChannel yayinla butonu -> Sekme 0 almali, gizli Sekme 1 almamali!
+        let yayin_btn = st
+            .display_list()
+            .iter()
+            .find(|c| c.text == "Yayinla")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            st.click_at((yayin_btn.x + 8) as i32, (yayin_btn.y + 8) as i32),
+            ClickAction::Redraw
+        );
+        assert!(
+            st.tabs[0]
+                .page
+                .display_list
+                .iter()
+                .any(|c| c.text == "MESAJ:merhaba-sekme")
+        );
+        assert!(
+            st.tabs[1]
+                .page
+                .display_list
+                .iter()
+                .any(|c| c.text == "yok")
+        );
+
+        // 2) Yerel HTML arama: gizli sekme dizinlenmemis olmali, normal /gonderici bulunmali!
+        st.switch_tab(gonderici_idx);
+        st.navigate("http://anka.local/ara?q=ozel+rehber", true);
+        assert!(
+            st.display_list()
+                .iter()
+                .any(|c| c.text.contains("Sekme A"))
+        );
+        st.navigate("http://anka.local/ara?q=gizlikod", true);
+        assert!(
+            !st.display_list()
+                .iter()
+                .any(|c| c.text.contains("Gizli Bolum"))
+        );
+        assert!(search_path.exists());
+
+        // 3) `/hosgeldiniz` vitrinindeki `<audio controls>` tiklaninca oynatma/sessiz degismeli:
+        st.navigate("http://anka.local/hosgeldiniz", true);
+        let au_cmd = st
+            .display_list()
+            .iter()
+            .find(|c| c.media_kind == 1)
+            .expect("vitrin audio kontrol kutusu bulunmali")
+            .clone();
+        assert!(!au_cmd.media_playing);
+        assert_eq!(au_cmd.media_duration_ms, 3000);
+        assert_eq!(
+            st.click_at((au_cmd.x + 10) as i32, (au_cmd.y + 10) as i32),
+            ClickAction::Redraw
+        );
+        let au_after_play = st
+            .display_list()
+            .iter()
+            .find(|c| c.media_kind == 1)
+            .unwrap()
+            .clone();
+        assert!(au_after_play.media_playing);
+        // Sağdaki ses dugmesine tikla -> muted acilsin:
+        assert_eq!(
+            st.click_at(
+                (au_after_play.x + au_after_play.width - 10) as i32,
+                (au_after_play.y + 10) as i32
+            ),
+            ClickAction::Redraw
+        );
+        assert!(
+            st.display_list()
+                .iter()
+                .find(|c| c.media_kind == 1)
+                .unwrap()
+                .media_muted
+        );
+
+        let _ = srv_handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

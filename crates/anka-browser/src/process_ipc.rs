@@ -42,6 +42,8 @@ pub struct RenderSnapshot {
     pub js_scroll_y: Option<i32>,
     pub js_history_url: Option<String>,
     pub strict_transport_security: Option<String>,
+    pub outgoing_broadcasts: Vec<(String, String)>,
+    pub search_plain_text: String,
 }
 
 impl RenderSnapshot {
@@ -69,6 +71,8 @@ impl RenderSnapshot {
             js_scroll_y: None,
             js_history_url: None,
             strict_transport_security: None,
+            outgoing_broadcasts: Vec::new(),
+            search_plain_text: String::new(),
         }
     }
 
@@ -88,6 +92,10 @@ impl RenderSnapshot {
         } else {
             Vec::new()
         };
+        let search_plain_text = page
+            .dom
+            .as_ref()
+            .map_or_else(String::new, |d| crate::search_index::extract_dom_plain_text(d, 3500));
         Self {
             pid,
             crashed: false,
@@ -100,7 +108,7 @@ impl RenderSnapshot {
             shield_blocked: page.shield_stats.total_blocked(),
             set_cookies: page.set_cookies.clone(),
             js_logs: page.js_runtime.logs.clone(),
-            has_pending_async: page.js_runtime.has_pending_async(),
+            has_pending_async: page.js_runtime.has_pending_async() || page.has_active_animation,
             storage_origin,
             local_storage,
             local_storage_dirty: dirty,
@@ -111,6 +119,8 @@ impl RenderSnapshot {
             js_scroll_y: page.pending_scroll_y,
             js_history_url: page.pending_history_url.clone(),
             strict_transport_security: page.strict_transport_security.clone(),
+            outgoing_broadcasts: Vec::new(),
+            search_plain_text,
         }
     }
 
@@ -233,6 +243,31 @@ fn decode_opt_grad(s: &str) -> Option<(RgbColor, RgbColor, bool)> {
     Some((c1, c2, vert))
 }
 
+fn encode_grad_stops(stops: &[(u16, RgbColor)]) -> String {
+    if stops.is_empty() {
+        return "-".to_string();
+    }
+    stops
+        .iter()
+        .map(|(pos, c)| format!("{pos}@{}", encode_rgb(*c)))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn decode_grad_stops(s: &str) -> Vec<(u16, RgbColor)> {
+    if s == "-" || s.is_empty() {
+        return Vec::new();
+    }
+    s.split(';')
+        .filter_map(|item| {
+            let (p_s, rgb_s) = item.split_once('@')?;
+            let pos = p_s.parse::<u16>().ok()?;
+            let c = decode_rgb(rgb_s)?;
+            Some((pos, c))
+        })
+        .collect()
+}
+
 /// Bir `RenderSnapshot` paketini pipe (`stdout -> stdin`) üzerinden tek parça halinde gönderilebilir metne çevirir.
 pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
     let mut out = String::new();
@@ -263,7 +298,7 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             ("0".to_string(), String::new())
         };
         out.push_str(&format!(
-            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "CMD\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             cmd.x,
             cmd.y,
             cmd.width,
@@ -333,6 +368,15 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
             cmd.shadow_blur,
             cmd.shadow_alpha,
             encode_opt_rgb(cmd.shadow_color),
+            encode_grad_stops(&cmd.bg_gradient_stops),
+            encode_opt_rgb(cmd.selection_bg),
+            encode_opt_rgb(cmd.selection_color),
+            cmd.media_kind,
+            u8::from(cmd.media_playing),
+            u8::from(cmd.media_muted),
+            cmd.media_duration_ms,
+            cmd.media_current_ms,
+            encode_opt_str_hex(cmd.media_src.as_deref()),
         ));
     }
     for cookie in &snap.set_cookies {
@@ -370,6 +414,19 @@ pub fn serialize_snapshot(snap: &RenderSnapshot) -> String {
     }
     if let Some(hsts) = &snap.strict_transport_security {
         out.push_str(&format!("HSTS\t{}\n", encode_hex(hsts.as_bytes())));
+    }
+    if !snap.search_plain_text.is_empty() {
+        out.push_str(&format!(
+            "STEXT\t{}\n",
+            encode_hex(snap.search_plain_text.as_bytes())
+        ));
+    }
+    for (ch, json_payload) in &snap.outgoing_broadcasts {
+        out.push_str(&format!(
+            "BCAST\t{}\t{}\n",
+            encode_hex(ch.as_bytes()),
+            encode_hex(json_payload.as_bytes())
+        ));
     }
     if snap.local_storage_dirty {
         out.push_str(&format!(
@@ -541,6 +598,18 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
             shadow_blur: p.get(60).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0),
             shadow_alpha: p.get(61).and_then(|s| s.parse::<u8>().ok()).unwrap_or(0),
             shadow_color: p.get(62).and_then(|s| decode_opt_rgb(s)),
+            bg_gradient_stops: p
+                .get(63)
+                .map(|s| decode_grad_stops(s))
+                .unwrap_or_default(),
+            selection_bg: p.get(64).and_then(|s| decode_opt_rgb(s)),
+            selection_color: p.get(65).and_then(|s| decode_opt_rgb(s)),
+            media_kind: p.get(66).and_then(|s| s.parse::<u8>().ok()).unwrap_or(0),
+            media_playing: p.get(67).is_some_and(|s| *s == "1"),
+            media_muted: p.get(68).is_some_and(|s| *s == "1"),
+            media_duration_ms: p.get(69).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
+            media_current_ms: p.get(70).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
+            media_src: p.get(71).and_then(|s| decode_opt_str_hex(s)),
         });
     }
 
@@ -591,6 +660,8 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
     let mut js_scroll_y = None;
     let mut js_history_url = None;
     let mut strict_transport_security = None;
+    let mut outgoing_broadcasts = Vec::new();
+    let mut search_plain_text = String::new();
 
     loop {
         let mut line = String::new();
@@ -620,6 +691,17 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
             js_history_url = decode_hex_string(hu_hex);
         } else if let Some(hsts_hex) = tr.strip_prefix("HSTS\t") {
             strict_transport_security = decode_hex_string(hsts_hex);
+        } else if let Some(st_hex) = tr.strip_prefix("STEXT\t") {
+            if let Some(txt) = decode_hex_string(st_hex) {
+                search_plain_text = txt;
+            }
+        } else if let Some(bc_rest) = tr.strip_prefix("BCAST\t") {
+            if let Some((ch_hex, pl_hex)) = bc_rest.split_once('\t')
+                && let (Some(ch), Some(pl)) =
+                    (decode_hex_string(ch_hex), decode_hex_string(pl_hex))
+            {
+                outgoing_broadcasts.push((ch, pl));
+            }
         } else if let Some(fav_hex) = tr.strip_prefix("FAV\t") {
             favicon_href = decode_hex_string(fav_hex);
         } else if let Some(sel_rest) = tr.strip_prefix("SELMENU\t") {
@@ -687,6 +769,8 @@ pub fn deserialize_snapshot<R: BufRead>(reader: &mut R) -> Result<RenderSnapshot
         js_scroll_y,
         js_history_url,
         strict_transport_security,
+        outgoing_broadcasts,
+        search_plain_text,
     })
 }
 
@@ -748,7 +832,8 @@ impl WorkerState {
                 session_by_orig.insert(origin, page.js_runtime.session_storage.clone());
             }
         }
-        let snap = RenderSnapshot::from_loaded_page(page, pid);
+        let mut snap = RenderSnapshot::from_loaded_page(page, pid);
+        snap.outgoing_broadcasts = page.js_runtime.drain_outgoing_broadcasts();
         page.js_runtime.local_storage_dirty = false;
         page.js_runtime.session_storage_dirty = false;
         page.pending_scroll_y = None;
@@ -980,6 +1065,28 @@ impl WorkerState {
                 let page = self.current_page.as_mut()?;
                 page.re_render(vw);
                 Some(RenderSnapshot::from_loaded_page(page, pid))
+            }
+            ["BCAST_DELIVER", vw_s, ch_hex, json_hex, orig_hex] => {
+                let vw = vw_s.parse::<u32>().unwrap_or(860);
+                let ch = decode_hex_string(ch_hex).unwrap_or_default();
+                let payload = decode_hex_string(json_hex).unwrap_or_default();
+                let origin = decode_hex_string(orig_hex).unwrap_or_default();
+                let page = self.current_page.as_mut()?;
+                let delivered = if let Some(dom) = page.dom.as_mut() {
+                    page.js_runtime.deliver_broadcast(&ch, &payload, &origin, dom)
+                } else {
+                    0
+                };
+                if delivered > 0 {
+                    let _ = page.pump_async_tasks(0);
+                    page.re_render(vw);
+                }
+                Some(Self::sync_and_snapshot(
+                    page,
+                    &mut self.local_storage_by_origin,
+                    &mut self.session_storage_by_origin,
+                    pid,
+                ))
             }
             _ => None,
         }
@@ -1372,6 +1479,23 @@ impl TabWorkerClient {
         );
         self.send_command_line(&cmd, false)
     }
+
+    pub fn deliver_broadcast(
+        &mut self,
+        viewport_width: u32,
+        channel: &str,
+        json_payload: &str,
+        origin: &str,
+    ) -> RenderSnapshot {
+        let cmd = format!(
+            "BCAST_DELIVER\t{}\t{}\t{}\t{}\n",
+            viewport_width,
+            encode_hex(channel.as_bytes()),
+            encode_hex(json_payload.as_bytes()),
+            encode_hex(origin.as_bytes())
+        );
+        self.send_command_line(&cmd, false)
+    }
 }
 
 impl Drop for TabWorkerClient {
@@ -1592,11 +1716,16 @@ mod tests {
         let wire = serialize_snapshot(&home_snap);
         let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
 
-        assert!(dec.display_list.iter().any(|c| {
-            c.text.contains("Telek v0.6.0")
-                && c.text.contains("JS Dizi+Dongu+JSON")
-                && c.text.contains("CSS Tablo+SVG Path")
-        }));
+        assert!(
+            dec.display_list
+                .iter()
+                .any(|c| c.text.contains("Telek v0.7.0 (HTTP 200)"))
+        );
+        assert!(
+            dec.display_list
+                .iter()
+                .any(|c| c.text.contains("BroadcastChannel"))
+        );
         assert!(dec.display_list.iter().any(|c| c.bg_gradient.is_some()));
         assert!(
             dec.display_list
@@ -1985,5 +2114,78 @@ mod tests {
         assert_eq!(&img.rgba[0..4], &[14, 165, 233, 255]);
         assert!(dec.display_list.iter().any(|c| c.text == "Yankı: selam"));
         assert!(dec.display_list.iter().any(|c| c.text == "Telek SSE akisi canli"));
+    }
+
+    #[test]
+    fn test_v070_medya_coklu_gradyan_selection_ve_broadcast_ipc() {
+        let mut worker = WorkerState::new();
+        let html = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+            "<html><head><title>Paket 2 IPC</title><style>",
+            "::selection { background-color: #fde047; color: #0f172a; }",
+            ".hero { background: linear-gradient(to right, #0f172a 0%, #2563eb 50%, #0d9488 100%); }",
+            "</style></head><body>",
+            "<div class=\"hero\"><p id=\"bilgi\">Anka Medya Baslik</p></div>",
+            "<audio id=\"aud\" controls src=\"http://anka.local/bip.wav\"></audio>",
+            "<script>",
+            "var ch = new BroadcastChannel('sekme_sync');",
+            "ch.postMessage('hazir-ipc');",
+            "</script></body></html>",
+        );
+        let load_req = format!(
+            "LOAD_HTML\t860\t1\t{}\t{}\n",
+            encode_hex(b"http://anka.local/p2-ipc"),
+            encode_hex(html.as_bytes()),
+        );
+        let snap = worker.process_request_line(&load_req).unwrap();
+        let wire = serialize_snapshot(&snap);
+        let dec = deserialize_snapshot(&mut Cursor::new(wire.into_bytes())).unwrap();
+
+        let hero = dec
+            .display_list
+            .iter()
+            .find(|c| c.bg_gradient_stops.len() == 3)
+            .expect("3 durakli linear-gradient IPC'den gecmeli");
+        assert_eq!(hero.bg_gradient_stops[1].0, 500);
+        assert_eq!(hero.selection_bg, Some(RgbColor { r: 253, g: 224, b: 71 }));
+
+        let au = dec
+            .display_list
+            .iter()
+            .find(|c| c.tag == "audio")
+            .expect("audio controls IPC'den gecmeli");
+        assert_eq!(au.media_kind, 1);
+        assert_eq!(au.media_duration_ms, 3000);
+        assert!(dec.search_plain_text.contains("Anka Medya Baslik"));
+        assert_eq!(
+            dec.outgoing_broadcasts,
+            vec![("sekme_sync".to_string(), "\"hazir-ipc\"".to_string())]
+        );
+
+        // BCAST_DELIVER komutu başka bir sekme worker'ına mesajı ulaştırmalı:
+        let mut worker2 = WorkerState::new();
+        let rx_html = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n",
+            "<html><body><p id=\"alici\">bekliyor</p><script>",
+            "var rx = new BroadcastChannel('sekme_sync');",
+            "rx.onmessage = function(ev) { document.getElementById('alici').textContent = 'ALINDI:' + ev.data; };",
+            "</script></body></html>",
+        );
+        let load2 = format!(
+            "LOAD_HTML\t860\t1\t{}\t{}\n",
+            encode_hex(b"http://anka.local/p2-alici"),
+            encode_hex(rx_html.as_bytes()),
+        );
+        let _ = worker2.process_request_line(&load2).unwrap();
+        let deliver_req = format!(
+            "BCAST_DELIVER\t860\t{}\t{}\t{}\n",
+            encode_hex(b"sekme_sync"),
+            encode_hex(b"\"hazir-ipc\""),
+            encode_hex(b"http://anka.local"),
+        );
+        let snap2 = worker2.process_request_line(&deliver_req).unwrap();
+        let wire2 = serialize_snapshot(&snap2);
+        let dec2 = deserialize_snapshot(&mut Cursor::new(wire2.into_bytes())).unwrap();
+        assert!(dec2.display_list.iter().any(|c| c.text == "ALINDI:hazir-ipc"));
     }
 }

@@ -12,6 +12,27 @@ pub struct Declaration {
     pub value: String,
 }
 
+/// Bir `@keyframes` bloğundaki tek bir durak (`from` / `50%` / `to`):
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyframeStop {
+    pub offset_pct: f32,
+    pub declarations: Vec<Declaration>,
+}
+
+/// Ayrıştırılmış `@keyframes <ad> { ... }` kuralı:
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyframesRule {
+    pub name: String,
+    pub stops: Vec<KeyframeStop>,
+}
+
+/// Normal CSS kuralları ile `@keyframes` animasyon kurallarını birlikte döndüren ayrıştırma sonucu:
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedStylesheet {
+    pub rules: Vec<CssRule>,
+    pub keyframes: Vec<KeyframesRule>,
+}
+
 /// Bir CSS kural bloğunu tutan kutu (Örn: "h1 { color: red; font-size: 24px; }")
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CssRule {
@@ -144,7 +165,58 @@ fn parse_declarations(declarations_part: &str) -> Vec<Declaration> {
     declarations
 }
 
-fn parse_css_with_media(raw: &str, active_media: Option<&str>) -> Vec<CssRule> {
+fn parse_keyframe_offsets(selector: &str) -> Vec<f32> {
+    let mut out = Vec::new();
+    for raw_tok in selector.split(',') {
+        let tok = raw_tok.trim().to_ascii_lowercase();
+        if tok == "from" {
+            out.push(0.0);
+        } else if tok == "to" {
+            out.push(100.0);
+        } else if let Some(pct) = tok.strip_suffix('%')
+            && let Ok(v) = pct.trim().parse::<f32>()
+            && v.is_finite()
+        {
+            out.push(v.clamp(0.0, 100.0));
+        }
+    }
+    out
+}
+
+fn parse_keyframes_body(name: &str, inner: &str) -> Option<KeyframesRule> {
+    let clean_name = name.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+    if clean_name.is_empty() {
+        return None;
+    }
+    let inner_rules = parse_css_with_media(inner, None, None);
+    let mut stops = Vec::new();
+    for r in inner_rules {
+        let decls = r.declarations;
+        if decls.is_empty() {
+            continue;
+        }
+        for offset_pct in parse_keyframe_offsets(&r.selector) {
+            stops.push(KeyframeStop {
+                offset_pct,
+                declarations: decls.clone(),
+            });
+        }
+    }
+    if stops.is_empty() {
+        return None;
+    }
+    stops.sort_by(|a, b| a.offset_pct.total_cmp(&b.offset_pct));
+    Some(KeyframesRule {
+        name: clean_name,
+        stops,
+    })
+}
+
+fn parse_css_with_media(
+    raw: &str,
+    active_media: Option<&str>,
+    mut out_keyframes: Option<&mut Vec<KeyframesRule>>,
+) -> Vec<CssRule> {
     let cleaned = strip_css_comments(raw);
     let bytes = cleaned.as_bytes();
     let len = bytes.len();
@@ -196,7 +268,15 @@ fn parse_css_with_media(raw: &str, active_media: Option<&str>) -> Vec<CssRule> {
                     rules.extend(parse_css_with_media(
                         &cleaned[inner_start..inner_end],
                         merged_media.as_deref(),
+                        out_keyframes.as_deref_mut(),
                     ));
+                } else if let Some(kf_out) = out_keyframes.as_deref_mut()
+                    && let Some(kf_name) = header_lower
+                        .strip_prefix("@keyframes")
+                        .or_else(|| header_lower.strip_prefix("@-webkit-keyframes"))
+                    && let Some(kf) = parse_keyframes_body(kf_name, &cleaned[inner_start..inner_end])
+                {
+                    kf_out.push(kf);
                 }
             }
             continue;
@@ -311,7 +391,14 @@ pub fn extract_css_imports(raw: &str) -> Vec<String> {
 /// `/* yorum */` bloklarını temizler, `@media (min-width / max-width) { ... }` iç kurallarını
 /// medya koşuluyla çıkarır ve `@keyframes`/`@import` kurallarını güvenle atlar.
 pub fn parse_css(raw: &str) -> Vec<CssRule> {
-    parse_css_with_media(raw, None)
+    parse_css_with_media(raw, None, None)
+}
+
+/// Hem normal CSS kurallarını hem `@keyframes` animasyon tanımlarını ayrıştırır.
+pub fn parse_stylesheet(raw: &str) -> ParsedStylesheet {
+    let mut keyframes = Vec::new();
+    let rules = parse_css_with_media(raw, None, Some(&mut keyframes));
+    ParsedStylesheet { rules, keyframes }
 }
 
 #[cfg(test)]
@@ -432,5 +519,27 @@ mod tests {
                 "/styles/print.css".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn test_v070_keyframes_ve_selection_ayristirma() {
+        let css = r#"
+            @keyframes nabiz {
+                from { opacity: 0.4; transform: scale(0.95); }
+                50% { opacity: 1; transform: scale(1.05); }
+                to { opacity: 0.4; }
+            }
+            .kart { transition: opacity 250ms; animation: nabiz 1.2s infinite; }
+            ::selection { background-color: #fde047; color: #0f172a; }
+        "#;
+        let parsed = parse_stylesheet(css);
+        assert_eq!(parsed.rules.len(), 2);
+        assert_eq!(parsed.rules[1].selector, "::selection");
+        assert_eq!(parsed.keyframes.len(), 1);
+        assert_eq!(parsed.keyframes[0].name, "nabiz");
+        assert_eq!(parsed.keyframes[0].stops.len(), 3);
+        assert_eq!(parsed.keyframes[0].stops[0].offset_pct, 0.0);
+        assert_eq!(parsed.keyframes[0].stops[1].offset_pct, 50.0);
+        assert_eq!(parsed.keyframes[0].stops[2].offset_pct, 100.0);
     }
 }

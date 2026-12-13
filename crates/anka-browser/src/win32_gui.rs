@@ -3961,12 +3961,15 @@ unsafe extern "system" fn wnd_proc(
                                 let steps = 24i32;
                                 let bw = (box_rect.right - box_rect.left).max(1);
                                 let bh = (box_rect.bottom - box_rect.top).max(1);
+                                let den = (steps - 1).max(1) as f64;
                                 for step in 0..steps {
-                                    let num = step;
-                                    let den = (steps - 1).max(1);
-                                    let r = (c1.r as i32 + ((c2.r as i32 - c1.r as i32) * num) / den) as u8;
-                                    let g = (c1.g as i32 + ((c2.g as i32 - c1.g as i32) * num) / den) as u8;
-                                    let b = (c1.b as i32 + ((c2.b as i32 - c1.b as i32) * num) / den) as u8;
+                                    let t = step as f64 / den;
+                                    let mixed = crate::interpolate_gradient_stops(
+                                        &komut.bg_gradient_stops,
+                                        (c1, c2),
+                                        t,
+                                    );
+                                    let (r, g, b) = (mixed.r, mixed.g, mixed.b);
                                     let strip_rect = if vertical {
                                         RECT {
                                             left: box_rect.left,
@@ -4009,7 +4012,9 @@ unsafe extern "system" fn wnd_proc(
                             }
 
                             // `<progress>` ilerleme cubugu dolgu katmani
-                            if let Some(pct) = komut.progress_pct {
+                            if let Some(pct) = komut.progress_pct
+                                && komut.media_kind == 0
+                            {
                                 let total_w = (box_rect.right - box_rect.left).max(0);
                                 let raw_fill_w = (total_w * (pct.min(100) as i32)) / 100;
                                 let fill_w = if pct > 0 { raw_fill_w.max(2) } else { 0 };
@@ -4270,6 +4275,49 @@ unsafe extern "system" fn wnd_proc(
                                 }
                             }
 
+                            // 3.4. `<audio>` / `<video>` kontrol alt cubugu ve zaman cizgisi
+                            if komut.media_kind > 0 {
+                                if komut.media_kind == 2 {
+                                    let strip_h = 28.min((box_rect.bottom - box_rect.top).max(4));
+                                    let strip_rect = RECT {
+                                        left: box_rect.left,
+                                        top: (box_rect.bottom - strip_h).max(box_rect.top),
+                                        right: box_rect.right,
+                                        bottom: box_rect.bottom,
+                                    };
+                                    let strip_brush = CreateSolidBrush(rgb(15, 23, 42));
+                                    FillRect(hdc, &strip_rect, strip_brush);
+                                    DeleteObject(strip_brush as HGDIOBJ);
+                                }
+                                let track_top = (box_rect.bottom - 5).max(box_rect.top);
+                                let track_left = (box_rect.left + 4).min(box_rect.right);
+                                let track_right = (box_rect.right - 4).max(track_left + 1);
+                                let track_rect = RECT {
+                                    left: track_left,
+                                    top: track_top,
+                                    right: track_right,
+                                    bottom: box_rect.bottom.max(track_top + 1),
+                                };
+                                let track_brush = CreateSolidBrush(rgb(71, 85, 105));
+                                FillRect(hdc, &track_rect, track_brush);
+                                DeleteObject(track_brush as HGDIOBJ);
+                                if let Some(pct) = komut.progress_pct
+                                    && pct > 0
+                                {
+                                    let tw = (track_right - track_left).max(1);
+                                    let fw = ((tw * (pct.min(100) as i32)) / 100).max(2);
+                                    let fill_rect = RECT {
+                                        left: track_left,
+                                        top: track_top,
+                                        right: (track_left + fw).min(track_right),
+                                        bottom: box_rect.bottom.max(track_top + 1),
+                                    };
+                                    let bar_brush = CreateSolidBrush(rgb(56, 189, 248));
+                                    FillRect(hdc, &fill_rect, bar_brush);
+                                    DeleteObject(bar_brush as HGDIOBJ);
+                                }
+                            }
+
                             // 3.5. `Ctrl+F` sayfa içi arama eşleşmesi vurgusu (aktif turuncu, diğerleri sarı)
                             let match_kind = st.state.find_match_kind(cmd_idx);
                             if let Some(is_active_match) = match_kind {
@@ -4335,7 +4383,22 @@ unsafe extern "system" fn wnd_proc(
                                             st.state.input_selection_range()
                                     {
                                         let char_len = visible.chars().count();
-                                        let sel_brush = CreateSolidBrush(rgb(219, 234, 254));
+                                        let sel_bg = komut.selection_bg.unwrap_or(
+                                            anka_paint::RgbColor {
+                                                r: 219,
+                                                g: 234,
+                                                b: 254,
+                                            },
+                                        );
+                                        if sel_e > sel_s
+                                            && sel_s == 0
+                                            && sel_e >= char_len
+                                            && let Some(sc) = komut.selection_color
+                                        {
+                                            text_color = sc;
+                                        }
+                                        let sel_brush =
+                                            CreateSolidBrush(rgb(sel_bg.r, sel_bg.g, sel_bg.b));
                                         let ret_str = if (sel_s == 0 && sel_e >= char_len)
                                             || komut.is_multiline
                                         {
@@ -4420,7 +4483,7 @@ unsafe extern "system" fn wnd_proc(
                             };
 
                             if (!gorsel_cizildi || !matches!(komut.tag.as_str(), "img" | "canvas" | "svg"))
-                                && komut.progress_pct.is_none()
+                                && (komut.progress_pct.is_none() || komut.media_kind > 0)
                                 && !render_text.is_empty()
                             {
                                 let clip_saved = if komut.input_name.is_some()

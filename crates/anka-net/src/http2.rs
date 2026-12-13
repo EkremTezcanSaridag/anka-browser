@@ -587,14 +587,24 @@ pub struct H2Request {
     pub body: Option<Vec<u8>>,
 }
 
+#[derive(Debug, Clone)]
+pub enum H2StreamOutcome {
+    Response(HttpResponse),
+    RetryableGoaway,
+    Reset(u32),
+}
+
 struct StreamAcc {
     header_block: Vec<u8>,
     end_headers: bool,
+    headers_end_stream: bool,
     headers_decoded: Vec<(String, String)>,
     status_code: Option<u16>,
     body: Vec<u8>,
     finished: bool,
     reset: bool,
+    rst_error_code: Option<u32>,
+    goaway_retryable: bool,
 }
 
 impl StreamAcc {
@@ -602,11 +612,14 @@ impl StreamAcc {
         Self {
             header_block: Vec::new(),
             end_headers: false,
+            headers_end_stream: false,
             headers_decoded: Vec::new(),
             status_code: None,
             body: Vec::new(),
             finished: false,
             reset: false,
+            rst_error_code: None,
+            goaway_retryable: false,
         }
     }
 }
@@ -649,11 +662,16 @@ fn strip_data_padding(frame: &H2Frame) -> Result<&[u8], NetError> {
     Ok(&slice[..slice.len() - pad_len])
 }
 
-fn finish_stream_response(acc: StreamAcc) -> Result<HttpResponse, NetError> {
-    if acc.reset {
-        return Err(NetError::InvalidResponse);
+fn finish_stream_outcome(acc: StreamAcc) -> H2StreamOutcome {
+    if acc.goaway_retryable {
+        return H2StreamOutcome::RetryableGoaway;
     }
-    let status_code = acc.status_code.ok_or(NetError::InvalidResponse)?;
+    if acc.reset {
+        return H2StreamOutcome::Reset(acc.rst_error_code.unwrap_or(0));
+    }
+    let Some(status_code) = acc.status_code else {
+        return H2StreamOutcome::Reset(0);
+    };
     let mut headers = vec![("X-Anka-Transport".to_string(), "HTTP/2".to_string())];
     let mut content_enc = String::new();
     for (k, v) in acc.headers_decoded {
@@ -676,12 +694,424 @@ fn finish_stream_response(acc: StreamAcc) -> Result<HttpResponse, NetError> {
         acc.body
     };
     let body = String::from_utf8_lossy(&raw_body).into_owned();
-    Ok(HttpResponse {
+    H2StreamOutcome::Response(HttpResponse {
         status_code,
         headers,
         body,
         raw_body,
     })
+}
+
+/// Kalıcı, bağlantı havuzunda yeniden kullanılabilen HTTP/2 oturumu (`HPACK` dinamik
+/// tablolarını, artan akış kimliklerini, `GOAWAY` ve `RST_STREAM` durumunu korur).
+pub struct H2Session<S> {
+    stream: S,
+    enc: HpackTable,
+    dec: HpackTable,
+    next_stream_id: u32,
+    peer_max_frame_size: usize,
+    goaway_received: bool,
+    goaway_last_stream_id: Option<u32>,
+    goaway_error_code: Option<u32>,
+    closed: bool,
+}
+
+impl<S: Read + Write> H2Session<S> {
+    pub fn new(mut stream: S) -> Result<Self, NetError> {
+        stream.write_all(H2_PREFACE)?;
+        stream.write_all(&H2Frame::settings_client_initial().encode())?;
+        stream.write_all(&H2Frame::window_update(0, 4_128_768).encode())?;
+        stream.flush()?;
+        Ok(Self {
+            stream,
+            enc: HpackTable::default(),
+            dec: HpackTable::default(),
+            next_stream_id: 1,
+            peer_max_frame_size: MAX_H2_FRAME_SIZE,
+            goaway_received: false,
+            goaway_last_stream_id: None,
+            goaway_error_code: None,
+            closed: false,
+        })
+    }
+
+    pub fn is_usable(&self) -> bool {
+        !self.closed && !self.goaway_received && self.next_stream_id < 0x7fff_ff00
+    }
+
+    pub fn goaway_last_stream_id(&self) -> Option<u32> {
+        self.goaway_last_stream_id
+    }
+
+    pub fn goaway_error_code(&self) -> Option<u32> {
+        self.goaway_error_code
+    }
+
+    pub fn stream_ref(&self) -> &S {
+        &self.stream
+    }
+
+    pub fn send_requests(
+        &mut self,
+        requests: &[H2Request],
+        on_progress: Option<&dyn Fn(usize, Option<usize>)>,
+    ) -> Result<Vec<Result<HttpResponse, NetError>>, NetError> {
+        let outcomes = self.send_requests_detailed(requests, on_progress)?;
+        Ok(outcomes
+            .into_iter()
+            .map(|o| match o {
+                H2StreamOutcome::Response(resp) => Ok(resp),
+                H2StreamOutcome::RetryableGoaway | H2StreamOutcome::Reset(_) => {
+                    Err(NetError::InvalidResponse)
+                }
+            })
+            .collect())
+    }
+
+    pub fn send_requests_detailed(
+        &mut self,
+        requests: &[H2Request],
+        on_progress: Option<&dyn Fn(usize, Option<usize>)>,
+    ) -> Result<Vec<H2StreamOutcome>, NetError> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.is_usable() {
+            return Ok(vec![H2StreamOutcome::RetryableGoaway; requests.len()]);
+        }
+
+        let mut streams: BTreeMap<u32, StreamAcc> = BTreeMap::new();
+        let mut order = Vec::with_capacity(requests.len());
+        let max_frame = self.peer_max_frame_size.clamp(1024, 1_048_576);
+
+        for req in requests {
+            let sid = self.next_stream_id;
+            self.next_stream_id = self.next_stream_id.saturating_add(2);
+            order.push(sid);
+            streams.insert(sid, StreamAcc::new());
+
+            let mut hdr_pairs: Vec<(&str, &str)> = Vec::with_capacity(6 + req.headers.len());
+            hdr_pairs.push((":method", req.method.as_str()));
+            hdr_pairs.push((":scheme", req.scheme.as_str()));
+            hdr_pairs.push((":authority", req.authority.as_str()));
+            hdr_pairs.push((":path", req.path.as_str()));
+            let mut has_ua = false;
+            let mut has_ae = false;
+            for (k, v) in &req.headers {
+                if k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("host") {
+                    continue;
+                }
+                if k.eq_ignore_ascii_case("user-agent") {
+                    has_ua = true;
+                } else if k.eq_ignore_ascii_case("accept-encoding") {
+                    has_ae = true;
+                }
+                hdr_pairs.push((k.as_str(), v.as_str()));
+            }
+            if !has_ua {
+                hdr_pairs.push(("user-agent", "AnkaBrowser/0.7.0 (TelekEngine)"));
+            }
+            let ae_val = if crate::brotli::is_brotli_supported() {
+                "gzip, deflate, br"
+            } else {
+                "gzip, deflate"
+            };
+            if !has_ae {
+                hdr_pairs.push(("accept-encoding", ae_val));
+            }
+
+            let block = self.enc.encode_headers(&hdr_pairs);
+            let has_body = req.body.as_ref().is_some_and(|b| !b.is_empty());
+            let first_end_hdr = if block.len() <= max_frame {
+                FLAG_END_HEADERS
+            } else {
+                0
+            };
+            let end_stream_flag = if has_body { 0 } else { FLAG_END_STREAM };
+            let split = block.len().min(max_frame);
+            let first_frame = H2Frame {
+                frame_type: FRAME_HEADERS,
+                flags: first_end_hdr | end_stream_flag,
+                stream_id: sid,
+                payload: block[..split].to_vec(),
+            };
+            if let Err(e) = self.stream.write_all(&first_frame.encode()) {
+                self.closed = true;
+                return Err(e.into());
+            }
+
+            let mut pos = split;
+            while pos < block.len() {
+                let next_end = (pos + max_frame).min(block.len());
+                let is_last = next_end == block.len();
+                let cont = H2Frame {
+                    frame_type: FRAME_CONTINUATION,
+                    flags: if is_last { FLAG_END_HEADERS } else { 0 },
+                    stream_id: sid,
+                    payload: block[pos..next_end].to_vec(),
+                };
+                if let Err(e) = self.stream.write_all(&cont.encode()) {
+                    self.closed = true;
+                    return Err(e.into());
+                }
+                pos = next_end;
+            }
+
+            if let Some(body) = &req.body
+                && !body.is_empty()
+            {
+                let mut bpos = 0usize;
+                while bpos < body.len() {
+                    let bend = (bpos + max_frame).min(body.len());
+                    let is_last = bend == body.len();
+                    let df = H2Frame {
+                        frame_type: FRAME_DATA,
+                        flags: if is_last { FLAG_END_STREAM } else { 0 },
+                        stream_id: sid,
+                        payload: body[bpos..bend].to_vec(),
+                    };
+                    if let Err(e) = self.stream.write_all(&df.encode()) {
+                        self.closed = true;
+                        return Err(e.into());
+                    }
+                    bpos = bend;
+                }
+            }
+        }
+        if let Err(e) = self.stream.flush() {
+            self.closed = true;
+            return Err(e.into());
+        }
+
+        let mut expected_cont_stream: Option<u32> = None;
+        let mut total_body_progress = 0usize;
+
+        loop {
+            if streams.values().all(|s| s.finished || s.reset) {
+                break;
+            }
+            let frame = match H2Frame::read_from(&mut self.stream) {
+                Ok(f) => f,
+                Err(e) => {
+                    self.closed = true;
+                    if streams.values().all(|s| s.status_code.is_some() || s.reset) {
+                        break;
+                    }
+                    return Err(e);
+                }
+            };
+
+            if let Some(exp_sid) = expected_cont_stream
+                && (frame.frame_type != FRAME_CONTINUATION || frame.stream_id != exp_sid)
+            {
+                self.closed = true;
+                return Err(NetError::InvalidResponse);
+            }
+
+            match frame.frame_type {
+                FRAME_SETTINGS => {
+                    if (frame.flags & FLAG_ACK) == 0 {
+                        for chunk in frame.payload.as_chunks::<6>().0 {
+                            let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+                            let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+                            match id {
+                                1 => {
+                                    let _ = self
+                                        .enc
+                                        .set_max_size((val as usize).min(DEFAULT_HPACK_TABLE_SIZE));
+                                }
+                                5 => {
+                                    self.peer_max_frame_size =
+                                        (val as usize).clamp(MAX_H2_FRAME_SIZE, 1_048_576);
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Err(e) = self.stream.write_all(&H2Frame::settings_ack().encode()) {
+                            self.closed = true;
+                            return Err(e.into());
+                        }
+                        let _ = self.stream.flush();
+                    }
+                }
+                FRAME_PING => {
+                    if (frame.flags & FLAG_ACK) == 0 {
+                        if let Err(e) = self
+                            .stream
+                            .write_all(&H2Frame::ping_ack(&frame.payload).encode())
+                        {
+                            self.closed = true;
+                            return Err(e.into());
+                        }
+                        let _ = self.stream.flush();
+                    }
+                }
+                FRAME_WINDOW_UPDATE | FRAME_PRIORITY | FRAME_PUSH_PROMISE => {}
+                FRAME_GOAWAY => {
+                    let last_sid = if frame.payload.len() >= 4 {
+                        u32::from_be_bytes([
+                            frame.payload[0] & 0x7f,
+                            frame.payload[1],
+                            frame.payload[2],
+                            frame.payload[3],
+                        ])
+                    } else {
+                        0
+                    };
+                    let err_code = if frame.payload.len() >= 8 {
+                        u32::from_be_bytes([
+                            frame.payload[4],
+                            frame.payload[5],
+                            frame.payload[6],
+                            frame.payload[7],
+                        ])
+                    } else {
+                        0
+                    };
+                    self.goaway_received = true;
+                    self.goaway_last_stream_id = Some(last_sid);
+                    self.goaway_error_code = Some(err_code);
+                    crate::record_h2_goaway();
+                    for (&sid, acc) in &mut streams {
+                        if sid > last_sid && !acc.finished {
+                            acc.reset = true;
+                            acc.goaway_retryable = true;
+                            acc.rst_error_code = Some(err_code);
+                        }
+                    }
+                    if streams.values().all(|s| s.finished || s.reset) {
+                        break;
+                    }
+                }
+                FRAME_RST_STREAM => {
+                    let err_code = if frame.payload.len() >= 4 {
+                        u32::from_be_bytes([
+                            frame.payload[0],
+                            frame.payload[1],
+                            frame.payload[2],
+                            frame.payload[3],
+                        ])
+                    } else {
+                        0
+                    };
+                    crate::record_h2_rst_stream();
+                    if let Some(acc) = streams.get_mut(&frame.stream_id) {
+                        acc.reset = true;
+                        acc.finished = true;
+                        acc.rst_error_code = Some(err_code);
+                    }
+                }
+                FRAME_HEADERS => {
+                    let end_hdr = (frame.flags & FLAG_END_HEADERS) != 0;
+                    let end_stream = (frame.flags & FLAG_END_STREAM) != 0;
+                    let block = strip_header_padding(&frame)?;
+                    if let Some(acc) = streams.get_mut(&frame.stream_id) {
+                        acc.header_block.extend_from_slice(block);
+                        acc.headers_end_stream = end_stream;
+                        if end_hdr {
+                            acc.end_headers = true;
+                            expected_cont_stream = None;
+                            let parsed = self.dec.decode_headers(&acc.header_block)?;
+                            acc.header_block.clear();
+                            let mut status = None;
+                            for (k, v) in &parsed {
+                                if k == ":status" {
+                                    status = v.parse::<u16>().ok();
+                                }
+                            }
+                            if let Some(st) = status
+                                && (100..200).contains(&st)
+                            {
+                                acc.headers_decoded.clear();
+                            } else {
+                                acc.status_code = status;
+                                acc.headers_decoded.extend(parsed);
+                                if end_stream {
+                                    acc.finished = true;
+                                }
+                            }
+                        } else {
+                            expected_cont_stream = Some(frame.stream_id);
+                        }
+                    }
+                }
+                FRAME_CONTINUATION => {
+                    let end_hdr = (frame.flags & FLAG_END_HEADERS) != 0;
+                    if let Some(acc) = streams.get_mut(&frame.stream_id) {
+                        acc.header_block.extend_from_slice(&frame.payload);
+                        if end_hdr {
+                            acc.end_headers = true;
+                            expected_cont_stream = None;
+                            let parsed = self.dec.decode_headers(&acc.header_block)?;
+                            acc.header_block.clear();
+                            let mut status = None;
+                            for (k, v) in &parsed {
+                                if k == ":status" {
+                                    status = v.parse::<u16>().ok();
+                                }
+                            }
+                            if let Some(st) = status
+                                && (100..200).contains(&st)
+                            {
+                                acc.headers_decoded.clear();
+                            } else {
+                                acc.status_code = status;
+                                acc.headers_decoded.extend(parsed);
+                                if acc.headers_end_stream {
+                                    acc.finished = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                FRAME_DATA => {
+                    let end_stream = (frame.flags & FLAG_END_STREAM) != 0;
+                    let data = strip_data_padding(&frame)?;
+                    let data_len = data.len() as u32;
+                    crate::record_bytes_and_throttle(data.len());
+                    if let Some(acc) = streams.get_mut(&frame.stream_id) {
+                        if acc.body.len() + data.len() > MAX_H2_BODY_BYTES {
+                            self.closed = true;
+                            return Err(NetError::InvalidResponse);
+                        }
+                        acc.body.extend_from_slice(data);
+                        if end_stream {
+                            acc.finished = true;
+                        }
+                    }
+                    if data_len > 0 && !streams.values().all(|s| s.finished || s.reset) {
+                        total_body_progress += data_len as usize;
+                        if let Some(cb) = on_progress {
+                            cb(total_body_progress, None);
+                        }
+                        self.stream
+                            .write_all(&H2Frame::window_update(0, data_len).encode())?;
+                        if !end_stream {
+                            self.stream
+                                .write_all(&H2Frame::window_update(frame.stream_id, data_len).encode())?;
+                        }
+                        self.stream.flush()?;
+                    } else if data_len > 0
+                        && let Some(cb) = on_progress
+                    {
+                        total_body_progress += data_len as usize;
+                        cb(total_body_progress, None);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut out = Vec::with_capacity(order.len());
+        for sid in order {
+            if let Some(acc) = streams.remove(&sid) {
+                out.push(finish_stream_outcome(acc));
+            } else {
+                out.push(H2StreamOutcome::Reset(0));
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Verilen açık I/O akışı (TLS ALPN `h2` veya `h2c` TCP) üzerinden 1 veya daha fazla
@@ -691,274 +1121,8 @@ pub fn send_h2_requests<S: Read + Write>(
     requests: &[H2Request],
     on_progress: Option<&dyn Fn(usize, Option<usize>)>,
 ) -> Result<Vec<Result<HttpResponse, NetError>>, NetError> {
-    if requests.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // 1. H2 Bağlantı Önsözü + SETTINGS + Connection WINDOW_UPDATE (4 MB)
-    stream.write_all(H2_PREFACE)?;
-    stream.write_all(&H2Frame::settings_client_initial().encode())?;
-    stream.write_all(&H2Frame::window_update(0, 4_128_768).encode())?;
-
-    let mut enc = HpackTable::default();
-    let mut streams: BTreeMap<u32, StreamAcc> = BTreeMap::new();
-    let mut order = Vec::with_capacity(requests.len());
-
-    for (idx, req) in requests.iter().enumerate() {
-        let sid = (idx as u32) * 2 + 1;
-        order.push(sid);
-        streams.insert(sid, StreamAcc::new());
-
-        let mut hdr_pairs: Vec<(&str, &str)> = Vec::with_capacity(6 + req.headers.len());
-        hdr_pairs.push((":method", req.method.as_str()));
-        hdr_pairs.push((":scheme", req.scheme.as_str()));
-        hdr_pairs.push((":authority", req.authority.as_str()));
-        hdr_pairs.push((":path", req.path.as_str()));
-        let mut has_ua = false;
-        let mut has_ae = false;
-        for (k, v) in &req.headers {
-            if k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("host") {
-                continue;
-            }
-            if k.eq_ignore_ascii_case("user-agent") {
-                has_ua = true;
-            } else if k.eq_ignore_ascii_case("accept-encoding") {
-                has_ae = true;
-            }
-            hdr_pairs.push((k.as_str(), v.as_str()));
-        }
-        if !has_ua {
-            hdr_pairs.push(("user-agent", "AnkaBrowser/0.6.0 (TelekEngine)"));
-        }
-        let ae_val = if crate::brotli::is_brotli_supported() {
-            "gzip, deflate, br"
-        } else {
-            "gzip, deflate"
-        };
-        if !has_ae {
-            hdr_pairs.push(("accept-encoding", ae_val));
-        }
-
-        let block = enc.encode_headers(&hdr_pairs);
-        let has_body = req.body.as_ref().is_some_and(|b| !b.is_empty());
-        let first_end_hdr = if block.len() <= MAX_H2_FRAME_SIZE {
-            FLAG_END_HEADERS
-        } else {
-            0
-        };
-        let end_stream_flag = if has_body { 0 } else { FLAG_END_STREAM };
-        let split = block.len().min(MAX_H2_FRAME_SIZE);
-        let first_frame = H2Frame {
-            frame_type: FRAME_HEADERS,
-            flags: first_end_hdr | end_stream_flag,
-            stream_id: sid,
-            payload: block[..split].to_vec(),
-        };
-        stream.write_all(&first_frame.encode())?;
-
-        let mut pos = split;
-        while pos < block.len() {
-            let next_end = (pos + MAX_H2_FRAME_SIZE).min(block.len());
-            let is_last = next_end == block.len();
-            let cont = H2Frame {
-                frame_type: FRAME_CONTINUATION,
-                flags: if is_last { FLAG_END_HEADERS } else { 0 },
-                stream_id: sid,
-                payload: block[pos..next_end].to_vec(),
-            };
-            stream.write_all(&cont.encode())?;
-            pos = next_end;
-        }
-
-        if let Some(body) = &req.body
-            && !body.is_empty()
-        {
-            let mut bpos = 0usize;
-            while bpos < body.len() {
-                let bend = (bpos + MAX_H2_FRAME_SIZE).min(body.len());
-                let is_last = bend == body.len();
-                let df = H2Frame {
-                    frame_type: FRAME_DATA,
-                    flags: if is_last { FLAG_END_STREAM } else { 0 },
-                    stream_id: sid,
-                    payload: body[bpos..bend].to_vec(),
-                };
-                stream.write_all(&df.encode())?;
-                bpos = bend;
-            }
-        }
-    }
-    stream.flush()?;
-
-    // 2. Yanıt çerçevelerini oku ve stream_id'ye göre birleştir
-    let mut dec = HpackTable::default();
-    let mut expected_cont_stream: Option<u32> = None;
-    let mut total_body_progress = 0usize;
-
-    loop {
-        if streams.values().all(|s| s.finished || s.reset) {
-            break;
-        }
-        let frame = match H2Frame::read_from(stream) {
-            Ok(f) => f,
-            Err(e) => {
-                // Bağlantı kapandıysa mevcut tamamlanmamış akışları kontrol et
-                if streams.values().all(|s| s.status_code.is_some() || s.reset) {
-                    break;
-                }
-                return Err(e);
-            }
-        };
-
-        if let Some(exp_sid) = expected_cont_stream
-            && (frame.frame_type != FRAME_CONTINUATION || frame.stream_id != exp_sid)
-        {
-            return Err(NetError::InvalidResponse);
-        }
-
-        match frame.frame_type {
-            FRAME_SETTINGS => {
-                if (frame.flags & FLAG_ACK) == 0 {
-                    // Sunucu SETTINGS içinden MAX_HEADER_LIST veya HEADER_TABLE_SIZE okuyabiliriz
-                    for chunk in frame.payload.as_chunks::<6>().0 {
-                        let id = u16::from_be_bytes([chunk[0], chunk[1]]);
-                        let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
-                        if id == 1 {
-                            let _ = enc.set_max_size((val as usize).min(DEFAULT_HPACK_TABLE_SIZE));
-                        }
-                    }
-                    stream.write_all(&H2Frame::settings_ack().encode())?;
-                    stream.flush()?;
-                }
-            }
-            FRAME_PING => {
-                if (frame.flags & FLAG_ACK) == 0 {
-                    stream.write_all(&H2Frame::ping_ack(&frame.payload).encode())?;
-                    stream.flush()?;
-                }
-            }
-            FRAME_WINDOW_UPDATE | FRAME_PRIORITY | FRAME_PUSH_PROMISE => {}
-            FRAME_GOAWAY => {
-                let last_sid = if frame.payload.len() >= 4 {
-                    u32::from_be_bytes([
-                        frame.payload[0] & 0x7f,
-                        frame.payload[1],
-                        frame.payload[2],
-                        frame.payload[3],
-                    ])
-                } else {
-                    0
-                };
-                for (&sid, acc) in &mut streams {
-                    if sid > last_sid && !acc.finished {
-                        acc.reset = true;
-                    }
-                }
-                if streams.values().all(|s| s.finished || s.reset) {
-                    break;
-                }
-            }
-            FRAME_RST_STREAM => {
-                if let Some(acc) = streams.get_mut(&frame.stream_id) {
-                    acc.reset = true;
-                    acc.finished = true;
-                }
-            }
-            FRAME_HEADERS => {
-                let end_hdr = (frame.flags & FLAG_END_HEADERS) != 0;
-                let end_stream = (frame.flags & FLAG_END_STREAM) != 0;
-                let block = strip_header_padding(&frame)?;
-                if let Some(acc) = streams.get_mut(&frame.stream_id) {
-                    acc.header_block.extend_from_slice(block);
-                    if end_hdr {
-                        acc.end_headers = true;
-                        expected_cont_stream = None;
-                        let parsed = dec.decode_headers(&acc.header_block)?;
-                        acc.header_block.clear();
-                        let mut status = None;
-                        for (k, v) in &parsed {
-                            if k == ":status" {
-                                status = v.parse::<u16>().ok();
-                            }
-                        }
-                        if let Some(st) = status
-                            && (100..200).contains(&st)
-                        {
-                            // 1xx bilgilendirme başlıklarını yut, gerçek yanıt başlığını bekle
-                            acc.headers_decoded.clear();
-                        } else {
-                            acc.status_code = status;
-                            acc.headers_decoded.extend(parsed);
-                            if end_stream {
-                                acc.finished = true;
-                            }
-                        }
-                    } else {
-                        expected_cont_stream = Some(frame.stream_id);
-                    }
-                }
-            }
-            FRAME_CONTINUATION => {
-                let end_hdr = (frame.flags & FLAG_END_HEADERS) != 0;
-                if let Some(acc) = streams.get_mut(&frame.stream_id) {
-                    acc.header_block.extend_from_slice(&frame.payload);
-                    if end_hdr {
-                        acc.end_headers = true;
-                        expected_cont_stream = None;
-                        let parsed = dec.decode_headers(&acc.header_block)?;
-                        acc.header_block.clear();
-                        for (k, v) in &parsed {
-                            if k == ":status" {
-                                acc.status_code = v.parse::<u16>().ok();
-                            }
-                        }
-                        acc.headers_decoded.extend(parsed);
-                    }
-                }
-            }
-            FRAME_DATA => {
-                let end_stream = (frame.flags & FLAG_END_STREAM) != 0;
-                let data = strip_data_padding(&frame)?;
-                let data_len = data.len() as u32;
-                if let Some(acc) = streams.get_mut(&frame.stream_id) {
-                    if acc.body.len() + data.len() > MAX_H2_BODY_BYTES {
-                        return Err(NetError::InvalidResponse);
-                    }
-                    acc.body.extend_from_slice(data);
-                    if end_stream {
-                        acc.finished = true;
-                    }
-                }
-                if data_len > 0 && !streams.values().all(|s| s.finished || s.reset) {
-                    total_body_progress += data_len as usize;
-                    if let Some(cb) = on_progress {
-                        cb(total_body_progress, None);
-                    }
-                    stream.write_all(&H2Frame::window_update(0, data_len).encode())?;
-                    if !end_stream {
-                        stream.write_all(&H2Frame::window_update(frame.stream_id, data_len).encode())?;
-                    }
-                    stream.flush()?;
-                } else if data_len > 0
-                    && let Some(cb) = on_progress
-                {
-                    total_body_progress += data_len as usize;
-                    cb(total_body_progress, None);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut out = Vec::with_capacity(order.len());
-    for sid in order {
-        if let Some(acc) = streams.remove(&sid) {
-            out.push(finish_stream_response(acc));
-        } else {
-            out.push(Err(NetError::InvalidResponse));
-        }
-    }
-    Ok(out)
+    let mut session = H2Session::new(stream)?;
+    session.send_requests(requests, on_progress)
 }
 
 #[cfg(test)]
@@ -1176,6 +1340,159 @@ mod tests {
         assert_eq!(r0.get_header("X-Anka-Transport"), Some("HTTP/2"));
         assert_eq!(r1.body, "body{color:blue}");
         assert_eq!(r1.get_header("content-type"), Some("text/css"));
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn test_h2_session_havuz_yeniden_kullanim_rst_stream_ve_goaway() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut preface = [0u8; 24];
+            sock.read_exact(&mut preface).unwrap();
+            assert_eq!(&preface, H2_PREFACE);
+
+            let mut srv_dec = HpackTable::default();
+            let mut srv_enc = HpackTable::default();
+            let mut settings_sent = false;
+            let mut round1_sids = Vec::new();
+
+            while let Ok(frame) = H2Frame::read_from(&mut sock) {
+                match frame.frame_type {
+                    FRAME_SETTINGS if (frame.flags & FLAG_ACK) == 0 && !settings_sent => {
+                        settings_sent = true;
+                        sock.write_all(&H2Frame::settings_ack().encode()).unwrap();
+                        sock.flush().unwrap();
+                    }
+                    FRAME_HEADERS => {
+                        let decoded = srv_dec.decode_headers(&frame.payload).unwrap();
+                        let path = decoded
+                            .iter()
+                            .find(|(k, _)| k == ":path")
+                            .map(|(_, v)| v.as_str())
+                            .unwrap_or("/");
+                        if frame.stream_id <= 3 && !round1_sids.contains(&frame.stream_id) {
+                            round1_sids.push(frame.stream_id);
+                            if path == "/iptal" {
+                                // Yalnızca bu akışı RST_STREAM (CANCEL = 0x8) ile sonlandır:
+                                sock.write_all(
+                                    &H2Frame {
+                                        frame_type: FRAME_RST_STREAM,
+                                        flags: 0,
+                                        stream_id: frame.stream_id,
+                                        payload: 8u32.to_be_bytes().to_vec(),
+                                    }
+                                    .encode(),
+                                )
+                                .unwrap();
+                            } else {
+                                let hdr = srv_enc.encode_headers(&[(":status", "200")]);
+                                sock.write_all(
+                                    &H2Frame {
+                                        frame_type: FRAME_HEADERS,
+                                        flags: FLAG_END_HEADERS,
+                                        stream_id: frame.stream_id,
+                                        payload: hdr,
+                                    }
+                                    .encode(),
+                                )
+                                .unwrap();
+                                sock.write_all(
+                                    &H2Frame {
+                                        frame_type: FRAME_DATA,
+                                        flags: FLAG_END_STREAM,
+                                        stream_id: frame.stream_id,
+                                        payload: format!("OK:{}", frame.stream_id).into_bytes(),
+                                    }
+                                    .encode(),
+                                )
+                                .unwrap();
+                            }
+                            sock.flush().unwrap();
+                        } else if frame.stream_id == 5 {
+                            // İkinci turda aynı bağlantıda akış 5 geldi -> 200 dön, ardından akış 7 için GOAWAY gönder!
+                            let hdr = srv_enc.encode_headers(&[(":status", "200")]);
+                            sock.write_all(
+                                &H2Frame {
+                                    frame_type: FRAME_HEADERS,
+                                    flags: FLAG_END_HEADERS,
+                                    stream_id: 5,
+                                    payload: hdr,
+                                }
+                                .encode(),
+                            )
+                            .unwrap();
+                            sock.write_all(
+                                &H2Frame {
+                                    frame_type: FRAME_DATA,
+                                    flags: FLAG_END_STREAM,
+                                    stream_id: 5,
+                                    payload: b"HAVUZ_OK".to_vec(),
+                                }
+                                .encode(),
+                            )
+                            .unwrap();
+                            sock.flush().unwrap();
+                        } else if frame.stream_id == 7 {
+                            let mut gp = Vec::new();
+                            gp.extend_from_slice(&5u32.to_be_bytes()); // last_stream_id = 5
+                            gp.extend_from_slice(&0u32.to_be_bytes()); // NO_ERROR
+                            sock.write_all(
+                                &H2Frame {
+                                    frame_type: FRAME_GOAWAY,
+                                    flags: 0,
+                                    stream_id: 0,
+                                    payload: gp,
+                                }
+                                .encode(),
+                            )
+                            .unwrap();
+                            sock.flush().unwrap();
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let client_sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut session = H2Session::new(client_sock).unwrap();
+
+        let mk_req = |p: &str| H2Request {
+            method: "GET".to_string(),
+            scheme: "http".to_string(),
+            authority: format!("127.0.0.1:{port}"),
+            path: p.to_string(),
+            headers: Vec::new(),
+            body: None,
+        };
+
+        // 1. Tur: sid=1 basarili, sid=3 RST_STREAM(8) alir ama oturum acik kalir!
+        let out1 = session
+            .send_requests_detailed(&[mk_req("/tamam"), mk_req("/iptal")], None)
+            .unwrap();
+        assert!(matches!(&out1[0], H2StreamOutcome::Response(r) if r.body == "OK:1"));
+        assert!(matches!(out1[1], H2StreamOutcome::Reset(8)));
+        assert!(session.is_usable());
+
+        // 2. Tur: Aynı havuz oturumu üzerinde sid=5 gönder (yeni preface olmadan!)
+        let out2 = session
+            .send_requests_detailed(&[mk_req("/devam")], None)
+            .unwrap();
+        assert!(matches!(&out2[0], H2StreamOutcome::Response(r) if r.body == "HAVUZ_OK"));
+        assert!(session.is_usable());
+
+        // 3. Tur: sid=7 sunucudan GOAWAY(last_stream_id=5) alır ve yeniden denenebilir işaretlenir:
+        let out3 = session
+            .send_requests_detailed(&[mk_req("/kapanis")], None)
+            .unwrap();
+        assert!(matches!(out3[0], H2StreamOutcome::RetryableGoaway));
+        assert!(!session.is_usable());
+        assert_eq!(session.goaway_last_stream_id(), Some(5));
+
         srv.join().unwrap();
     }
 }

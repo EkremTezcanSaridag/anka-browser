@@ -5,7 +5,7 @@
 use anka_layout::LayoutBox;
 
 /// Bilgisayar ekranındaki bir pikselin Kırmızı (R), Yeşil (G) ve Mavi (B) renk değerleri (0 - 255)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RgbColor {
     pub r: u8,
     pub g: u8,
@@ -169,7 +169,7 @@ impl RgbColor {
 /// - `width`: Görselin piksel cinsinden genişliği
 /// - `height`: Görselin piksel cinsinden yüksekliği
 /// - `rgba`: Soldan sağa, yukarıdan aşağıya her piksel için 4 bayt (`[R, G, B, A]`)
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
@@ -1136,7 +1136,7 @@ mod linux_pixbuf {
 }
 
 /// Ekran kartına / pencereye gönderilecek tek bir çizim emri:
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PaintCommand {
     pub tag: String,
     pub text: String,
@@ -1183,6 +1183,7 @@ pub struct PaintCommand {
     pub focus_border_color: Option<RgbColor>,
     pub focus_bg_color: Option<RgbColor>,
     pub bg_gradient: Option<(RgbColor, RgbColor, bool)>,
+    pub bg_gradient_stops: Vec<(u16, RgbColor)>,
     pub is_fixed: bool,
     pub sticky_top: Option<i32>,
     pub sticky_bottom: Option<i32>,
@@ -1203,6 +1204,14 @@ pub struct PaintCommand {
     pub clip_radius: u32,
     pub rotate_mdeg: i32,
     pub letter_spacing: i16,
+    pub selection_bg: Option<RgbColor>,
+    pub selection_color: Option<RgbColor>,
+    pub media_kind: u8,
+    pub media_playing: bool,
+    pub media_muted: bool,
+    pub media_duration_ms: u32,
+    pub media_current_ms: u32,
+    pub media_src: Option<String>,
 }
 
 /// CSS `object-fit: fill | contain | cover` için kaynak ve hedef piksel dikdörtgenleri.
@@ -1340,8 +1349,8 @@ pub fn effective_draw_y(cmd: &PaintCommand, scroll_y: i32) -> i32 {
     }
 }
 
-/// CSS `linear-gradient(...)` ifadesinden baslangıç/bitiş renklerini ve yönünü (`true` = dikey) çözer.
-pub fn parse_linear_gradient(val: &str) -> Option<(RgbColor, RgbColor, bool)> {
+/// CSS `linear-gradient(...)` ifadesinden çoklu durakları (`(binde_0_1000, RgbColor)`) ve yönünü (`true` = dikey) çözer.
+pub fn parse_linear_gradient_stops(val: &str) -> Option<(Vec<(u16, RgbColor)>, bool)> {
     let lower = val.trim().to_lowercase();
     let idx = lower.find("linear-gradient(")?;
     let inner_start = idx + "linear-gradient(".len();
@@ -1398,26 +1407,48 @@ pub fn parse_linear_gradient(val: &str) -> Option<(RgbColor, RgbColor, bool)> {
         }
     }
 
-    let parse_stop = |raw: &str| -> Option<RgbColor> {
+    let parse_stop = |raw: &str| -> Option<(RgbColor, Option<u16>)> {
         if let Some(c) = RgbColor::try_from_css(raw) {
-            return Some(c);
+            return Some((c, None));
         }
-        // `#1d4ed8 50%` gibi yüzde duraklı tanımlardan renk kısmını ayıkla:
-        let without_pct = raw.rsplit_once(' ').map_or(raw, |(left, _)| left.trim());
-        RgbColor::try_from_css(without_pct)
+        let (left, right) = raw.rsplit_once(' ')?;
+        let col = RgbColor::try_from_css(left.trim())?;
+        let pct = right
+            .trim()
+            .strip_suffix('%')
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| (v.clamp(0.0, 100.0) * 10.0).round() as u16);
+        Some((col, pct))
     };
 
-    let colors: Vec<RgbColor> = args[stops_start..].iter().filter_map(|s| parse_stop(s)).collect();
-    if colors.len() < 2 {
+    let parsed_raw: Vec<(RgbColor, Option<u16>)> =
+        args[stops_start..].iter().filter_map(|s| parse_stop(s)).collect();
+    let count = parsed_raw.len();
+    if count < 2 {
         return None;
     }
-    let first = colors[0];
-    let last = *colors.last()?;
-    if reverse {
-        Some((last, first, vertical))
-    } else {
-        Some((first, last, vertical))
+
+    let mut stops: Vec<(u16, RgbColor)> = Vec::with_capacity(count);
+    for (idx, (col, pct_opt)) in parsed_raw.into_iter().enumerate() {
+        let pos = pct_opt.unwrap_or_else(|| ((idx as u32 * 1000) / (count as u32 - 1)) as u16);
+        stops.push((pos.min(1000), col));
     }
+    if reverse {
+        for (pos, _) in &mut stops {
+            *pos = 1000u16.saturating_sub(*pos);
+        }
+        stops.reverse();
+    }
+    Some((stops, vertical))
+}
+
+/// CSS `linear-gradient(...)` ifadesinden baslangıç/bitiş renklerini ve yönünü (`true` = dikey) çözer.
+pub fn parse_linear_gradient(val: &str) -> Option<(RgbColor, RgbColor, bool)> {
+    let (stops, vertical) = parse_linear_gradient_stops(val)?;
+    let first = stops.first()?.1;
+    let last = stops.last()?.1;
+    Some((first, last, vertical))
 }
 
 /// Opaklık yüzdesine (`0..=100`) göre rengi beyaz tabana yaklaştırır (`opacity: 0.6`).
@@ -1457,11 +1488,35 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             .as_deref()
             .and_then(RgbColor::try_from_css)
             .map(|c| blend_with_white(c, opacity));
-        let bg_gradient = b
+        let parsed_grad_stops = b
             .bg_color
             .as_deref()
-            .and_then(parse_linear_gradient)
-            .map(|(c1, c2, vert)| (blend_with_white(c1, opacity), blend_with_white(c2, opacity), vert));
+            .and_then(parse_linear_gradient_stops)
+            .map(|(stops, vert)| {
+                let blended: Vec<(u16, RgbColor)> = stops
+                    .into_iter()
+                    .map(|(pos, c)| (pos, blend_with_white(c, opacity)))
+                    .collect();
+                (blended, vert)
+            });
+        let bg_gradient = parsed_grad_stops.as_ref().and_then(|(stops, vert)| {
+            let f = stops.first()?.1;
+            let l = stops.last()?.1;
+            Some((f, l, *vert))
+        });
+        let bg_gradient_stops = parsed_grad_stops
+            .map(|(stops, _)| stops)
+            .unwrap_or_default();
+        let selection_bg = b
+            .selection_bg
+            .as_deref()
+            .and_then(RgbColor::try_from_css)
+            .map(|c| blend_with_white(c, opacity));
+        let selection_color = b
+            .selection_color
+            .as_deref()
+            .and_then(RgbColor::try_from_css)
+            .map(|c| blend_with_white(c, opacity));
         let hover_color = b
             .hover_color
             .as_deref()
@@ -1536,6 +1591,7 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             focus_border_color,
             focus_bg_color,
             bg_gradient,
+            bg_gradient_stops,
             is_fixed: b.is_fixed,
             sticky_top: b.sticky_top,
             sticky_bottom: b.sticky_bottom,
@@ -1556,6 +1612,14 @@ pub fn build_display_list(boxes: &[LayoutBox]) -> Vec<PaintCommand> {
             clip_radius: b.clip_radius,
             rotate_mdeg: b.rotate_mdeg,
             letter_spacing: b.letter_spacing,
+            selection_bg,
+            selection_color,
+            media_kind: b.media_kind,
+            media_playing: b.media_playing,
+            media_muted: b.media_muted,
+            media_duration_ms: b.media_duration_ms,
+            media_current_ms: b.media_current_ms,
+            media_src: b.media_src.clone(),
         });
     }
 
@@ -2071,5 +2135,35 @@ mod tests {
         let cmds = build_display_list(&[b]);
         assert_eq!(cmds[0].letter_spacing, 3);
         assert!(cmds[0].image.is_some());
+    }
+
+    #[test]
+    fn test_v070_coklu_gradyan_selection_ve_medya_komutu() {
+        let b = LayoutBox {
+            tag: "audio".to_string(),
+            text: "▶ 0:03 / 0:10 🔊".to_string(),
+            width: 300,
+            height: 42,
+            bg_color: Some("linear-gradient(to right, #0f172a 0%, #2563eb 50%, #38bdf8 100%)".to_string()),
+            selection_bg: Some("#fde047".to_string()),
+            selection_color: Some("#0f172a".to_string()),
+            media_kind: 1,
+            media_playing: false,
+            media_muted: false,
+            media_duration_ms: 10_000,
+            media_current_ms: 3_000,
+            media_src: Some("http://anka.local/ses.wav".to_string()),
+            progress_pct: Some(30),
+            opacity_pct: 100,
+            ..LayoutBox::default()
+        };
+        let cmds = build_display_list(&[b]);
+        assert_eq!(cmds[0].bg_gradient_stops.len(), 3);
+        assert_eq!(cmds[0].bg_gradient_stops[1].0, 500);
+        assert_eq!(cmds[0].selection_bg, Some(RgbColor { r: 253, g: 224, b: 71 }));
+        assert_eq!(cmds[0].selection_color, Some(RgbColor { r: 15, g: 23, b: 42 }));
+        assert_eq!(cmds[0].media_kind, 1);
+        assert_eq!(cmds[0].media_duration_ms, 10_000);
+        assert_eq!(cmds[0].media_current_ms, 3_000);
     }
 }

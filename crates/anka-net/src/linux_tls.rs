@@ -217,7 +217,48 @@ impl Drop for TlsIoStream {
 
 const TLS_POOL_TTL: Duration = Duration::from_secs(20);
 type TlsPoolMap = HashMap<(String, u16), Vec<(Instant, TlsIoStream)>>;
+type H2PoolMap = HashMap<(String, u16), Vec<(Instant, crate::http2::H2Session<TlsIoStream>)>>;
 static TLS_POOL: OnceLock<Mutex<TlsPoolMap>> = OnceLock::new();
+static H2_POOL: OnceLock<Mutex<H2PoolMap>> = OnceLock::new();
+
+fn take_pooled_h2(host: &str, port: u16) -> Option<crate::http2::H2Session<TlsIoStream>> {
+    let pool = H2_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = pool.lock().ok()?;
+    let now = Instant::now();
+    let list = guard.get_mut(&(host.to_string(), port))?;
+    while let Some((ts, session)) = list.pop() {
+        if now.duration_since(ts) <= TLS_POOL_TTL
+            && session.is_usable()
+            && crate::is_tcp_alive(&session.stream_ref().stream)
+        {
+            crate::record_h2_pool_hit();
+            return Some(session);
+        }
+    }
+    None
+}
+
+fn put_pooled_h2(host: &str, port: u16, session: crate::http2::H2Session<TlsIoStream>) {
+    if !session.is_usable() {
+        return;
+    }
+    let pool = H2_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = pool.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    guard.retain(|_, v| {
+        v.retain(|(ts, s)| now.duration_since(*ts) <= TLS_POOL_TTL && s.is_usable());
+        !v.is_empty()
+    });
+    if guard.len() >= 16 {
+        return;
+    }
+    let list = guard.entry((host.to_string(), port)).or_default();
+    if list.len() < 2 {
+        list.push((now, session));
+    }
+}
 
 fn take_pooled_tls(host: &str, port: u16) -> Option<TlsIoStream> {
     let pool = TLS_POOL.get_or_init(|| Mutex::new(HashMap::new()));
@@ -387,6 +428,7 @@ fn exchange_tls_once(
                 break;
             }
             last_activity = Instant::now();
+            crate::record_bytes_and_throttle(n as usize);
             raw_bytes.extend_from_slice(&buf[..n as usize]);
             if let Some(cb) = on_progress {
                 let (got, tot) = crate::extract_body_progress(&raw_bytes);
@@ -485,16 +527,52 @@ pub(crate) fn try_fetch_same_origin_h2_batch(
     if items.len() < 2 {
         return None;
     }
-    let mut conn = open_fresh_tls_with_alpn(host, port, read_timeout, true).ok()?;
-    if !conn.negotiated_h2 {
-        put_pooled_tls(host, port, conn);
-        return None;
-    }
     let h2_reqs: Vec<crate::http2::H2Request> = items
         .iter()
         .map(|(u, cookie, extra)| to_h2_request(u, "GET", *cookie, None, extra))
         .collect();
-    crate::http2::send_h2_requests(&mut conn, &h2_reqs, None).ok()
+
+    if let Some(mut pooled_h2) = take_pooled_h2(host, port)
+        && let Ok(outcomes) = pooled_h2.send_requests_detailed(&h2_reqs, None)
+    {
+        let has_retryable = outcomes
+            .iter()
+            .any(|o| matches!(o, crate::http2::H2StreamOutcome::RetryableGoaway));
+        if pooled_h2.is_usable() {
+            put_pooled_h2(host, port, pooled_h2);
+        }
+        if !has_retryable {
+            return Some(
+                outcomes
+                    .into_iter()
+                    .map(|o| match o {
+                        crate::http2::H2StreamOutcome::Response(r) => Ok(r),
+                        _ => Err(NetError::InvalidResponse),
+                    })
+                    .collect(),
+            );
+        }
+    }
+
+    let conn = open_fresh_tls_with_alpn(host, port, read_timeout, true).ok()?;
+    if !conn.negotiated_h2 {
+        put_pooled_tls(host, port, conn);
+        return None;
+    }
+    let mut session = crate::http2::H2Session::new(conn).ok()?;
+    let outcomes = session.send_requests_detailed(&h2_reqs, None).ok()?;
+    if session.is_usable() {
+        put_pooled_h2(host, port, session);
+    }
+    Some(
+        outcomes
+            .into_iter()
+            .map(|o| match o {
+                crate::http2::H2StreamOutcome::Response(r) => Ok(r),
+                _ => Err(NetError::InvalidResponse),
+            })
+            .collect(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -510,6 +588,21 @@ pub fn request_https_once_with_timeout(
 ) -> Result<DownloadOutcome, NetError> {
     let port = url.effective_port().ok_or(NetError::MissingPort)?;
     let allow_keep_alive = method.eq_ignore_ascii_case("GET") && cancel.is_none();
+
+    if cancel.is_none()
+        && let Some(mut pooled_h2) = take_pooled_h2(url.host.as_str(), port)
+    {
+        let h2_req = to_h2_request(url, method, cookie_header, post_body, extra_headers);
+        if let Ok(mut outcomes) = pooled_h2.send_requests_detailed(&[h2_req], on_progress) {
+            if pooled_h2.is_usable() {
+                put_pooled_h2(url.host.as_str(), port, pooled_h2);
+            }
+            if let Some(crate::http2::H2StreamOutcome::Response(resp)) = outcomes.pop() {
+                return Ok(DownloadOutcome::Complete(resp));
+            }
+        }
+    }
+
     let req = crate::build_http_request_with_conn(
         method,
         url,
@@ -539,14 +632,18 @@ pub fn request_https_once_with_timeout(
         }
     }
 
-    let mut conn = open_fresh_tls_with_alpn(url.host.as_str(), port, read_timeout, cancel.is_none())?;
+    let conn = open_fresh_tls_with_alpn(url.host.as_str(), port, read_timeout, cancel.is_none())?;
     if conn.negotiated_h2 && cancel.is_none() {
         let h2_req = to_h2_request(url, method, cookie_header, post_body, extra_headers);
-        let mut results = crate::http2::send_h2_requests(&mut conn, &[h2_req], on_progress)?;
-        if let Some(first) = results.pop() {
-            return first.map(DownloadOutcome::Complete);
+        let mut session = crate::http2::H2Session::new(conn)?;
+        let mut outcomes = session.send_requests_detailed(&[h2_req], on_progress)?;
+        if session.is_usable() {
+            put_pooled_h2(url.host.as_str(), port, session);
         }
-        return Err(NetError::InvalidResponse);
+        return match outcomes.pop() {
+            Some(crate::http2::H2StreamOutcome::Response(resp)) => Ok(DownloadOutcome::Complete(resp)),
+            _ => Err(NetError::InvalidResponse),
+        };
     }
 
     let (raw_bytes, cancelled) =
