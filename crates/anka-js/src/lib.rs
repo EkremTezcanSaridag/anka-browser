@@ -749,6 +749,15 @@ struct JsAsyncContinuation {
     closure_frame: Option<Arc<Mutex<ClosureFrame>>>,
 }
 
+#[derive(Debug, Clone)]
+struct BroadcastHandle {
+    id: u64,
+    name: String,
+    closed: bool,
+    onmessage: Option<JsValue>,
+    listeners: Vec<JsValue>,
+}
+
 /// Her bir tarayıcı sekmesine ait canlı JavaScript çalışma ortamı (Runtime):
 /// Değişkenleri (`let sayac = 0`), fonksiyonları (`function artir() { ... }`),
 /// `document.title` güncellemesini ve `console.log(...)` kayıtlarını saklar!
@@ -820,6 +829,15 @@ pub struct JsRuntime {
     realtime_bridge: realtime::RealtimeBridgeSlot,
     realtime_handles: Vec<realtime::RealtimeHandle>,
     next_realtime_id: u64,
+    /// `<img src>` ve `<video poster>` için çözülmüş RGBA piksel önbelleği (`src -> (w, h, rgba)`)
+    image_pixels: HashMap<String, (u32, u32, Vec<u8>)>,
+    /// Oynatma durumunda olan `<audio>` / `<video>` öğesi var mı?
+    has_active_media: bool,
+    next_media_id: u64,
+    /// Aynı kökenli sekmeler arası `BroadcastChannel` uçları ve bekleyen yayın kuyruğu
+    broadcast_handles: Vec<BroadcastHandle>,
+    next_broadcast_id: u64,
+    pub pending_broadcasts: Vec<(String, String)>,
 }
 
 impl JsRuntime {
@@ -904,7 +922,8 @@ impl JsRuntime {
 
     /// Bekleyen `setTimeout`, `fetch` veya açık `WebSocket`/`EventSource` görevi varsa `true` döner (GUI timer döngüsü için).
     pub fn has_pending_async(&self) -> bool {
-        !self.pending_timers.is_empty()
+        self.has_active_media
+            || !self.pending_timers.is_empty()
             || !self.pending_fetches.is_empty()
             || self.realtime_handles.iter().any(|h| match h.kind {
                 realtime::RealtimeKind::WebSocket => h.ready_state < 3,
@@ -914,6 +933,247 @@ impl JsRuntime {
 
     pub fn set_realtime_bridge(&mut self, bridge: Box<dyn realtime::JsRealtimeBridge>) {
         self.realtime_bridge = realtime::RealtimeBridgeSlot(Some(Arc::new(Mutex::new(bridge))));
+    }
+
+    /// `drawImage` / `img.width` için önceden çözülmüş RGBA piksel tamponunu kaydeder.
+    pub fn register_image_pixels(&mut self, src: &str, width: u32, height: u32, rgba: Vec<u8>) {
+        let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        if !src.trim().is_empty() && width > 0 && height > 0 && rgba.len() == expected {
+            self.image_pixels.insert(src.to_string(), (width, height, rgba));
+        }
+    }
+
+    /// DOM içinde hâlâ oynatılan (`data-anka-media-playing="1"`) `<audio>`/`<video>` var mı?
+    pub fn has_playing_media(dom: &DomNode) -> bool {
+        fn walk(n: &DomNode) -> bool {
+            if let NodeType::Element(tag) = &n.node_type
+                && (tag.eq_ignore_ascii_case("audio") || tag.eq_ignore_ascii_case("video"))
+                && n.get_attribute("data-anka-media-playing") == Some("1")
+            {
+                return true;
+            }
+            n.children.iter().any(walk)
+        }
+        walk(dom)
+    }
+
+    /// DOM'daki `<audio>`/`<video>` öğelerine kimlik (`id`/`data-anka-ref`/`data-anka-media`) yoksa `data-anka-media` atar.
+    pub fn ensure_media_ids(&mut self, dom: &mut DomNode) {
+        fn walk(n: &mut DomNode, next_id: &mut u64) {
+            if let NodeType::Element(tag) = &n.node_type
+                && (tag.eq_ignore_ascii_case("audio") || tag.eq_ignore_ascii_case("video"))
+                && n.get_attribute("id").is_none_or(|v| v.trim().is_empty())
+                && n.get_attribute("data-anka-ref").is_none()
+                && n.get_attribute("data-anka-media").is_none()
+            {
+                *next_id += 1;
+                n.set_attribute("data-anka-media", &format!("m_{}", *next_id));
+            }
+            for ch in &mut n.children {
+                walk(ch, next_id);
+            }
+        }
+        let mut nid = self.next_media_id;
+        walk(dom, &mut nid);
+        self.next_media_id = nid;
+        self.has_active_media = Self::has_playing_media(dom);
+    }
+
+    /// Eşleşen medya kaynağının bilinen WAV süresini DOM özniteliğine (`data-anka-media-dur`) işler.
+    pub fn set_media_duration_by_src(dom: &mut DomNode, media_src: &str, duration_ms: u32) {
+        fn walk(n: &mut DomNode, media_src: &str, duration_ms: u32) {
+            if let NodeType::Element(tag) = &n.node_type
+                && (tag.eq_ignore_ascii_case("audio") || tag.eq_ignore_ascii_case("video"))
+            {
+                let own_match = n.get_attribute("src") == Some(media_src);
+                let child_match = n.children.iter().any(|ch| {
+                    matches!(&ch.node_type, NodeType::Element(ct) if ct.eq_ignore_ascii_case("source"))
+                        && ch.get_attribute("src") == Some(media_src)
+                });
+                if (own_match || child_match)
+                    && n.get_attribute("data-anka-media-dur")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(0)
+                        == 0
+                {
+                    n.set_attribute("data-anka-media-dur", &duration_ms.to_string());
+                }
+            }
+            for ch in &mut n.children {
+                walk(ch, media_src, duration_ms);
+            }
+        }
+        walk(dom, media_src, duration_ms);
+    }
+
+    fn with_media_node_mut<R>(
+        &mut self,
+        dom: &mut DomNode,
+        media_ref: &str,
+        f: impl FnOnce(&mut DomNode) -> R,
+    ) -> Option<R> {
+        if let Some(mid) = media_ref.strip_prefix("media:") {
+            return dom.find_by_attr_mut("data-anka-media", mid).map(f);
+        }
+        self.with_target_node_mut(dom, media_ref, f)
+    }
+
+    /// Kullanıcı medya kontrol çubuğuna tıkladığında oynat/duraklat durumunu değiştirir.
+    pub fn toggle_media_play(&mut self, dom: &mut DomNode, media_ref: &str) -> bool {
+        let res = self.with_media_node_mut(dom, media_ref, |node| {
+            let was_playing = node.get_attribute("data-anka-media-playing") == Some("1");
+            let next_playing = !was_playing;
+            if next_playing {
+                let cur = node
+                    .get_attribute("data-anka-media-cur")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let dur = node
+                    .get_attribute("data-anka-media-dur")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                if dur > 0 && cur >= dur {
+                    node.set_attribute("data-anka-media-cur", "0");
+                }
+                node.set_attribute("data-anka-media-playing", "1");
+            } else {
+                node.set_attribute("data-anka-media-playing", "0");
+            }
+            let dispatch_id = node
+                .get_attribute("id")
+                .filter(|v| !v.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    node.get_attribute("data-anka-ref")
+                        .map(|r| format!("created:{r}"))
+                });
+            (next_playing, dispatch_id)
+        });
+        self.has_active_media = Self::has_playing_media(dom);
+        if let Some((next_playing, did_opt)) = res {
+            if let Some(did) = did_opt {
+                let ev = if next_playing { "play" } else { "pause" };
+                self.dispatch_dom_event(dom, &did, JsValue::Str(ev.to_string()));
+            }
+            next_playing
+        } else {
+            false
+        }
+    }
+
+    /// Kullanıcı medya ses simgesine tıkladığında sessiz (`muted`) durumunu değiştirir.
+    pub fn toggle_media_mute(&mut self, dom: &mut DomNode, media_ref: &str) -> bool {
+        let res = self.with_media_node_mut(dom, media_ref, |node| {
+            let was_muted = node.get_attribute("muted").is_some()
+                || node.get_attribute("data-anka-media-muted") == Some("1");
+            let next_muted = !was_muted;
+            node.set_attribute("data-anka-media-muted", if next_muted { "1" } else { "0" });
+            if next_muted {
+                node.set_attribute("muted", "");
+            } else {
+                node.remove_attribute("muted");
+            }
+            let dispatch_id = node
+                .get_attribute("id")
+                .filter(|v| !v.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    node.get_attribute("data-anka-ref")
+                        .map(|r| format!("created:{r}"))
+                });
+            (next_muted, dispatch_id)
+        });
+        if let Some((next_muted, did_opt)) = res {
+            if let Some(did) = did_opt {
+                self.dispatch_dom_event(dom, &did, JsValue::Str("volumechange".to_string()));
+            }
+            next_muted
+        } else {
+            false
+        }
+    }
+
+    fn extract_draw_image_source(
+        &mut self,
+        dom: &mut DomNode,
+        src_val: &JsValue,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        match src_val {
+            JsValue::ElementRef(eid) => {
+                enum Lookup {
+                    Canvas(Option<String>, u32, u32),
+                    ImgSrc(String),
+                }
+                let lookup = self.with_target_node_mut(dom, eid, |node| {
+                    if let NodeType::Element(tag) = &node.node_type {
+                        if tag.eq_ignore_ascii_case("canvas") {
+                            let cid = node.get_attribute("data-anka-canvas").map(str::to_string);
+                            let w = node
+                                .get_attribute("width")
+                                .and_then(|s| s.trim().parse::<u32>().ok())
+                                .unwrap_or(300);
+                            let h = node
+                                .get_attribute("height")
+                                .and_then(|s| s.trim().parse::<u32>().ok())
+                                .unwrap_or(150);
+                            return Some(Lookup::Canvas(cid, w, h));
+                        }
+                        if tag.eq_ignore_ascii_case("img")
+                            && let Some(src) = node.get_attribute("src")
+                        {
+                            return Some(Lookup::ImgSrc(src.to_string()));
+                        }
+                        if tag.eq_ignore_ascii_case("video")
+                            && let Some(poster) = node.get_attribute("poster")
+                        {
+                            return Some(Lookup::ImgSrc(poster.to_string()));
+                        }
+                    }
+                    None
+                })??;
+                match lookup {
+                    Lookup::Canvas(Some(cid), w, h) => {
+                        if let Some(s) = self.canvases.get(&cid) {
+                            Some((s.width, s.height, s.rgba.clone()))
+                        } else {
+                            let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+                            Some((w, h, vec![0; bytes]))
+                        }
+                    }
+                    Lookup::Canvas(None, w, h) => {
+                        let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+                        Some((w, h, vec![0; bytes]))
+                    }
+                    Lookup::ImgSrc(src) => self.lookup_registered_image(&src),
+                }
+            }
+            JsValue::Object(map) => {
+                if let Some(JsValue::Str(cid)) = map.get("__canvas2d_ref")
+                    && let Some(s) = self.canvases.get(cid)
+                {
+                    return Some((s.width, s.height, s.rgba.clone()));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn lookup_registered_image(&self, raw_src: &str) -> Option<(u32, u32, Vec<u8>)> {
+        let trimmed = raw_src.trim();
+        if let Some(found) = self.image_pixels.get(trimmed) {
+            return Some(found.clone());
+        }
+        let no_leading = trimmed.trim_start_matches('/');
+        for (k, v) in &self.image_pixels {
+            if k == trimmed
+                || k.ends_with(&format!("/{no_leading}"))
+                || trimmed.ends_with(k.trim_start_matches('/'))
+            {
+                return Some(v.clone());
+            }
+        }
+        None
     }
 
     pub fn snapshot_canvases(&self) -> HashMap<String, (u32, u32, Vec<u8>)> {
@@ -1111,6 +1371,19 @@ impl JsRuntime {
     }
 
     fn sync_realtime_prop(&mut self, map: &BTreeMap<String, JsValue>, prop: &str, val: &JsValue) {
+        if let Some(JsValue::Number(bc_f)) = map.get("__bc_id") {
+            let bc_id = *bc_f as u64;
+            if prop == "onmessage"
+                && let Some(h) = self.broadcast_handles.iter_mut().find(|h| h.id == bc_id)
+            {
+                h.onmessage = if matches!(val, JsValue::Null | JsValue::Undefined) {
+                    None
+                } else {
+                    Some(val.clone())
+                };
+            }
+            return;
+        }
         let (kind, js_id) = if let Some(JsValue::Number(id_f)) = map.get("__ws_id") {
             (realtime::RealtimeKind::WebSocket, *id_f as u64)
         } else if let Some(JsValue::Number(id_f)) = map.get("__sse_id") {
@@ -1140,6 +1413,14 @@ impl JsRuntime {
     }
 
     fn read_realtime_prop(&self, map: &BTreeMap<String, JsValue>, prop: &str) -> Option<JsValue> {
+        if let Some(JsValue::Number(bc_f)) = map.get("__bc_id") {
+            let bc_id = *bc_f as u64;
+            let h = self.broadcast_handles.iter().find(|h| h.id == bc_id)?;
+            return match prop {
+                "name" => Some(JsValue::Str(h.name.clone())),
+                _ => None,
+            };
+        }
         let (kind, js_id) = if let Some(JsValue::Number(id_f)) = map.get("__ws_id") {
             (realtime::RealtimeKind::WebSocket, *id_f as u64)
         } else if let Some(JsValue::Number(id_f)) = map.get("__sse_id") {
@@ -1157,6 +1438,61 @@ impl JsRuntime {
             "url" => Some(JsValue::Str(h.url.clone())),
             _ => None,
         }
+    }
+
+    /// Diğer aynı kökenli sekmelere iletilmek üzere bekleyen `BroadcastChannel` mesajlarını alır.
+    pub fn drain_outgoing_broadcasts(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.pending_broadcasts)
+    }
+
+    /// Dışarıdan (ör. başka bir sekmeden) gelen `BroadcastChannel` mesajını bu çalışma zamanındaki alıcılara iletir.
+    pub fn deliver_broadcast(
+        &mut self,
+        channel: &str,
+        json_payload: &str,
+        origin: &str,
+        dom: &mut DomNode,
+    ) -> usize {
+        self.dispatch_broadcast_to_handles(None, channel, json_payload, origin, dom)
+    }
+
+    fn dispatch_broadcast_to_handles(
+        &mut self,
+        sender_id: Option<u64>,
+        channel: &str,
+        json_payload: &str,
+        origin: &str,
+        dom: &mut DomNode,
+    ) -> usize {
+        let mut cbs: Vec<JsValue> = Vec::new();
+        for h in &self.broadcast_handles {
+            if !h.closed && h.name == channel && Some(h.id) != sender_id {
+                if let Some(ref onmsg) = h.onmessage {
+                    cbs.push(onmsg.clone());
+                }
+                cbs.extend(h.listeners.iter().cloned());
+            }
+        }
+        if cbs.is_empty() {
+            return 0;
+        }
+        let data_val = parse_json_str(json_payload)
+            .unwrap_or_else(|| JsValue::Str(json_payload.to_string()));
+        let mut ev = BTreeMap::new();
+        ev.insert("__event_obj".to_string(), JsValue::Bool(true));
+        ev.insert("type".to_string(), JsValue::Str("message".to_string()));
+        ev.insert("data".to_string(), data_val);
+        ev.insert("origin".to_string(), JsValue::Str(origin.to_string()));
+        let ev_val = JsValue::Object(ev);
+        let mut fired = 0usize;
+        for cb in cbs {
+            let code = cb.to_js_string();
+            if !code.trim().is_empty() {
+                self.invoke_callback(&code, vec![ev_val.clone()], dom);
+                fired += 1;
+            }
+        }
+        fired
     }
 
     /// Açık `WebSocket` ve `EventSource` bağlantılarından gelen ağ olaylarını ilgili JS dinleyicilerine dağıtır.
@@ -2330,6 +2666,15 @@ impl JsRuntime {
             };
             self.invoke_callback(&code, cb_args, dom);
         }
+        let (media_changed, media_still_playing, media_evs) =
+            advance_playing_media_tree(dom, elapsed_ms, &mut self.next_created_id);
+        self.has_active_media = media_still_playing;
+        for (target_id, ev_name) in media_evs {
+            self.dispatch_dom_event(dom, &target_id, JsValue::Str(ev_name.to_string()));
+        }
+        if media_changed {
+            count += 1;
+        }
         count += self.poll_realtime_network(dom);
         count
     }
@@ -2345,9 +2690,25 @@ impl JsRuntime {
             if let Some(node) = self.created_nodes.get_mut(uid) {
                 return Some(f(node));
             }
-            return dom.find_by_attr_mut("data-anka-ref", uid).map(f);
+            if let Some(node) = dom.find_by_attr_mut("data-anka-ref", uid) {
+                return Some(f(node));
+            }
+            for root in self.created_nodes.values_mut() {
+                if let Some(found) = root.find_by_attr_mut("data-anka-ref", uid) {
+                    return Some(f(found));
+                }
+            }
+            return None;
         }
-        resolve_dom_node(dom, target_id).map(f)
+        if let Some(node) = resolve_dom_node(dom, target_id) {
+            return Some(f(node));
+        }
+        for root in self.created_nodes.values_mut() {
+            if let Some(found) = resolve_dom_node(root, target_id) {
+                return Some(f(found));
+            }
+        }
+        None
     }
 
     fn canonical_node_ref(&mut self, dom: &mut DomNode, target_id: &str) -> String {
@@ -2911,6 +3272,62 @@ impl JsRuntime {
                 );
                 return Some(JsValue::Object(gmap));
             }
+            if prop == "drawImage" {
+                let n = |idx: usize, def: f64| args.get(idx).map_or(def, JsValue::to_number);
+                let src_rgba = args
+                    .first()
+                    .and_then(|v| self.extract_draw_image_source(dom, v));
+                if let Some((sw_u, sh_u, rgba)) = src_rgba
+                    && let Some(surf) = self.canvases.get_mut(cid)
+                {
+                    let fw = sw_u as f64;
+                    let fh = sh_u as f64;
+                    if args.len() >= 9 {
+                        surf.draw_rgba_image(
+                            sw_u,
+                            sh_u,
+                            &rgba,
+                            n(1, 0.0),
+                            n(2, 0.0),
+                            n(3, fw),
+                            n(4, fh),
+                            n(5, 0.0),
+                            n(6, 0.0),
+                            n(7, fw),
+                            n(8, fh),
+                        );
+                    } else if args.len() >= 5 {
+                        surf.draw_rgba_image(
+                            sw_u,
+                            sh_u,
+                            &rgba,
+                            0.0,
+                            0.0,
+                            fw,
+                            fh,
+                            n(1, 0.0),
+                            n(2, 0.0),
+                            n(3, fw),
+                            n(4, fh),
+                        );
+                    } else if args.len() >= 3 {
+                        surf.draw_rgba_image(
+                            sw_u,
+                            sh_u,
+                            &rgba,
+                            0.0,
+                            0.0,
+                            fw,
+                            fh,
+                            n(1, 0.0),
+                            n(2, 0.0),
+                            fw,
+                            fh,
+                        );
+                    }
+                }
+                return Some(JsValue::Undefined);
+            }
             if let Some(surf) = self.canvases.get_mut(cid) {
                 let n = |idx: usize, def: f64| args.get(idx).map_or(def, JsValue::to_number);
                 match prop {
@@ -2944,6 +3361,16 @@ impl JsRuntime {
                         n(4, std::f64::consts::PI * 2.0),
                         args.get(5).is_some_and(JsValue::is_truthy),
                     ),
+                    "ellipse" => surf.ellipse(
+                        n(0, 0.0),
+                        n(1, 0.0),
+                        n(2, 0.0),
+                        n(3, 0.0),
+                        n(4, 0.0),
+                        n(5, 0.0),
+                        n(6, std::f64::consts::PI * 2.0),
+                        args.get(7).is_some_and(JsValue::is_truthy),
+                    ),
                     "quadraticCurveTo" => {
                         surf.quadratic_curve_to(n(0, 0.0), n(1, 0.0), n(2, 0.0), n(3, 0.0));
                     }
@@ -2960,6 +3387,130 @@ impl JsRuntime {
                     _ => {}
                 }
                 return Some(JsValue::Undefined);
+            }
+        }
+        if map.contains_key("__dom_parser") && matches!(tokens.get(*pos), Some(Token::LParen)) {
+            *pos += 1;
+            let args = self.parse_call_args(tokens, pos, dom, steps);
+            if prop == "parseFromString" {
+                let raw = args.first().map_or_else(String::new, JsValue::to_js_string);
+                let parsed = anka_html::parse_html(&raw);
+                self.next_created_id += 1;
+                let uid = format!("__anka_dp_{}", self.next_created_id);
+                self.created_nodes.insert(uid.clone(), parsed);
+                return Some(JsValue::ElementRef(format!("created:{uid}")));
+            }
+            return Some(JsValue::Undefined);
+        }
+        if map.contains_key("__text_encoder") && matches!(tokens.get(*pos), Some(Token::LParen)) {
+            *pos += 1;
+            let args = self.parse_call_args(tokens, pos, dom, steps);
+            if prop == "encode" {
+                let text = args.first().map_or_else(String::new, JsValue::to_js_string);
+                let out = text
+                    .as_bytes()
+                    .iter()
+                    .map(|&b| JsValue::Number(f64::from(b)))
+                    .collect();
+                return Some(JsValue::Array(out));
+            }
+            if prop == "encodeInto" {
+                let text = args.first().map_or_else(String::new, JsValue::to_js_string);
+                let written = text.len();
+                let read = text.chars().count();
+                let mut res = BTreeMap::new();
+                res.insert("read".to_string(), JsValue::Number(read as f64));
+                res.insert("written".to_string(), JsValue::Number(written as f64));
+                return Some(JsValue::Object(res));
+            }
+            return Some(JsValue::Undefined);
+        }
+        if map.contains_key("__text_decoder") && matches!(tokens.get(*pos), Some(Token::LParen)) {
+            *pos += 1;
+            let args = self.parse_call_args(tokens, pos, dom, steps);
+            if prop == "decode" {
+                let bytes: Vec<u8> = match args.first() {
+                    Some(JsValue::Array(items)) => items
+                        .iter()
+                        .map(|v| (v.to_number() as i64).rem_euclid(256) as u8)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let enc = map
+                    .get("encoding")
+                    .map_or_else(|| "utf-8".to_string(), JsValue::to_js_string)
+                    .to_ascii_lowercase();
+                let decoded = if enc == "latin1" || enc == "iso-8859-1" {
+                    bytes.into_iter().map(|b| b as char).collect()
+                } else {
+                    String::from_utf8_lossy(&bytes).into_owned()
+                };
+                return Some(JsValue::Str(decoded));
+            }
+            return Some(JsValue::Undefined);
+        }
+        if let Some(JsValue::Number(bc_f)) = map.get("__bc_id")
+            && matches!(tokens.get(*pos), Some(Token::LParen))
+        {
+            let bc_id = *bc_f as u64;
+            *pos += 1;
+            let args = self.parse_call_args(tokens, pos, dom, steps);
+            match prop {
+                "postMessage" => {
+                    let meta = self
+                        .broadcast_handles
+                        .iter()
+                        .find(|h| h.id == bc_id && !h.closed)
+                        .map(|h| h.name.clone());
+                    if let Some(ch_name) = meta {
+                        let payload_val = args.first().cloned().unwrap_or(JsValue::Null);
+                        let encoded = if matches!(payload_val, JsValue::Undefined) {
+                            "null".to_string()
+                        } else {
+                            stringify_js_value(&payload_val)
+                        };
+                        self.pending_broadcasts
+                            .push((ch_name.clone(), encoded.clone()));
+                        let origin = url_origin_str(&self.page_url);
+                        self.dispatch_broadcast_to_handles(
+                            Some(bc_id),
+                            &ch_name,
+                            &encoded,
+                            &origin,
+                            dom,
+                        );
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                "addEventListener" => {
+                    let ev_t = args.first().map_or_else(String::new, JsValue::to_js_string);
+                    if ev_t == "message"
+                        && let Some(cb) = args.get(1)
+                        && let Some(h) =
+                            self.broadcast_handles.iter_mut().find(|h| h.id == bc_id && !h.closed)
+                    {
+                        h.listeners.push(cb.clone());
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                "removeEventListener" => {
+                    let ev_t = args.first().map_or_else(String::new, JsValue::to_js_string);
+                    if ev_t == "message"
+                        && let Some(cb) = args.get(1)
+                        && let Some(h) = self.broadcast_handles.iter_mut().find(|h| h.id == bc_id)
+                    {
+                        let target_s = cb.to_js_string();
+                        h.listeners.retain(|l| l.to_js_string() != target_s);
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                "close" => {
+                    if let Some(h) = self.broadcast_handles.iter_mut().find(|h| h.id == bc_id) {
+                        h.closed = true;
+                    }
+                    return Some(JsValue::Undefined);
+                }
+                _ => return Some(JsValue::Undefined),
             }
         }
         None
@@ -3090,21 +3641,128 @@ impl JsRuntime {
                 let found = dom.parent_ref(target_id, &mut self.next_created_id);
                 Some(found.map_or(JsValue::Null, JsValue::ElementRef))
             }
-            "width" | "height" => {
-                let dim = self
+            "body" | "documentElement" => {
+                let want_tag = if prop == "body" { "body" } else { "html" };
+                let mut next_id = self.next_created_id;
+                let found = self
+                    .with_target_node_mut(dom, target_id, |root| {
+                        find_tag_descendant_mut(root, want_tag)
+                            .map(|found| found.ensure_element_ref(&mut next_id))
+                    })
+                    .flatten();
+                self.next_created_id = next_id;
+                Some(found.map_or(JsValue::Null, JsValue::ElementRef))
+            }
+            "paused" => {
+                let is_playing = self
                     .with_target_node_mut(dom, target_id, |n| {
-                        if let Some(raw) = n.get_attribute(prop)
-                            && let Ok(v) = raw.trim().parse::<u32>()
-                        {
-                            return v as f64;
-                        }
-                        if matches!(&n.node_type, NodeType::Element(t) if t.eq_ignore_ascii_case("canvas"))
-                        {
-                            return if prop == "width" { 300.0 } else { 150.0 };
-                        }
-                        0.0
+                        n.get_attribute("data-anka-media-playing") == Some("1")
+                    })
+                    .unwrap_or(false);
+                Some(JsValue::Bool(!is_playing))
+            }
+            "muted" => {
+                let is_muted = self
+                    .with_target_node_mut(dom, target_id, |n| {
+                        n.get_attribute("muted").is_some()
+                            || n.get_attribute("data-anka-media-muted") == Some("1")
+                    })
+                    .unwrap_or(false);
+                Some(JsValue::Bool(is_muted))
+            }
+            "ended" => {
+                let is_ended = self
+                    .with_target_node_mut(dom, target_id, |n| {
+                        let playing = n.get_attribute("data-anka-media-playing") == Some("1");
+                        let cur = n
+                            .get_attribute("data-anka-media-cur")
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        let dur = n
+                            .get_attribute("data-anka-media-dur")
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        !playing && dur > 0 && cur >= dur
+                    })
+                    .unwrap_or(false);
+                Some(JsValue::Bool(is_ended))
+            }
+            "currentTime" => {
+                let cur_s = self
+                    .with_target_node_mut(dom, target_id, |n| {
+                        n.get_attribute("data-anka-media-cur")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0)
+                            / 1000.0
                     })
                     .unwrap_or(0.0);
+                Some(JsValue::Number(cur_s))
+            }
+            "duration" => {
+                let dur_s = self
+                    .with_target_node_mut(dom, target_id, |n| {
+                        let d = n
+                            .get_attribute("data-anka-media-dur")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0);
+                        if d > 0.0 { d / 1000.0 } else { f64::NAN }
+                    })
+                    .unwrap_or(f64::NAN);
+                Some(JsValue::Number(dur_s))
+            }
+            "volume" => {
+                let vol = self
+                    .with_target_node_mut(dom, target_id, |n| {
+                        n.get_attribute("data-anka-media-vol")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(1.0)
+                            .clamp(0.0, 1.0)
+                    })
+                    .unwrap_or(1.0);
+                Some(JsValue::Number(vol))
+            }
+            "src" | "currentSrc" => {
+                let src = self
+                    .with_target_node_mut(dom, target_id, |node| resolve_node_media_or_src(node))
+                    .unwrap_or_default();
+                Some(JsValue::Str(src))
+            }
+            "width" | "height" => {
+                let meta = self.with_target_node_mut(dom, target_id, |n| {
+                    let attr = n
+                        .get_attribute(prop)
+                        .and_then(|raw| raw.trim().parse::<u32>().ok())
+                        .map(|v| v as f64);
+                    let tag = match &n.node_type {
+                        NodeType::Element(t) => t.to_ascii_lowercase(),
+                        _ => String::new(),
+                    };
+                    let img_src = if tag == "img" {
+                        n.get_attribute("src").map(str::to_string)
+                    } else if tag == "video" {
+                        n.get_attribute("poster").map(str::to_string)
+                    } else {
+                        None
+                    };
+                    (attr, tag, img_src)
+                });
+                let dim = match meta {
+                    Some((Some(v), _, _)) => v,
+                    Some((None, tag, img_src)) => {
+                        if let Some(src) = img_src
+                            && let Some((iw, ih, _)) = self.lookup_registered_image(&src)
+                        {
+                            if prop == "width" { iw as f64 } else { ih as f64 }
+                        } else if tag == "canvas" {
+                            if prop == "width" { 300.0 } else { 150.0 }
+                        } else if tag == "video" {
+                            if prop == "width" { 320.0 } else { 180.0 }
+                        } else {
+                            0.0
+                        }
+                    }
+                    None => 0.0,
+                };
                 Some(JsValue::Number(dim))
             }
             _ => None,
@@ -3730,7 +4388,10 @@ impl JsRuntime {
                                     canvas_sync = Some((cid.clone(), last_k.clone()));
                                 }
                                 map.insert(last_k.clone(), val.clone());
-                                if map.contains_key("__ws_id") || map.contains_key("__sse_id") {
+                                if map.contains_key("__ws_id")
+                                    || map.contains_key("__sse_id")
+                                    || map.contains_key("__bc_id")
+                                {
                                     rt_sync = Some((map.clone(), last_k));
                                 }
                             }
@@ -4039,6 +4700,65 @@ impl JsRuntime {
                         set_selected(node, &val_text);
                     }
                 });
+                return val;
+            }
+
+            // `<audio>` / `<video>` özellikleri (`currentTime`, `muted`, `volume`, `src`)
+            if let (Some(Token::Dot), Some(Token::Ident(prop)), Some(Token::Eq)) = (
+                tokens.get(*pos),
+                tokens.get(*pos + 1),
+                tokens.get(*pos + 2),
+            ) && matches!(
+                prop.as_str(),
+                "currentTime" | "muted" | "volume" | "src"
+            ) {
+                let prop_name = prop.clone();
+                *pos += 3;
+                let val = self.eval_expr(tokens, pos, dom, steps);
+                match prop_name.as_str() {
+                    "currentTime" => {
+                        let target_ms = (val.to_number().max(0.0) * 1000.0).round() as u64;
+                        self.with_target_node_mut(dom, &target_id, |node| {
+                            let dur = node
+                                .get_attribute("data-anka-media-dur")
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .unwrap_or(0);
+                            let clamped = if dur > 0 {
+                                target_ms.min(dur)
+                            } else {
+                                target_ms
+                            };
+                            node.set_attribute("data-anka-media-cur", &clamped.to_string());
+                        });
+                    }
+                    "muted" => {
+                        let m = val.is_truthy();
+                        self.with_target_node_mut(dom, &target_id, |node| {
+                            node.set_attribute("data-anka-media-muted", if m { "1" } else { "0" });
+                            if m {
+                                node.set_attribute("muted", "");
+                            } else {
+                                node.remove_attribute("muted");
+                            }
+                        });
+                    }
+                    "volume" => {
+                        let v = val.to_number().clamp(0.0, 1.0);
+                        self.with_target_node_mut(dom, &target_id, |node| {
+                            node.set_attribute("data-anka-media-vol", &format!("{v:.3}"));
+                        });
+                    }
+                    "src" => {
+                        let s = val.to_js_string();
+                        self.with_target_node_mut(dom, &target_id, |node| {
+                            node.set_attribute("src", &s);
+                            node.set_attribute("data-anka-media-cur", "0");
+                            node.set_attribute("data-anka-media-playing", "0");
+                        });
+                        self.has_active_media = Self::has_playing_media(dom);
+                    }
+                    _ => {}
+                }
                 return val;
             }
 
@@ -5013,6 +5733,10 @@ impl JsRuntime {
                             || map.contains_key("__mutation_observer_id")
                             || map.contains_key("__ws_id")
                             || map.contains_key("__sse_id")
+                            || map.contains_key("__bc_id")
+                            || map.contains_key("__dom_parser")
+                            || map.contains_key("__text_encoder")
+                            || map.contains_key("__text_decoder")
                             || map.contains_key("__canvas2d_ref")
                             || map.contains_key("__canvas_grad_id"))
                             && matches!(tokens.get(*pos + 2), Some(Token::LParen)) =>
@@ -5377,6 +6101,73 @@ impl JsRuntime {
                                 let raw_url =
                                     args.first().map_or_else(String::new, JsValue::to_js_string);
                                 return self.create_eventsource(&raw_url, None);
+                            }
+                            "DOMParser" => {
+                                *pos += 2;
+                                let _ = self.parse_call_args(tokens, pos, dom, steps);
+                                let mut map = BTreeMap::new();
+                                map.insert("__dom_parser".to_string(), JsValue::Bool(true));
+                                return JsValue::Object(map);
+                            }
+                            "TextEncoder" => {
+                                *pos += 2;
+                                let _ = self.parse_call_args(tokens, pos, dom, steps);
+                                let mut map = BTreeMap::new();
+                                map.insert("__text_encoder".to_string(), JsValue::Bool(true));
+                                map.insert("encoding".to_string(), JsValue::Str("utf-8".to_string()));
+                                return JsValue::Object(map);
+                            }
+                            "TextDecoder" => {
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                let label = args
+                                    .first()
+                                    .filter(|v| !matches!(v, JsValue::Undefined))
+                                    .map_or_else(|| "utf-8".to_string(), JsValue::to_js_string);
+                                let mut map = BTreeMap::new();
+                                map.insert("__text_decoder".to_string(), JsValue::Bool(true));
+                                map.insert("encoding".to_string(), JsValue::Str(label.to_ascii_lowercase()));
+                                return JsValue::Object(map);
+                            }
+                            "BroadcastChannel" => {
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                let ch_name =
+                                    args.first().map_or_else(String::new, JsValue::to_js_string);
+                                self.next_broadcast_id += 1;
+                                let bc_id = self.next_broadcast_id;
+                                self.broadcast_handles.push(BroadcastHandle {
+                                    id: bc_id,
+                                    name: ch_name.clone(),
+                                    closed: false,
+                                    onmessage: None,
+                                    listeners: Vec::new(),
+                                });
+                                let mut map = BTreeMap::new();
+                                map.insert("__bc_id".to_string(), JsValue::Number(bc_id as f64));
+                                map.insert("name".to_string(), JsValue::Str(ch_name));
+                                map.insert("onmessage".to_string(), JsValue::Null);
+                                return JsValue::Object(map);
+                            }
+                            "Uint8Array" => {
+                                *pos += 2;
+                                let args = self.parse_call_args(tokens, pos, dom, steps);
+                                let arr = match args.first() {
+                                    Some(JsValue::Number(n)) => {
+                                        let len = (n.max(0.0) as usize).min(65536);
+                                        vec![JsValue::Number(0.0); len]
+                                    }
+                                    Some(JsValue::Array(items)) => items
+                                        .iter()
+                                        .map(|v| {
+                                            JsValue::Number(f64::from(
+                                                (v.to_number() as i64).rem_euclid(256) as u8,
+                                            ))
+                                        })
+                                        .collect(),
+                                    _ => Vec::new(),
+                                };
+                                return JsValue::Array(arr);
                             }
                             "AbortController" => {
                                 *pos += 2;
@@ -5987,7 +6778,10 @@ impl JsRuntime {
                     }
                     return JsValue::Undefined;
                 }
-                if (name == "location" || name == "history" || name == "scrollTo")
+                if (name == "location"
+                    || name == "history"
+                    || name == "scrollTo"
+                    || name == "crypto")
                     && !self.has_var(&name)
                 {
                     *pos -= 1;
@@ -6137,6 +6931,10 @@ impl JsRuntime {
                             || map.contains_key("__mutation_observer_id")
                             || map.contains_key("__ws_id")
                             || map.contains_key("__sse_id")
+                            || map.contains_key("__bc_id")
+                            || map.contains_key("__dom_parser")
+                            || map.contains_key("__text_encoder")
+                            || map.contains_key("__text_decoder")
                             || map.contains_key("__canvas2d_ref")
                             || map.contains_key("__canvas_grad_id")
                         {
@@ -6272,6 +7070,49 @@ impl JsRuntime {
                         .get(&cid)
                         .map_or_else(String::new, canvas2d::CanvasSurface::to_data_url);
                     return Some(JsValue::Str(uri));
+                }
+                "play" => {
+                    *pos += 3;
+                    let _ = self.parse_call_args(tokens, pos, dom, steps);
+                    self.with_target_node_mut(dom, target_id, |node| {
+                        let cur = node
+                            .get_attribute("data-anka-media-cur")
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        let dur = node
+                            .get_attribute("data-anka-media-dur")
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        if dur > 0 && cur >= dur {
+                            node.set_attribute("data-anka-media-cur", "0");
+                        }
+                        node.set_attribute("data-anka-media-playing", "1");
+                    });
+                    self.has_active_media = true;
+                    self.dispatch_dom_event(dom, target_id, JsValue::Str("play".to_string()));
+                    let pid = self.alloc_promise();
+                    self.settle_promise(pid, PromiseOutcome::Fulfilled(JsValue::Undefined), dom);
+                    return Some(JsValue::Promise(pid));
+                }
+                "pause" => {
+                    *pos += 3;
+                    let _ = self.parse_call_args(tokens, pos, dom, steps);
+                    self.with_target_node_mut(dom, target_id, |node| {
+                        node.set_attribute("data-anka-media-playing", "0");
+                    });
+                    self.has_active_media = Self::has_playing_media(dom);
+                    self.dispatch_dom_event(dom, target_id, JsValue::Str("pause".to_string()));
+                    return Some(JsValue::Undefined);
+                }
+                "load" => {
+                    *pos += 3;
+                    let _ = self.parse_call_args(tokens, pos, dom, steps);
+                    self.with_target_node_mut(dom, target_id, |node| {
+                        node.set_attribute("data-anka-media-playing", "0");
+                        node.set_attribute("data-anka-media-cur", "0");
+                    });
+                    self.has_active_media = Self::has_playing_media(dom);
+                    return Some(JsValue::Undefined);
                 }
                 "getAttribute" => {
                     *pos += 3;
@@ -6676,6 +7517,47 @@ impl JsRuntime {
                         .flatten();
                     self.pending_scroll_target = Some(id_opt.unwrap_or_else(|| target_id.to_string()));
                     return Some(JsValue::Undefined);
+                }
+                "querySelector" | "getElementById" => {
+                    let by_id = member == "getElementById";
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let raw = args.first().map_or_else(String::new, JsValue::to_js_string);
+                    let mut next_id = self.next_created_id;
+                    let found = self
+                        .with_target_node_mut(dom, target_id, |root| {
+                            let hit = if by_id {
+                                root.find_by_id_mut(&raw)
+                            } else {
+                                root.find_by_selector_mut(&raw)
+                            };
+                            hit.map(|n| n.ensure_element_ref(&mut next_id))
+                        })
+                        .flatten();
+                    self.next_created_id = next_id;
+                    return Some(found.map_or(JsValue::Null, JsValue::ElementRef));
+                }
+                "querySelectorAll" | "getElementsByTagName" => {
+                    let by_tag = member == "getElementsByTagName";
+                    *pos += 3;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let raw = args.first().map_or_else(String::new, JsValue::to_js_string);
+                    let mut next_id = self.next_created_id;
+                    let refs = self
+                        .with_target_node_mut(dom, target_id, |root| {
+                            let mut out = Vec::new();
+                            if by_tag {
+                                collect_tag_descendant_refs(root, &raw, &mut next_id, &mut out);
+                            } else {
+                                root.collect_selector_refs(&raw, &mut next_id, &mut out);
+                            }
+                            out
+                        })
+                        .unwrap_or_default();
+                    self.next_created_id = next_id;
+                    return Some(JsValue::Array(
+                        refs.into_iter().map(JsValue::ElementRef).collect(),
+                    ));
                 }
                 _ => return None,
             }
@@ -7222,6 +8104,46 @@ impl JsRuntime {
                 }
                 Some(JsValue::Undefined)
             }
+            "crypto"
+                if matches!(tokens.get(*pos + 1), Some(Token::Dot))
+                    && let Some(Token::Ident(m)) = tokens.get(*pos + 2).cloned()
+                    && matches!(tokens.get(*pos + 3), Some(Token::LParen)) =>
+            {
+                if m == "randomUUID" {
+                    *pos += 4;
+                    let _ = self.parse_call_args(tokens, pos, dom, steps);
+                    return Some(JsValue::Str(generate_uuid_v4()));
+                }
+                if m == "getRandomValues" {
+                    let var_name = if let (Some(Token::Ident(vn)), Some(Token::RParen)) =
+                        (tokens.get(*pos + 4), tokens.get(*pos + 5))
+                    {
+                        Some(vn.clone())
+                    } else {
+                        None
+                    };
+                    *pos += 4;
+                    let args = self.parse_call_args(tokens, pos, dom, steps);
+                    let len = match args.first() {
+                        Some(JsValue::Array(items)) => items.len().min(65536),
+                        Some(JsValue::Number(n)) => (n.max(0.0) as usize).min(65536),
+                        _ => 0,
+                    };
+                    let mut bytes = vec![0u8; len];
+                    fill_crypto_random_bytes(&mut bytes);
+                    let out = JsValue::Array(
+                        bytes
+                            .into_iter()
+                            .map(|b| JsValue::Number(f64::from(b)))
+                            .collect(),
+                    );
+                    if let Some(vn) = var_name {
+                        self.assign_var(vn, out.clone());
+                    }
+                    return Some(out);
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -7665,6 +8587,206 @@ fn split_switch_clauses(tokens: &[Token]) -> Vec<(Option<Vec<Token>>, Vec<Token>
         clauses.push((lbl, current_body));
     }
     clauses
+}
+
+/// RIFF/WAVE ses verisinden toplam süreyi milisaniye cinsinden saf Rust ile ayrıştırır.
+pub fn parse_wav_duration_ms(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut byte_rate: Option<u32> = None;
+    let mut data_size: Option<u64> = None;
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let sz = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let payload_start = pos + 8;
+        let payload_end = payload_start.saturating_add(sz).min(bytes.len());
+        if id == b"fmt " && payload_end >= payload_start + 12 {
+            byte_rate = u32::from_le_bytes(
+                bytes[payload_start + 8..payload_start + 12]
+                    .try_into()
+                    .ok()?,
+            )
+            .into();
+        } else if id == b"data" {
+            data_size = Some(sz as u64);
+        }
+        let step = sz.saturating_add(sz & 1);
+        pos = payload_start.saturating_add(step);
+    }
+    let br = byte_rate.filter(|&v| v > 0)?;
+    let ds = data_size?;
+    let ms = ds.saturating_mul(1000) / u64::from(br);
+    Some(ms.min(u64::from(u32::MAX)) as u32)
+}
+
+fn resolve_node_media_or_src(node: &DomNode) -> String {
+    if let Some(src) = node.get_attribute("src").filter(|v| !v.trim().is_empty()) {
+        return src.trim().to_string();
+    }
+    for ch in &node.children {
+        if let NodeType::Element(ct) = &ch.node_type
+            && ct.eq_ignore_ascii_case("source")
+            && let Some(src) = ch.get_attribute("src").filter(|v| !v.trim().is_empty())
+        {
+            return src.trim().to_string();
+        }
+    }
+    String::new()
+}
+
+fn advance_playing_media_tree(
+    dom: &mut DomNode,
+    elapsed_ms: u64,
+    next_created_id: &mut usize,
+) -> (bool, bool, Vec<(String, &'static str)>) {
+    fn walk(
+        n: &mut DomNode,
+        elapsed_ms: u64,
+        next_created_id: &mut usize,
+        changed: &mut bool,
+        still_playing: &mut bool,
+        evs: &mut Vec<(String, &'static str)>,
+    ) {
+        if let NodeType::Element(tag) = &n.node_type
+            && (tag.eq_ignore_ascii_case("audio") || tag.eq_ignore_ascii_case("video"))
+            && n.get_attribute("data-anka-media-playing") == Some("1")
+        {
+            let cur = n
+                .get_attribute("data-anka-media-cur")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let dur = n
+                .get_attribute("data-anka-media-dur")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let next_cur = cur.saturating_add(elapsed_ms.max(1));
+            *changed = true;
+            let did = if let Some(id) = n.get_attribute("id").filter(|v| !v.trim().is_empty()) {
+                id.to_string()
+            } else if let Some(r) = n.get_attribute("data-anka-ref") {
+                format!("created:{r}")
+            } else {
+                *next_created_id += 1;
+                let fresh = format!("media_{}", *next_created_id);
+                n.set_attribute("data-anka-ref", &fresh);
+                format!("created:{fresh}")
+            };
+            if dur > 0 && next_cur >= dur {
+                if n.get_attribute("loop").is_some() {
+                    n.set_attribute("data-anka-media-cur", &(next_cur % dur).to_string());
+                    *still_playing = true;
+                    evs.push((did, "timeupdate"));
+                } else {
+                    n.set_attribute("data-anka-media-cur", &dur.to_string());
+                    n.set_attribute("data-anka-media-playing", "0");
+                    evs.push((did.clone(), "timeupdate"));
+                    evs.push((did, "ended"));
+                }
+            } else {
+                n.set_attribute("data-anka-media-cur", &next_cur.to_string());
+                *still_playing = true;
+                evs.push((did, "timeupdate"));
+            }
+        }
+        for ch in &mut n.children {
+            walk(ch, elapsed_ms, next_created_id, changed, still_playing, evs);
+        }
+    }
+    let mut changed = false;
+    let mut still_playing = false;
+    let mut evs = Vec::new();
+    walk(
+        dom,
+        elapsed_ms,
+        next_created_id,
+        &mut changed,
+        &mut still_playing,
+        &mut evs,
+    );
+    (changed, still_playing, evs)
+}
+
+fn find_tag_descendant_mut<'a>(node: &'a mut DomNode, want_tag: &str) -> Option<&'a mut DomNode> {
+    if let NodeType::Element(tag) = &node.node_type
+        && tag.eq_ignore_ascii_case(want_tag)
+    {
+        return Some(node);
+    }
+    for ch in &mut node.children {
+        if let Some(found) = find_tag_descendant_mut(ch, want_tag) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn collect_tag_descendant_refs(
+    node: &mut DomNode,
+    want_tag: &str,
+    counter: &mut usize,
+    out: &mut Vec<String>,
+) {
+    let any = want_tag.trim() == "*";
+    for ch in &mut node.children {
+        if let NodeType::Element(tag) = &ch.node_type {
+            if any || tag.eq_ignore_ascii_case(want_tag) {
+                out.push(ch.ensure_element_ref(counter));
+            }
+            collect_tag_descendant_refs(ch, want_tag, counter, out);
+        }
+    }
+}
+
+fn url_origin_str(raw: &str) -> String {
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        let host_port = rest.split('/').next().unwrap_or("");
+        if !host_port.is_empty() {
+            return format!("{scheme}://{host_port}");
+        }
+    }
+    String::new()
+}
+
+fn fill_crypto_random_bytes(out: &mut [u8]) {
+    use std::io::Read;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    if out.is_empty() {
+        return;
+    }
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(out).is_ok()
+    {
+        return;
+    }
+    static ENTROPY_SEQ: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos() as u64);
+    let mut state = nanos ^ ENTROPY_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    for chunk in out.chunks_mut(8) {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let bytes = z.to_le_bytes();
+        for (dst, src) in chunk.iter_mut().zip(bytes.iter()) {
+            *dst = *src;
+        }
+    }
+}
+
+fn generate_uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    fill_crypto_random_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
 }
 
 /// `ElementRef` anahtarına göre (`qs:...` ise seçiciyle, değilse `id` ile) DOM düğümünü bulur.
@@ -12837,5 +13959,197 @@ mod tests {
         let (cw2, ch2, rgba2) = snaps2.values().next().unwrap();
         assert_eq!((*cw2, *ch2), (64, 80));
         assert!(rgba2.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_v070_canvas_ellipse_drawimage_ve_media_api() {
+        // 1) WAV süre ayrıştırıcı (byte_rate = 16000 B/s, data = 8000 B => 500 ms)
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + 8000).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&8000u32.to_le_bytes()); // sample rate
+        wav.extend_from_slice(&16000u32.to_le_bytes()); // byte rate
+        wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+        wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        assert_eq!(parse_wav_duration_ms(&wav), Some(500));
+
+        // 2) Canvas 2D: globalAlpha + ellipse + drawImage(canvas & img) + <audio> JS API
+        let mut dom = parse_html(
+            r##"
+            <html><body>
+                <canvas id="kaynak" width="20" height="20"></canvas>
+                <canvas id="hedef" width="80" height="80"></canvas>
+                <img id="simge" src="http://anka.local/ikon.png" width="4" height="4">
+                <audio id="ses" src="http://anka.local/bip.wav" data-anka-media-dur="500"></audio>
+                <div id="rapor"></div>
+            </body></html>
+            "##,
+        );
+        let mut js = JsRuntime::new();
+        // 4x4 yeşil simge pikseli kaydet:
+        let green_img = [16u8, 185, 129, 255].repeat(16);
+        js.register_image_pixels("http://anka.local/ikon.png", 4, 4, green_img);
+
+        js.eval(
+            r##"
+            const s = document.getElementById("kaynak");
+            const sctx = s.getContext("2d");
+            sctx.fillStyle = "#2563eb";
+            sctx.fillRect(0, 0, 20, 20);
+
+            const d = document.getElementById("hedef");
+            const dctx = d.getContext("2d");
+            dctx.globalAlpha = 0.5;
+            dctx.drawImage(s, 0, 0, 10, 10, 4, 4, 16, 16);
+            dctx.drawImage(document.getElementById("simge"), 30, 4, 8, 8);
+            dctx.globalAlpha = 1.0;
+            dctx.beginPath();
+            dctx.fillStyle = "#dc2626";
+            dctx.ellipse(55, 55, 16, 8, 0.25, 0, 6.283, false);
+            dctx.fill();
+
+            const a = document.getElementById("ses");
+            const evs = [];
+            a.addEventListener("play", function() { evs.push("play"); });
+            a.addEventListener("timeupdate", function() { evs.push("t=" + Math.round(a.currentTime * 1000)); });
+            a.addEventListener("ended", function() { evs.push("ended"); });
+            a.volume = 0.4;
+            a.muted = true;
+            a.play();
+            document.getElementById("rapor").innerText = a.paused + "|" + a.muted + "|" + a.duration + "|" + a.volume + "|" + document.getElementById("simge").width;
+            "##,
+            &mut dom,
+        );
+
+        assert_eq!(
+            dom.find_by_id_mut("rapor").unwrap().get_text(),
+            "false|true|0.5|0.4|4"
+        );
+        assert!(js.has_pending_async());
+
+        // Hedef tuval piksellerini doğrula:
+        let hedef_cid = dom
+            .find_by_id_mut("hedef")
+            .unwrap()
+            .get_attribute("data-anka-canvas")
+            .unwrap()
+            .to_string();
+        let (hw, _, rgba) = js.get_canvas_bitmap(&hedef_cid).unwrap();
+        // (10, 10) globalAlpha = 0.5 ile drawImage(kaynak): alfa ~128 ve mavi kanal baskın
+        let px_draw = ((10 * hw + 10) * 4) as usize;
+        assert!(rgba[px_draw + 3] > 100 && rgba[px_draw + 3] < 160);
+        assert!(rgba[px_draw + 2] > rgba[px_draw]);
+        // (34, 8) img'den drawImage: yeşil kanal baskın
+        let px_img = ((8 * hw + 34) * 4) as usize;
+        assert!(rgba[px_img + 1] > rgba[px_img] && rgba[px_img + 3] > 100);
+        // (55, 55) ellipse içi: kırmızı kanal baskın ve opak
+        let px_el = ((55 * hw + 55) * 4) as usize;
+        assert!(rgba[px_el] > 180 && rgba[px_el + 3] == 255);
+
+        // Zamanlayıcı ilerlet -> timeupdate & ended
+        js.tick_timers(&mut dom, 300);
+        js.tick_timers(&mut dom, 250);
+        js.eval(
+            r#"document.getElementById("rapor").innerText = document.getElementById("ses").ended + "|" + document.getElementById("ses").paused + "|" + evs.join(",");"#,
+            &mut dom,
+        );
+        let r2 = dom.find_by_id_mut("rapor").unwrap().get_text();
+        assert!(r2.starts_with("true|true|"), "rapor: {r2}");
+        assert!(r2.contains("ended"), "rapor: {r2}");
+
+        // Arayüz kontrol çubuğu toggle testi:
+        let media_ref = dom
+            .find_by_id_mut("ses")
+            .unwrap()
+            .get_attribute("id")
+            .unwrap()
+            .to_string();
+        assert!(js.toggle_media_play(&mut dom, &media_ref));
+        assert!(!js.toggle_media_mute(&mut dom, &media_ref));
+    }
+
+    #[test]
+    fn test_v070_domparser_textcodec_crypto_ve_broadcast_channel() {
+        let mut dom = parse_html(r##"<html><body><div id="out"></div></body></html>"##);
+        let mut js = JsRuntime::new();
+        js.page_url = "http://anka.local/sekme-a".to_string();
+
+        js.eval(
+            r##"
+            // 1) DOMParser
+            const parser = new DOMParser();
+            const doc = parser.parseFromString("<section><h2 id='baslik'>Anka Veri</h2><p class='ozet'>Saf Rust</p></section>", "text/html");
+            const baslik = doc.getElementById("baslik").innerText;
+            const ozet = doc.querySelector(".ozet").innerText;
+            const toplamP = doc.getElementsByTagName("p").length;
+
+            // 2) TextEncoder / TextDecoder (Türkçe UTF-8 gidiş-dönüş)
+            const enc = new TextEncoder();
+            const bytes = enc.encode("Şişli Güneş");
+            const dec = new TextDecoder("utf-8");
+            const geri = dec.decode(bytes);
+
+            // 3) crypto.getRandomValues & crypto.randomUUID
+            const nonce = new Uint8Array(16);
+            crypto.getRandomValues(nonce);
+            const uuid = crypto.randomUUID();
+            const uuidValid = uuid.length === 36 && uuid.split("-").length === 5;
+
+            // 4) BroadcastChannel aynı sekme + bekleyen sekmeler arası yayın
+            const bc1 = new BroadcastChannel("anka_senkron");
+            const bc2 = new BroadcastChannel("anka_senkron");
+            const alinan = [];
+            bc2.onmessage = function(ev) {
+                alinan.push("on:" + ev.data.konu);
+            };
+            bc2.addEventListener("message", function(ev) {
+                alinan.push("ev:" + ev.data.sayi);
+            });
+            bc1.postMessage({ konu: "guncelle", sayi: 7 });
+
+            document.getElementById("out").innerText =
+                baslik + "|" + ozet + "|" + toplamP + "|" + geri + "|" + bytes.length + "|" + nonce.length + "|" + uuidValid + "|" + bc1.name + "|" + alinan.join(",");
+            "##,
+            &mut dom,
+        );
+
+        let txt = dom.find_by_id_mut("out").unwrap().get_text();
+        assert!(txt.starts_with("Anka Veri|Saf Rust|1|Şişli Güneş|"), "txt: {txt}");
+        assert!(txt.contains("|16|true|anka_senkron|on:guncelle,ev:7"), "txt: {txt}");
+
+        // Çıkış kuyruğu başka bir sekmenin JsRuntime'ına teslim edilebilmeli:
+        let queued = js.drain_outgoing_broadcasts();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].0, "anka_senkron");
+
+        let mut dom_b = parse_html(r##"<html><body><div id="b_out"></div></body></html>"##);
+        let mut js_b = JsRuntime::new();
+        js_b.page_url = "http://anka.local/sekme-b".to_string();
+        js_b.eval(
+            r##"
+            const rx = new BroadcastChannel("anka_senkron");
+            rx.onmessage = function(ev) {
+                document.getElementById("b_out").innerText = ev.data.konu + "#" + ev.data.sayi + "@" + ev.origin;
+            };
+            "##,
+            &mut dom_b,
+        );
+        let delivered = js_b.deliver_broadcast(
+            &queued[0].0,
+            &queued[0].1,
+            "http://anka.local",
+            &mut dom_b,
+        );
+        assert_eq!(delivered, 1);
+        assert_eq!(
+            dom_b.find_by_id_mut("b_out").unwrap().get_text(),
+            "guncelle#7@http://anka.local"
+        );
     }
 }

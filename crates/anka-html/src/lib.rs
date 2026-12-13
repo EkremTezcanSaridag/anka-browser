@@ -212,107 +212,137 @@ impl DomNode {
         None
     }
 
-    /// Tek bir DOM öğesinin bileşik seçici (`tag#id.c1.c2[attr="val"]`) ile eşleşip eşleşmediğini kontrol eder.
-    fn matches_simple_selector(&self, sel: &str) -> bool {
+    fn matches_simple_selector_with_ancestors(&self, sel: &str, ancestors: &[&DomNode]) -> bool {
         let NodeType::Element(tag_name) = &self.node_type else {
             return false;
         };
-        let mut s = sel.trim();
-        if s.is_empty() {
+        let (base_raw, pseudos) = split_html_top_level_pseudos(sel.trim());
+        let mut s = base_raw.trim();
+        if s.is_empty() && pseudos.is_empty() {
             return false;
         }
-        if s == "*" {
-            return true;
-        }
-
-        let mut i = 0usize;
-        let bytes = s.as_bytes();
-        // Başta etiket adı varsa (`tag#...`, `tag.cls`, `tag[...]`, veya sadece `tag`) oku:
-        if !matches!(bytes[0], b'#' | b'.' | b'[') {
-            while i < bytes.len() && !matches!(bytes[i], b'#' | b'.' | b'[') {
-                i += 1;
-            }
-            let expected_tag = &s[..i];
-            if expected_tag != "*" && !tag_name.eq_ignore_ascii_case(expected_tag) {
-                return false;
-            }
-            s = &s[i..];
-        }
-
-        let chars: Vec<char> = s.chars().collect();
-        let mut pos = 0usize;
-        while pos < chars.len() {
-            match chars[pos] {
-                '#' => {
-                    pos += 1;
-                    let start = pos;
-                    while pos < chars.len() && !matches!(chars[pos], '#' | '.' | '[') {
-                        pos += 1;
-                    }
-                    let tid: String = chars[start..pos].iter().collect();
-                    if tid.is_empty()
-                        || !self.get_attribute("id").is_some_and(|v| v.trim() == tid)
-                    {
-                        return false;
-                    }
+        if !s.is_empty() && s != "*" {
+            let mut i = 0usize;
+            let bytes = s.as_bytes();
+            // Başta etiket adı varsa (`tag#...`, `tag.cls`, `tag[...]`, veya sadece `tag`) oku:
+            if !matches!(bytes[0], b'#' | b'.' | b'[') {
+                while i < bytes.len() && !matches!(bytes[i], b'#' | b'.' | b'[') {
+                    i += 1;
                 }
-                '.' => {
-                    pos += 1;
-                    let start = pos;
-                    while pos < chars.len() && !matches!(chars[pos], '#' | '.' | '[') {
-                        pos += 1;
-                    }
-                    let tcls: String = chars[start..pos].iter().collect();
-                    if tcls.is_empty()
-                        || !self
-                            .get_attribute("class")
-                            .is_some_and(|c| c.split_whitespace().any(|w| w == tcls))
-                    {
-                        return false;
-                    }
+                let expected_tag = &s[..i];
+                if expected_tag != "*" && !tag_name.eq_ignore_ascii_case(expected_tag) {
+                    return false;
                 }
-                '[' => {
-                    pos += 1;
-                    let start = pos;
-                    let mut in_quote = None;
-                    while pos < chars.len() {
-                        let ch = chars[pos];
-                        if let Some(q) = in_quote {
-                            if ch == q {
-                                in_quote = None;
-                            }
-                            pos += 1;
-                        } else if ch == '"' || ch == '\'' {
-                            in_quote = Some(ch);
-                            pos += 1;
-                        } else if ch == ']' {
-                            break;
-                        } else {
+                s = &s[i..];
+            }
+
+            let chars: Vec<char> = s.chars().collect();
+            let mut pos = 0usize;
+            while pos < chars.len() {
+                match chars[pos] {
+                    '#' => {
+                        pos += 1;
+                        let start = pos;
+                        while pos < chars.len() && !matches!(chars[pos], '#' | '.' | '[') {
                             pos += 1;
                         }
-                    }
-                    let inner: String = chars[start..pos].iter().collect();
-                    if pos < chars.len() && chars[pos] == ']' {
-                        pos += 1;
-                    }
-                    let inner = inner.trim();
-                    if let Some((attr_k, raw_v)) = inner.split_once('=') {
-                        let key = attr_k.trim();
-                        let val = raw_v
-                            .trim()
-                            .trim_matches('"')
-                            .trim_matches('\'');
-                        if !self.get_attribute(key).is_some_and(|v| v == val) {
+                        let tid: String = chars[start..pos].iter().collect();
+                        if tid.is_empty()
+                            || !self.get_attribute("id").is_some_and(|v| v.trim() == tid)
+                        {
                             return false;
                         }
-                    } else if self.get_attribute(inner).is_none() {
-                        return false;
                     }
+                    '.' => {
+                        pos += 1;
+                        let start = pos;
+                        while pos < chars.len() && !matches!(chars[pos], '#' | '.' | '[') {
+                            pos += 1;
+                        }
+                        let tcls: String = chars[start..pos].iter().collect();
+                        if tcls.is_empty()
+                            || !self
+                                .get_attribute("class")
+                                .is_some_and(|c| c.split_whitespace().any(|w| w == tcls))
+                        {
+                            return false;
+                        }
+                    }
+                    '[' => {
+                        pos += 1;
+                        let start = pos;
+                        let mut in_quote = None;
+                        while pos < chars.len() {
+                            let ch = chars[pos];
+                            if let Some(q) = in_quote {
+                                if ch == q {
+                                    in_quote = None;
+                                }
+                                pos += 1;
+                            } else if ch == '"' || ch == '\'' {
+                                in_quote = Some(ch);
+                                pos += 1;
+                            } else if ch == ']' {
+                                break;
+                            } else {
+                                pos += 1;
+                            }
+                        }
+                        let inner: String = chars[start..pos].iter().collect();
+                        if pos < chars.len() && chars[pos] == ']' {
+                            pos += 1;
+                        }
+                        let inner = inner.trim();
+                        if let Some((attr_k, raw_v)) = inner.split_once('=') {
+                            let key = attr_k.trim();
+                            let val = raw_v
+                                .trim()
+                                .trim_matches('"')
+                                .trim_matches('\'');
+                            if !self.get_attribute(key).is_some_and(|v| v == val) {
+                                return false;
+                            }
+                        } else if self.get_attribute(inner).is_none() {
+                            return false;
+                        }
+                    }
+                    _ => return false,
                 }
-                _ => return false,
+            }
+        }
+
+        for pseudo in pseudos {
+            let p = pseudo.trim();
+            if let Some(inner) = p.strip_prefix("not(").and_then(|x| x.strip_suffix(')')) {
+                if split_selector_commas(inner)
+                    .into_iter()
+                    .any(|sub| self.matches_simple_selector_with_ancestors(&sub, ancestors))
+                {
+                    return false;
+                }
+            } else if let Some(inner) = p.strip_prefix("has(").and_then(|x| x.strip_suffix(')')) {
+                if !split_selector_commas(inner)
+                    .into_iter()
+                    .any(|sub| matches_has_relative_dom(self, ancestors, &sub))
+                {
+                    return false;
+                }
+            } else if p.eq_ignore_ascii_case("empty") {
+                if self.children.iter().any(|ch| match &ch.node_type {
+                    NodeType::Element(_) => true,
+                    NodeType::Text(t) => !t.is_empty(),
+                }) {
+                    return false;
+                }
+            } else if !p.is_empty() {
+                return false;
             }
         }
         true
+    }
+
+    fn matches_simple_selector(&self, sel: &str) -> bool {
+        self.matches_simple_selector_with_ancestors(sel, &[])
     }
 
     /// Tekil veya birleşik CSS seçicisinin (`a, b`, `.kapsayici > .ogre`, `.kutu span`)
@@ -1133,11 +1163,129 @@ fn descend_node_mut<'a>(mut cur: &'a mut DomNode, path: &[usize]) -> Option<&'a 
     Some(cur)
 }
 
+fn split_html_top_level_pseudos(s: &str) -> (&str, Vec<&str>) {
+    let mut pdepth = 0usize;
+    let mut bdepth = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut colons = Vec::new();
+    let mut prev_colon = false;
+    for (idx, ch) in s.char_indices() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            prev_colon = false;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            '(' => pdepth += 1,
+            ')' => pdepth = pdepth.saturating_sub(1),
+            '[' => bdepth += 1,
+            ']' => bdepth = bdepth.saturating_sub(1),
+            ':' if pdepth == 0 && bdepth == 0 => {
+                if !prev_colon {
+                    colons.push(idx);
+                }
+                prev_colon = true;
+                continue;
+            }
+            _ => {}
+        }
+        prev_colon = false;
+    }
+    if colons.is_empty() {
+        return (s, Vec::new());
+    }
+    let base = &s[..colons[0]];
+    let mut pseudos = Vec::with_capacity(colons.len());
+    for i in 0..colons.len() {
+        let start = colons[i] + 1;
+        let end = colons.get(i + 1).copied().unwrap_or(s.len());
+        let p = s[start..end].trim_start_matches(':');
+        if !p.is_empty() {
+            pseudos.push(p);
+        }
+    }
+    (base, pseudos)
+}
+
+fn matches_has_relative_dom(anchor: &DomNode, ancestors: &[&DomNode], raw_rel: &str) -> bool {
+    let rel = raw_rel.trim();
+    if rel.is_empty() {
+        return false;
+    }
+    let (direct_only, sub_sel) = if let Some(rest) = rel.strip_prefix('>') {
+        (true, rest.trim())
+    } else {
+        (false, rel)
+    };
+    if let Some(rest_sib) = rel.strip_prefix('+') {
+        let rest_sel = rest_sib.trim();
+        if let Some(parent) = ancestors.last() {
+            let elems: Vec<&DomNode> = parent
+                .children
+                .iter()
+                .filter(|c| matches!(c.node_type, NodeType::Element(_)))
+                .collect();
+            if let Some(pos) = elems.iter().position(|&e| std::ptr::eq(e, anchor))
+                && let Some(&next_el) = elems.get(pos + 1)
+            {
+                return matches_selector_chain(next_el, ancestors, rest_sel);
+            }
+        }
+        return false;
+    }
+    if let Some(rest_sib) = rel.strip_prefix('~') {
+        let rest_sel = rest_sib.trim();
+        if let Some(parent) = ancestors.last() {
+            let elems: Vec<&DomNode> = parent
+                .children
+                .iter()
+                .filter(|c| matches!(c.node_type, NodeType::Element(_)))
+                .collect();
+            if let Some(pos) = elems.iter().position(|&e| std::ptr::eq(e, anchor)) {
+                return elems[pos + 1..]
+                    .iter()
+                    .any(|&sib| matches_selector_chain(sib, ancestors, rest_sel));
+            }
+        }
+        return false;
+    }
+
+    fn walk_descendants<'a>(
+        cur: &'a DomNode,
+        sub_sel: &str,
+        direct_only: bool,
+        rel_ancs: &mut Vec<&'a DomNode>,
+    ) -> bool {
+        for ch in &cur.children {
+            if matches!(ch.node_type, NodeType::Element(_)) {
+                if matches_selector_chain(ch, rel_ancs, sub_sel) {
+                    return true;
+                }
+                if !direct_only {
+                    rel_ancs.push(ch);
+                    if walk_descendants(ch, sub_sel, false, rel_ancs) {
+                        return true;
+                    }
+                    rel_ancs.pop();
+                }
+            }
+        }
+        false
+    }
+
+    let mut rel_ancs = Vec::new();
+    walk_descendants(anchor, sub_sel, direct_only, &mut rel_ancs)
+}
+
 /// Virgülle ayrılmış üst düzey seçici parçalarını (`a, b`) tırnak/parantez içini koruyarak böler.
 fn split_selector_commas(selector: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut cur = String::new();
     let mut bracket = 0usize;
+    let mut paren = 0usize;
     let mut in_quote: Option<char> = None;
     for ch in selector.chars() {
         if let Some(q) = in_quote {
@@ -1154,7 +1302,13 @@ fn split_selector_commas(selector: &str) -> Vec<String> {
         } else if ch == ']' {
             bracket = bracket.saturating_sub(1);
             cur.push(ch);
-        } else if ch == ',' && bracket == 0 {
+        } else if ch == '(' {
+            paren += 1;
+            cur.push(ch);
+        } else if ch == ')' {
+            paren = paren.saturating_sub(1);
+            cur.push(ch);
+        } else if ch == ',' && bracket == 0 && paren == 0 {
             let t = cur.trim().to_string();
             if !t.is_empty() {
                 parts.push(t);
@@ -1192,6 +1346,7 @@ fn matches_selector_chain(node: &DomNode, ancestors: &[&DomNode], part: &str) ->
         }
         let start = i;
         let mut bracket = 0usize;
+        let mut paren = 0usize;
         let mut in_quote: Option<char> = None;
         while i < chars.len() {
             let ch = chars[i];
@@ -1209,7 +1364,13 @@ fn matches_selector_chain(node: &DomNode, ancestors: &[&DomNode], part: &str) ->
             } else if ch == ']' {
                 bracket = bracket.saturating_sub(1);
                 i += 1;
-            } else if bracket == 0 && (ch.is_whitespace() || ch == '>') {
+            } else if ch == '(' {
+                paren += 1;
+                i += 1;
+            } else if ch == ')' {
+                paren = paren.saturating_sub(1);
+                i += 1;
+            } else if bracket == 0 && paren == 0 && (ch.is_whitespace() || ch == '>') {
                 break;
             } else {
                 i += 1;
@@ -1225,7 +1386,7 @@ fn matches_selector_chain(node: &DomNode, ancestors: &[&DomNode], part: &str) ->
     let Some((_, last_sel)) = seq.last() else {
         return false;
     };
-    if !node.matches_simple_selector(last_sel) {
+    if !node.matches_simple_selector_with_ancestors(last_sel, ancestors) {
         return false;
     }
     let mut anc_idx = ancestors.len();
@@ -1237,14 +1398,17 @@ fn matches_selector_chain(node: &DomNode, ancestors: &[&DomNode], part: &str) ->
                 return false;
             }
             anc_idx -= 1;
-            if !ancestors[anc_idx].matches_simple_selector(wanted) {
+            if !ancestors[anc_idx].matches_simple_selector_with_ancestors(wanted, &ancestors[..anc_idx])
+            {
                 return false;
             }
         } else {
             let mut found = false;
             while anc_idx > 0 {
                 anc_idx -= 1;
-                if ancestors[anc_idx].matches_simple_selector(wanted) {
+                if ancestors[anc_idx]
+                    .matches_simple_selector_with_ancestors(wanted, &ancestors[..anc_idx])
+                {
                     found = true;
                     break;
                 }
@@ -1467,5 +1631,26 @@ mod tests {
             ]
         );
         assert_eq!(extract_scripts(&kok), vec!["let n = 1;".to_string()]);
+    }
+
+    #[test]
+    fn test_v070_has_ve_not_secicileri() {
+        let mut kok = parse_html(concat!(
+            "<div class=\"kart\" id=\"k1\"><span class=\"rozet\">Yeni</span><p>A</p></div>",
+            "<div class=\"kart\" id=\"k2\"><p>B</p></div>",
+            "<h2 id=\"b1\">Baslik</h2><p id=\"p1\">Sonraki</p>"
+        ));
+        let mut ctr = 0usize;
+        let mut has_rozet = Vec::new();
+        kok.collect_selector_refs(".kart:has(> .rozet)", &mut ctr, &mut has_rozet);
+        assert_eq!(has_rozet, vec!["k1".to_string()]);
+
+        let mut no_rozet = Vec::new();
+        kok.collect_selector_refs(".kart:not(:has(.rozet))", &mut ctr, &mut no_rozet);
+        assert_eq!(no_rozet, vec!["k2".to_string()]);
+
+        let mut has_sib = Vec::new();
+        kok.collect_selector_refs("h2:has(+ p)", &mut ctr, &mut has_sib);
+        assert_eq!(has_sib, vec!["b1".to_string()]);
     }
 }

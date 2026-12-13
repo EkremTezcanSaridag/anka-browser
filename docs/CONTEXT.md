@@ -1,6 +1,10 @@
 # Anka Browser — Hızlı Devam Bağlamı (AI Context)
 
-## Mevcut Sürüm: **`v0.6.0`**
+## Mevcut Sürüm: **`v0.7.0`**
+- **Paket 2 (`v0.7.0`, `feat/v0.7.0`):**
+  - **`anka-net`:** Kalıcı HTTP/2 bağlantı havuzu (`H2Session`), `GOAWAY`/`RST_STREAM` yönetimi, RFC 7692 WebSocket `permessage-deflate`, arka plan DNS ön-çözümleme (`prefetch_dns_hosts`), bant genişliği sınırlama (`set_download_throttle_kbps`) ve ağ telemetrisi (`network_telemetry`).
+  - **`anka-css`, `anka-html`, `anka-layout`:** `@keyframes` + `transition` (`parse_stylesheet`, `apply_keyframes_at_time`), `:has(...)`, `::selection`, `rowspan` + `colspan` 2D tablo yerleşimi, Grid/subgrid `box-sizing: border-box` düzeltmeleri ve `<audio controls>` / `<video controls>` kutuları.
+  - **`anka-paint`, `anka-js`, `anka-browser`:** `<canvas>` `globalAlpha` + `ellipse` + `drawImage` (3/5/9 argüman), çok duraklı `linear-gradient(...)` (`bg_gradient_stops`), `HTMLMediaElement` API + saf Rust RIFF/WAVE süre ayrıştırıcı (`parse_wav_duration_ms`), `DOMParser`, `TextEncoder`/`TextDecoder`, `crypto.getRandomValues`/`randomUUID`, sekmeler arası `BroadcastChannel` (IPC + gizli sekme izolasyonu), yerel HTML ters indeks arama (`search_index.rs` + `http://anka.local/ara`), GTK3 Cairo / Win32 GDI medya/gradyan/selection çizimi ve `/hosgeldiniz` `v0.7.0` vitrini.
 - **Kural:** Sıfır üçüncü parti Rust crate (`Cargo.toml` dependencies boş). Linux'ta GTK3/Cairo/Pango/OpenSSL/gdk-pixbuf/libbrotlidec yalnızca `dlopen`/`dlsym`; `-dev` paketi gerekmez (`tests/gtk_smoke.sh` sadece X11/GTK3 runtime kontrolü yapar).
 - **Tamamlanan çekirdek yetenekler (`198` çalışma alanı testi — `0` hata):**
   - **`anka-url` (`5` test):** HTTP/HTTPS/file ayrıştırma, varsayılan port, `#fragment` & `?query` dahil tam göreceli `Url::resolve`.

@@ -285,18 +285,7 @@ impl CanvasSurface {
         });
     }
 
-    pub fn arc(
-        &mut self,
-        cx: f64,
-        cy: f64,
-        r: f64,
-        start_angle: f64,
-        end_angle: f64,
-        ccw: bool,
-    ) {
-        if r < 0.0 {
-            return;
-        }
+    fn normalize_arc_sweep(start_angle: f64, end_angle: f64, ccw: bool) -> f64 {
         let tau = std::f64::consts::PI * 2.0;
         let mut sweep = end_angle - start_angle;
         if ccw {
@@ -316,6 +305,22 @@ impl CanvasSurface {
         } else if sweep > tau {
             sweep = tau;
         }
+        sweep
+    }
+
+    pub fn arc(
+        &mut self,
+        cx: f64,
+        cy: f64,
+        r: f64,
+        start_angle: f64,
+        end_angle: f64,
+        ccw: bool,
+    ) {
+        if r < 0.0 {
+            return;
+        }
+        let sweep = Self::normalize_arc_sweep(start_angle, end_angle, ccw);
         let steps = ((sweep.abs() * r.max(8.0) / 2.5).ceil() as usize).clamp(16, 128);
         let first = self.transform_pt(cx + r * start_angle.cos(), cy + r * start_angle.sin());
         if let Some(sp) = self.subpaths.last_mut() {
@@ -333,6 +338,142 @@ impl CanvasSurface {
                 sp.points.push(p);
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ellipse(
+        &mut self,
+        cx: f64,
+        cy: f64,
+        rx: f64,
+        ry: f64,
+        rotation: f64,
+        start_angle: f64,
+        end_angle: f64,
+        ccw: bool,
+    ) {
+        if rx < 0.0 || ry < 0.0 {
+            return;
+        }
+        let sweep = Self::normalize_arc_sweep(start_angle, end_angle, ccw);
+        let r_max = rx.max(ry).max(8.0);
+        let steps = ((sweep.abs() * r_max / 2.5).ceil() as usize).clamp(16, 128);
+        let (sr, cr) = rotation.sin_cos();
+        let ellipse_pt = |a: f64| -> (f64, f64) {
+            let (sa, ca) = a.sin_cos();
+            let lx = rx * ca;
+            let ly = ry * sa;
+            (cx + lx * cr - ly * sr, cy + lx * sr + ly * cr)
+        };
+        let (fx, fy) = ellipse_pt(start_angle);
+        let first = self.transform_pt(fx, fy);
+        if let Some(sp) = self.subpaths.last_mut() {
+            sp.points.push(first);
+        } else {
+            self.subpaths.push(Subpath {
+                points: vec![first],
+                closed: false,
+            });
+        }
+        for i in 1..=steps {
+            let a = start_angle + sweep * (i as f64 / steps as f64);
+            let (px, py) = ellipse_pt(a);
+            let p = self.transform_pt(px, py);
+            if let Some(sp) = self.subpaths.last_mut() {
+                sp.points.push(p);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rgba_image(
+        &mut self,
+        src_w: u32,
+        src_h: u32,
+        src_rgba: &[u8],
+        sx: f64,
+        sy: f64,
+        sw: f64,
+        sh: f64,
+        dx: f64,
+        dy: f64,
+        dw: f64,
+        dh: f64,
+    ) {
+        if src_w == 0
+            || src_h == 0
+            || src_rgba.len() < (src_w as usize) * (src_h as usize) * 4
+            || dw.abs() <= 1e-6
+            || dh.abs() <= 1e-6
+            || sw.abs() <= 1e-6
+            || sh.abs() <= 1e-6
+        {
+            return;
+        }
+        let [a, b, c, d, e, f] = self.state.transform;
+        let det = a * d - b * c;
+        if det.abs() <= 1e-9 {
+            return;
+        }
+        let corners = [
+            self.transform_pt(dx, dy),
+            self.transform_pt(dx + dw, dy),
+            self.transform_pt(dx + dw, dy + dh),
+            self.transform_pt(dx, dy + dh),
+        ];
+        let min_x = corners
+            .iter()
+            .map(|p| p.0.floor() as i32)
+            .min()
+            .unwrap_or(0)
+            .max(0);
+        let max_x = corners
+            .iter()
+            .map(|p| p.0.ceil() as i32)
+            .max()
+            .unwrap_or(0)
+            .min(self.width as i32 - 1);
+        let min_y = corners
+            .iter()
+            .map(|p| p.1.floor() as i32)
+            .min()
+            .unwrap_or(0)
+            .max(0);
+        let max_y = corners
+            .iter()
+            .map(|p| p.1.ceil() as i32)
+            .max()
+            .unwrap_or(0)
+            .min(self.height as i32 - 1);
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+
+        for py in min_y..=max_y {
+            let py_c = py as f64 + 0.5;
+            for px in min_x..=max_x {
+                let px_c = px as f64 + 0.5;
+                let tx = px_c - e;
+                let ty = py_c - f;
+                let lx = (d * tx - c * ty) / det;
+                let ly = (a * ty - b * tx) / det;
+                let u = (lx - dx) / dw;
+                let v = (ly - dy) / dh;
+                if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
+                    let ix = (sx + u * sw).floor().clamp(0.0, (src_w - 1) as f64) as usize;
+                    let iy = (sy + v * sh).floor().clamp(0.0, (src_h - 1) as f64) as usize;
+                    let idx = (iy * (src_w as usize) + ix) * 4;
+                    let col = CanvasRgba::new(
+                        src_rgba[idx],
+                        src_rgba[idx + 1],
+                        src_rgba[idx + 2],
+                        src_rgba[idx + 3],
+                    );
+                    self.blend_pixel(px, py, col, 1.0);
+                }
+            }
+        }
+        self.revision += 1;
     }
 
     pub fn quadratic_curve_to(&mut self, cpx: f64, cpy: f64, x: f64, y: f64) {

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -461,7 +461,7 @@ pub(crate) fn build_http_request_with_conn(
         None => url.path.clone(),
     };
     let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.6.0 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AnkaBrowser/0.7.0 (TelekEngine)\r\nAccept: text/html,application/xhtml+xml,text/css,image/*,*/*\r\n",
         method, request_path, url.host
     );
     if accept_gzip {
@@ -532,6 +532,140 @@ type HttpPoolMap = HashMap<(String, u16), Vec<(Instant, TcpStream)>>;
 static DNS_CACHE: OnceLock<Mutex<DnsCacheMap>> = OnceLock::new();
 static HTTP_POOL: OnceLock<Mutex<HttpPoolMap>> = OnceLock::new();
 
+static DOWNLOAD_THROTTLE_KBPS: AtomicU32 = AtomicU32::new(0);
+static TEL_DNS_HITS: AtomicU64 = AtomicU64::new(0);
+static TEL_DNS_MISSES: AtomicU64 = AtomicU64::new(0);
+static TEL_DNS_PREFETCHED: AtomicU64 = AtomicU64::new(0);
+static TEL_H2_POOL_HITS: AtomicU64 = AtomicU64::new(0);
+static TEL_H2_GOAWAYS: AtomicU64 = AtomicU64::new(0);
+static TEL_H2_RST_STREAMS: AtomicU64 = AtomicU64::new(0);
+static TEL_WS_DEFLATE_CONNS: AtomicU64 = AtomicU64::new(0);
+static TEL_BYTES_RECEIVED: AtomicU64 = AtomicU64::new(0);
+
+/// Ağ katmanı canlı telemetri sayaçları (HTTP/2 havuzu, DNS önbelleği, WebSocket sıkıştırma).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetworkTelemetry {
+    pub dns_cache_hits: u64,
+    pub dns_cache_misses: u64,
+    pub dns_prefetched: u64,
+    pub h2_pool_hits: u64,
+    pub h2_goaways: u64,
+    pub h2_rst_streams: u64,
+    pub ws_deflate_connections: u64,
+    pub bytes_received: u64,
+    pub throttle_kbps: u32,
+}
+
+pub fn network_telemetry() -> NetworkTelemetry {
+    NetworkTelemetry {
+        dns_cache_hits: TEL_DNS_HITS.load(Ordering::Relaxed),
+        dns_cache_misses: TEL_DNS_MISSES.load(Ordering::Relaxed),
+        dns_prefetched: TEL_DNS_PREFETCHED.load(Ordering::Relaxed),
+        h2_pool_hits: TEL_H2_POOL_HITS.load(Ordering::Relaxed),
+        h2_goaways: TEL_H2_GOAWAYS.load(Ordering::Relaxed),
+        h2_rst_streams: TEL_H2_RST_STREAMS.load(Ordering::Relaxed),
+        ws_deflate_connections: TEL_WS_DEFLATE_CONNS.load(Ordering::Relaxed),
+        bytes_received: TEL_BYTES_RECEIVED.load(Ordering::Relaxed),
+        throttle_kbps: DOWNLOAD_THROTTLE_KBPS.load(Ordering::Relaxed),
+    }
+}
+
+/// İndirme / akış hız sınırını KB/sn olarak ayarlar (`0` = sınırsız).
+pub fn set_download_throttle_kbps(kbps: u32) {
+    DOWNLOAD_THROTTLE_KBPS.store(kbps, Ordering::Relaxed);
+}
+
+pub fn download_throttle_kbps() -> u32 {
+    DOWNLOAD_THROTTLE_KBPS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn record_bytes_and_throttle(bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    TEL_BYTES_RECEIVED.fetch_add(bytes as u64, Ordering::Relaxed);
+    let kbps = DOWNLOAD_THROTTLE_KBPS.load(Ordering::Relaxed);
+    if kbps > 0 {
+        let bytes_per_sec = (kbps as u64).saturating_mul(1024).max(1024);
+        let delay_ms = ((bytes as u64) * 1000 / bytes_per_sec).clamp(1, 250);
+        std::thread::sleep(Duration::from_millis(delay_ms));
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn record_h2_pool_hit() {
+    TEL_H2_POOL_HITS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_h2_goaway() {
+    TEL_H2_GOAWAYS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_h2_rst_stream() {
+    TEL_H2_RST_STREAMS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_ws_deflate_connection() {
+    TEL_WS_DEFLATE_CONNS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn is_dns_cached_fresh(host: &str, port: u16) -> bool {
+    let cache = DNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((ts, _)) = guard.get(&(host.to_string(), port))
+    {
+        return ts.elapsed() <= DNS_TTL;
+    }
+    false
+}
+
+/// Sayfadaki `<link rel="dns-prefetch">`, `preconnect` ve bağlantılar için
+/// arka planda engellenmemiş host adlarını önceden çözer (`DNS_CACHE` ısıtması).
+pub fn prefetch_dns_hosts(hosts: Vec<String>, shield_enabled: bool) {
+    let mut targets: Vec<(String, u16)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in hosts {
+        let clean = raw.trim().trim_start_matches("//").to_ascii_lowercase();
+        let host_only = clean
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if host_only.is_empty()
+            || host_only == "anka.local"
+            || host_only == "localhost"
+            || !host_only.contains('.')
+        {
+            continue;
+        }
+        if shield_enabled
+            && let Ok(probe_u) = Url::parse(&format!("https://{host_only}/"))
+            && shield::is_blocked_url(&probe_u)
+        {
+            continue;
+        }
+        if seen.insert(host_only.to_string()) && !is_dns_cached_fresh(host_only, 443) {
+            targets.push((host_only.to_string(), 443));
+            if targets.len() >= 12 {
+                break;
+            }
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for (host, port) in targets {
+            if resolve_addrs_cached(&host, port, false).is_ok() {
+                TEL_DNS_PREFETCHED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
 fn resolve_addrs_cached(host: &str, port: u16, bypass_cache: bool) -> std::io::Result<Vec<SocketAddr>> {
     let cache = DNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if !bypass_cache
@@ -539,8 +673,10 @@ fn resolve_addrs_cached(host: &str, port: u16, bypass_cache: bool) -> std::io::R
         && let Some((ts, addrs)) = guard.get(&(host.to_string(), port))
         && ts.elapsed() <= DNS_TTL
     {
+        TEL_DNS_HITS.fetch_add(1, Ordering::Relaxed);
         return Ok(addrs.clone());
     }
+    TEL_DNS_MISSES.fetch_add(1, Ordering::Relaxed);
     let mut addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
     if addrs.is_empty() {
         return Err(std::io::Error::new(
@@ -742,6 +878,7 @@ fn exchange_http_once(
             Ok(0) => break,
             Ok(n) => {
                 last_activity = Instant::now();
+                record_bytes_and_throttle(n);
                 raw_response.extend_from_slice(&buf[..n]);
                 if let Some(cb) = on_progress {
                     let (got, tot) = extract_body_progress(&raw_response);
@@ -2541,5 +2678,37 @@ mod tests {
         raw_def.extend_from_slice(&zlib_ok);
         let resp_def = parse_http_response_bytes(&raw_def).unwrap();
         assert_eq!(resp_def.body, "OK");
+    }
+
+    #[test]
+    fn test_v070_dns_on_cozumleme_telemetri_ve_hiz_siniri() {
+        // 1. Kalkan engelli alan adi DNS on-cozumlemeden elenmeli, yerel loopback IP cozulmeli:
+        prefetch_dns_hosts(
+            vec![
+                "doubleclick.net".to_string(),
+                "127.0.0.1".to_string(),
+            ],
+            true,
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if is_dns_cached_fresh("127.0.0.1", 443) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(is_dns_cached_fresh("127.0.0.1", 443));
+        assert!(!is_dns_cached_fresh("doubleclick.net", 443));
+
+        // 2. Telemetri ve hiz siniri bayraklari tutarli calismali:
+        let tel_before = network_telemetry();
+        let _ = resolve_addrs_cached("127.0.0.1", 443, false).unwrap();
+        let tel_after = network_telemetry();
+        assert!(tel_after.dns_cache_hits > tel_before.dns_cache_hits);
+
+        set_download_throttle_kbps(512);
+        assert_eq!(download_throttle_kbps(), 512);
+        set_download_throttle_kbps(0);
+        assert_eq!(download_throttle_kbps(), 0);
     }
 }

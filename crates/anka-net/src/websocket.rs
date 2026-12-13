@@ -139,9 +139,9 @@ fn next_nonce_bytes16() -> [u8; 16] {
     out
 }
 
-fn encode_ws_frame(opcode: u8, payload: &[u8], fin: bool) -> Vec<u8> {
+fn encode_ws_frame_rsv(opcode: u8, payload: &[u8], fin: bool, rsv1: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(14 + payload.len());
-    let b0 = (if fin { 0x80 } else { 0 }) | (opcode & 0x0f);
+    let b0 = (if fin { 0x80 } else { 0 }) | (if rsv1 { 0x40 } else { 0 }) | (opcode & 0x0f);
     out.push(b0);
 
     let len = payload.len();
@@ -162,6 +162,10 @@ fn encode_ws_frame(opcode: u8, payload: &[u8], fin: bool) -> Vec<u8> {
         out.push(b ^ mask[i % 4]);
     }
     out
+}
+
+fn encode_ws_frame(opcode: u8, payload: &[u8], fin: bool) -> Vec<u8> {
+    encode_ws_frame_rsv(opcode, payload, fin, false)
 }
 
 struct PrefixedReader<R> {
@@ -195,6 +199,7 @@ impl<R: Read> Read for PrefixedReader<R> {
 
 struct WsFrame {
     fin: bool,
+    rsv1: bool,
     opcode: u8,
     payload: Vec<u8>,
 }
@@ -203,6 +208,7 @@ fn read_ws_frame<R: Read>(reader: &mut R) -> std::io::Result<WsFrame> {
     let mut hdr = [0u8; 2];
     reader.read_exact(&mut hdr)?;
     let fin = (hdr[0] & 0x80) != 0;
+    let rsv1 = (hdr[0] & 0x40) != 0;
     let opcode = hdr[0] & 0x0f;
     let masked = (hdr[1] & 0x80) != 0;
     let len7 = (hdr[1] & 0x7f) as u64;
@@ -249,6 +255,7 @@ fn read_ws_frame<R: Read>(reader: &mut R) -> std::io::Result<WsFrame> {
     }
     Ok(WsFrame {
         fin,
+        rsv1,
         opcode,
         payload,
     })
@@ -328,12 +335,43 @@ impl Write for SharedTlsHalf {
     }
 }
 
+fn parse_permessage_deflate_ext(ext_hdr: &str) -> (bool, bool) {
+    for offer in ext_hdr.split(',') {
+        let mut parts = offer.split(';').map(|s| s.trim());
+        if let Some(name) = parts.next()
+            && name.eq_ignore_ascii_case("permessage-deflate")
+        {
+            let server_no_context = parts.any(|p| p.eq_ignore_ascii_case("server_no_context_takeover"));
+            return (true, server_no_context);
+        }
+    }
+    (false, false)
+}
+
+fn decode_ws_message_payload(
+    raw: Vec<u8>,
+    compressed: bool,
+    rx_window: &mut Vec<u8>,
+    server_no_context: bool,
+) -> Option<Vec<u8>> {
+    if !compressed {
+        return Some(raw);
+    }
+    let hist = if server_no_context {
+        None
+    } else {
+        Some(rx_window)
+    };
+    crate::gzip::inflate_ws_message(&raw, hist)
+}
+
 /// Non-blocking WebSocket (`ws://` & `wss://`) istemci oturumu:
 pub struct WsClient {
     ready_state: Arc<AtomicU16>,
     stop_flag: Arc<AtomicBool>,
     events: Arc<Mutex<VecDeque<WsEvent>>>,
     writer: Arc<Mutex<Option<Box<dyn WsWriteHalf>>>>,
+    deflate_active: bool,
 }
 
 impl WsClient {
@@ -381,7 +419,7 @@ impl WsClient {
         let expected_accept = ws_accept_key(&key);
 
         let mut req = format!(
-            "GET {path_q} HTTP/1.1\r\nHost: {host_hdr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: AnkaBrowser/0.6.0 (TelekEngine)\r\n"
+            "GET {path_q} HTTP/1.1\r\nHost: {host_hdr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover; client_max_window_bits\r\nUser-Agent: AnkaBrowser/0.7.0 (TelekEngine)\r\n"
         );
         if let Some(orig) = &origin_opt
             && !orig.trim().is_empty()
@@ -438,17 +476,28 @@ impl WsClient {
         }
         let mut accept_ok = false;
         let mut selected_proto = String::new();
+        let mut deflate_active = false;
+        let mut server_no_context = false;
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
                 if k.trim().eq_ignore_ascii_case("sec-websocket-accept") {
                     accept_ok = v.trim() == expected_accept;
                 } else if k.trim().eq_ignore_ascii_case("sec-websocket-protocol") {
                     selected_proto = v.trim().to_string();
+                } else if k.trim().eq_ignore_ascii_case("sec-websocket-extensions") {
+                    let (neg, s_no_ctx) = parse_permessage_deflate_ext(v.trim());
+                    if neg {
+                        deflate_active = true;
+                        server_no_context = s_no_ctx;
+                    }
                 }
             }
         }
         if !accept_ok {
             return Err(NetError::InvalidResponse);
+        }
+        if deflate_active {
+            crate::record_ws_deflate_connection();
         }
 
         if let Ok(mut wg) = wr_c.lock() {
@@ -462,7 +511,9 @@ impl WsClient {
         let mut reader = PrefixedReader::new(leftover, r_half);
         std::thread::spawn(move || {
             let mut frag_opcode: Option<u8> = None;
+            let mut frag_rsv1 = false;
             let mut frag_buf: Vec<u8> = Vec::new();
+            let mut rx_window: Vec<u8> = Vec::new();
             let mut close_code = 1005u16;
             let mut close_reason = String::new();
 
@@ -505,16 +556,37 @@ impl WsClient {
                         0xA => {}
                         0x1 | 0x2 => {
                             if frame.fin {
-                                let ev = if frame.opcode == 0x1 {
-                                    WsEvent::Message(
-                                        String::from_utf8_lossy(&frame.payload).into_owned(),
-                                    )
-                                } else {
-                                    WsEvent::Binary(frame.payload)
-                                };
-                                push_ev(&ev_c, ev);
+                                let compressed = deflate_active && frame.rsv1;
+                                match decode_ws_message_payload(
+                                    frame.payload,
+                                    compressed,
+                                    &mut rx_window,
+                                    server_no_context,
+                                ) {
+                                    Some(data) => {
+                                        let ev = if frame.opcode == 0x1 {
+                                            WsEvent::Message(
+                                                String::from_utf8_lossy(&data).into_owned(),
+                                            )
+                                        } else {
+                                            WsEvent::Binary(data)
+                                        };
+                                        push_ev(&ev_c, ev);
+                                    }
+                                    None => {
+                                        push_ev(
+                                            &ev_c,
+                                            WsEvent::Error(
+                                                "WebSocket permessage-deflate decode failed"
+                                                    .to_string(),
+                                            ),
+                                        );
+                                        break;
+                                    }
+                                }
                             } else {
                                 frag_opcode = Some(frame.opcode);
+                                frag_rsv1 = deflate_active && frame.rsv1;
                                 frag_buf = frame.payload;
                             }
                         }
@@ -529,14 +601,37 @@ impl WsClient {
                                 }
                                 frag_buf.extend_from_slice(&frame.payload);
                                 if frame.fin {
-                                    let data = std::mem::take(&mut frag_buf);
+                                    let raw = std::mem::take(&mut frag_buf);
+                                    let was_comp = frag_rsv1;
                                     frag_opcode = None;
-                                    let ev = if op == 0x1 {
-                                        WsEvent::Message(String::from_utf8_lossy(&data).into_owned())
-                                    } else {
-                                        WsEvent::Binary(data)
-                                    };
-                                    push_ev(&ev_c, ev);
+                                    frag_rsv1 = false;
+                                    match decode_ws_message_payload(
+                                        raw,
+                                        was_comp,
+                                        &mut rx_window,
+                                        server_no_context,
+                                    ) {
+                                        Some(data) => {
+                                            let ev = if op == 0x1 {
+                                                WsEvent::Message(
+                                                    String::from_utf8_lossy(&data).into_owned(),
+                                                )
+                                            } else {
+                                                WsEvent::Binary(data)
+                                            };
+                                            push_ev(&ev_c, ev);
+                                        }
+                                        None => {
+                                            push_ev(
+                                                &ev_c,
+                                                WsEvent::Error(
+                                                    "WebSocket permessage-deflate decode failed"
+                                                        .to_string(),
+                                                ),
+                                            );
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -581,18 +676,32 @@ impl WsClient {
             stop_flag,
             events,
             writer: writer_slot,
+            deflate_active,
         })
+    }
+
+    pub fn is_permessage_deflate_active(&self) -> bool {
+        self.deflate_active
     }
 
     pub fn ready_state(&self) -> u16 {
         self.ready_state.load(Ordering::Relaxed)
     }
 
-    pub fn send_text(&self, text: &str) -> bool {
+    fn send_data_frame(&self, opcode: u8, payload: &[u8]) -> bool {
         if self.ready_state() != WS_STATE_OPEN {
             return false;
         }
-        let frame = encode_ws_frame(0x1, text.as_bytes(), true);
+        let frame = if self.deflate_active && payload.len() >= 32 {
+            let compressed = crate::gzip::deflate_ws_message(payload);
+            if compressed.len() < payload.len() {
+                encode_ws_frame_rsv(opcode, &compressed, true, true)
+            } else {
+                encode_ws_frame(opcode, payload, true)
+            }
+        } else {
+            encode_ws_frame(opcode, payload, true)
+        };
         if let Ok(mut wg) = self.writer.lock()
             && let Some(w) = wg.as_mut()
         {
@@ -601,17 +710,12 @@ impl WsClient {
         false
     }
 
+    pub fn send_text(&self, text: &str) -> bool {
+        self.send_data_frame(0x1, text.as_bytes())
+    }
+
     pub fn send_binary(&self, data: &[u8]) -> bool {
-        if self.ready_state() != WS_STATE_OPEN {
-            return false;
-        }
-        let frame = encode_ws_frame(0x2, data, true);
-        if let Ok(mut wg) = self.writer.lock()
-            && let Some(w) = wg.as_mut()
-        {
-            return w.write_all(&frame).is_ok() && w.flush().is_ok();
-        }
-        false
+        self.send_data_frame(0x2, data)
     }
 
     pub fn close(&self, code: Option<u16>, reason: &str) {
@@ -737,6 +841,89 @@ mod tests {
         }));
         assert!(collected.iter().any(|e| {
             matches!(e, WsEvent::Close { code: 1000, reason } if reason == "bitti")
+        }));
+    }
+
+    #[test]
+    fn test_websocket_permessage_deflate_el_sikisma_ve_parcali_acma() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let long_msg = "Anka Telek permessage-deflate sikistirilmis mesaj testi! ".repeat(6);
+        let long_msg_srv = long_msg.clone();
+
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.to_ascii_lowercase().contains("permessage-deflate"),
+                "Istemci permessage-deflate teklif etmeli"
+            );
+            let key = req
+                .lines()
+                .find_map(|l| {
+                    l.split_once(':').and_then(|(k, v)| {
+                        k.trim()
+                            .eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| v.trim().to_string())
+                    })
+                })
+                .unwrap();
+            let accept = ws_accept_key(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.flush().unwrap();
+
+            // Istemciden RSV1=1 sikistirilmis metin karesi oku ve ac:
+            let f_in = read_ws_frame(&mut sock).unwrap();
+            assert_eq!(f_in.opcode, 0x1);
+            assert!(f_in.rsv1, "Istemci uzun mesaji RSV1=1 ile sikistirmali");
+            let inflated = crate::gzip::inflate_ws_message(&f_in.payload, None).unwrap();
+            assert_eq!(String::from_utf8_lossy(&inflated), long_msg_srv);
+
+            // Sunucudan parcali (fragmented) RSV1=1 sikistirilmis yanit gonder:
+            let comp_out = crate::gzip::deflate_ws_message(
+                b"Sunucu sikistirilmis parcali yanit! Sunucu sikistirilmis parcali yanit!",
+            );
+            let mid = comp_out.len() / 2;
+            let mut f1 = vec![0x41, mid as u8]; // FIN=0, RSV1=1, opcode=1
+            f1.extend_from_slice(&comp_out[..mid]);
+            let mut f2 = vec![0x80, (comp_out.len() - mid) as u8]; // FIN=1, opcode=0
+            f2.extend_from_slice(&comp_out[mid..]);
+            sock.write_all(&f1).unwrap();
+            sock.write_all(&f2).unwrap();
+            sock.write_all(&[0x88, 2, 0x03, 0xE8]).unwrap();
+            sock.flush().unwrap();
+            let _ = read_ws_frame(&mut sock);
+        });
+
+        let url = Url::parse(&format!("ws://127.0.0.1:{port}/deflate")).unwrap();
+        let client = WsClient::connect(&url, None, &[]).expect("WS deflate baglanmali");
+        assert!(client.is_permessage_deflate_active());
+        assert!(client.send_text(&long_msg));
+
+        let mut collected = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            collected.extend(client.drain_events());
+            if collected
+                .iter()
+                .any(|e| matches!(e, WsEvent::Close { .. }))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        srv.join().unwrap();
+        assert!(collected.iter().any(|e| {
+            matches!(
+                e,
+                WsEvent::Message(m)
+                    if m == "Sunucu sikistirilmis parcali yanit! Sunucu sikistirilmis parcali yanit!"
+            )
         }));
     }
 }

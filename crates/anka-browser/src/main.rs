@@ -2,20 +2,21 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use anka_css::{CssRule, extract_css_imports, parse_css};
+use anka_css::{CssRule, KeyframesRule, extract_css_imports, parse_stylesheet};
 use anka_html::{
     DomNode, NodeType, ScriptSource, extract_favicon_href, extract_script_sources,
     extract_styles, extract_stylesheet_links, extract_title, parse_html,
 };
-use anka_js::JsRuntime;
+use anka_js::{JsRuntime, parse_wav_duration_ms};
 use anka_layout::{
-    compute_layout, compute_layout_full, resolve_body_background_for_viewport,
+    LayoutBox, apply_keyframes_at_time, compute_layout, compute_layout_full,
+    resolve_body_background_for_viewport,
 };
 use anka_net::{
     HttpCache, NetError,
     csp::{CspDirective, CspPolicy},
     fetch_many_cached_with_context, fetch_request, fetch_request_with_context, fetch_with_cache,
-    parse_http_response,
+    parse_http_response, prefetch_dns_hosts,
     shield::{self, ShieldStats},
 };
 use anka_paint::{DecodedImage, PaintCommand, RgbColor, build_display_list};
@@ -26,6 +27,7 @@ mod browser_state;
 
 mod process_ipc;
 mod realtime_bridge;
+pub mod search_index;
 
 #[cfg(windows)]
 mod win32_gui;
@@ -100,6 +102,54 @@ impl DecodedImageLruCache {
     }
 }
 
+/// Çok duraklı `linear-gradient` renk durakları arasında doğrusal enterpolasyon yapar.
+#[allow(dead_code)]
+pub(crate) fn interpolate_gradient_stops(
+    stops: &[(u16, RgbColor)],
+    fallback: (RgbColor, RgbColor),
+    t: f64,
+) -> RgbColor {
+    let clamped = t.clamp(0.0, 1.0);
+    if stops.len() >= 2 {
+        let pos = (clamped * 1000.0).round() as u16;
+        if pos <= stops[0].0 {
+            return stops[0].1;
+        }
+        for win in stops.windows(2) {
+            let (p0, c0) = win[0];
+            let (p1, c1) = win[1];
+            if pos <= p1 {
+                let span = f64::from(p1.saturating_sub(p0).max(1));
+                let local_t = f64::from(pos.saturating_sub(p0)) / span;
+                return RgbColor {
+                    r: (c0.r as f64 + (c1.r as f64 - c0.r as f64) * local_t)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                    g: (c0.g as f64 + (c1.g as f64 - c0.g as f64) * local_t)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                    b: (c0.b as f64 + (c1.b as f64 - c0.b as f64) * local_t)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                };
+            }
+        }
+        return stops[stops.len() - 1].1;
+    }
+    let (c1, c2) = fallback;
+    RgbColor {
+        r: (c1.r as f64 + (c2.r as f64 - c1.r as f64) * clamped)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        g: (c1.g as f64 + (c2.g as f64 - c1.g as f64) * clamped)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        b: (c1.b as f64 + (c2.b as f64 - c1.b as f64) * clamped)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    }
+}
+
 /// Bir sayfanın 7 istasyondan geçtikten sonraki canlı belgesi (`LoadedPage`):
 /// - DOM ağacını, CSS kurallarını, görsel önbelleğini ve canlı JavaScript ortamını saklar!
 /// - Böylece kullanıcı bir `<button onclick="...">` butonuna bastığında internetten tekrar
@@ -129,6 +179,9 @@ pub struct LoadedPage {
     pub pending_scroll_y: Option<i32>,
     pub csp_policy: CspPolicy,
     pub strict_transport_security: Option<String>,
+    pub keyframes: Vec<KeyframesRule>,
+    pub anim_elapsed_ms: u64,
+    pub has_active_animation: bool,
 }
 
 impl LoadedPage {
@@ -158,6 +211,9 @@ impl LoadedPage {
             pending_scroll_y: None,
             csp_policy: CspPolicy::empty(),
             strict_transport_security: None,
+            keyframes: Vec::new(),
+            anim_elapsed_ms: 0,
+            has_active_animation: false,
         }
     }
 
@@ -202,6 +258,13 @@ impl LoadedPage {
     /// Mevcut canlı DOM ağacı (`self.dom`) değiştiğinde (örneğin bir `onclick` JS kodu çalıştığında)
     /// ağa tekrar gitmeden yalnızca `anka-layout -> anka-paint` aşamasını ışık hızında yeniden çalıştırır!
     pub fn re_render(&mut self, viewport_width: u32) {
+        for (src, img) in &self.image_cache {
+            self.js_runtime
+                .register_image_pixels(src, img.width, img.height, img.rgba.clone());
+        }
+        if let Some(dom) = self.dom.as_mut() {
+            self.js_runtime.ensure_media_ids(dom);
+        }
         let Some(dom) = &self.dom else {
             return;
         };
@@ -218,13 +281,23 @@ impl LoadedPage {
             .iter()
             .map(|(k, img)| (k.clone(), (img.width, img.height)))
             .collect();
-        let (yerlesim_kutulari, anchors) = compute_layout_full(
+        let (mut yerlesim_kutulari, anchors) = compute_layout_full(
             dom,
             &self.css_rules,
             viewport_width,
             &image_sizes,
             &self.scroll_offsets,
         );
+        if !self.keyframes.is_empty() {
+            apply_keyframes_at_time(&mut yerlesim_kutulari, &self.keyframes, self.anim_elapsed_ms);
+        }
+        self.has_active_animation = !self.keyframes.is_empty()
+            && yerlesim_kutulari.iter().any(|b| {
+                b.anim_name.as_ref().is_some_and(|n| {
+                    self.keyframes.iter().any(|k| k.name == *n)
+                        && (b.anim_infinite || self.anim_elapsed_ms < u64::from(b.anim_duration_ms))
+                })
+            });
         self.anchors = anchors;
         self.page_bg = resolve_body_background_for_viewport(dom, &self.css_rules, viewport_width)
             .and_then(|bg| RgbColor::try_from_css(&bg));
@@ -289,7 +362,7 @@ impl LoadedPage {
         };
 
         self.status_message = format!(
-            "{} {} | {} bayt | {} kutu | Telek Engine v0.6.0{}{}{}",
+            "{} {} | {} bayt | {} kutu | Telek Engine v0.7.0{}{}{}",
             protokol_etiketi,
             self.status_code,
             self.body_len,
@@ -305,6 +378,10 @@ impl LoadedPage {
     pub fn pump_async_tasks(&mut self, elapsed_ms: u64) -> bool {
         let mut changed = false;
         let mut first_pass = true;
+        if self.has_active_animation && elapsed_ms > 0 {
+            self.anim_elapsed_ms = self.anim_elapsed_ms.saturating_add(elapsed_ms);
+            changed = true;
+        }
 
         for _ in 0..8 {
             let mut step_changed = false;
@@ -593,6 +670,50 @@ impl LoadedPage {
         let Some(dom) = self.dom.as_mut() else {
             return false;
         };
+
+        if target_tag == "media_play" || target_tag == "media_mute" {
+            fn nth_media_ref(node: &DomNode, ord: usize, count: &mut usize) -> Option<String> {
+                if let NodeType::Element(tag) = &node.node_type
+                    && (tag.eq_ignore_ascii_case("audio") || tag.eq_ignore_ascii_case("video"))
+                    && node.get_attribute("controls").is_some()
+                {
+                    if *count == ord {
+                        return node
+                            .get_attribute("id")
+                            .filter(|v| !v.trim().is_empty())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                node.get_attribute("data-anka-ref")
+                                    .map(|r| format!("created:{}", r.trim()))
+                            })
+                            .or_else(|| {
+                                node.get_attribute("data-anka-media")
+                                    .map(|m| format!("media:{}", m.trim()))
+                            });
+                    }
+                    *count += 1;
+                }
+                for ch in &node.children {
+                    if let Some(found) = nth_media_ref(ch, ord, count) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            self.js_runtime.ensure_media_ids(dom);
+            let mut cnt = 0usize;
+            if let Some(mref) = nth_media_ref(dom, ordinal, &mut cnt) {
+                if target_tag == "media_play" {
+                    let _ = self.js_runtime.toggle_media_play(dom, &mref);
+                } else {
+                    let _ = self.js_runtime.toggle_media_mute(dom, &mref);
+                }
+                let _ = self.pump_async_tasks(0);
+                self.re_render(viewport_width);
+                return true;
+            }
+            return false;
+        }
 
         let mut changed_js: Option<String> = None;
 
@@ -1263,7 +1384,7 @@ fn fetch_css_with_imports(
     shield_enabled: bool,
     shield_stats: &mut ShieldStats,
     csp_policy: &CspPolicy,
-) -> Vec<CssRule> {
+) -> (Vec<CssRule>, Vec<KeyframesRule>) {
     let mut fetched_bodies: Vec<(Url, String)> = Vec::new();
     let allowed_css: Vec<Url> = css_urls
         .iter()
@@ -1328,6 +1449,7 @@ fn fetch_css_with_imports(
     }
 
     let mut rules = Vec::new();
+    let mut keyframes = Vec::new();
     if !import_urls.is_empty() {
         for res in fetch_many_cached_with_context(
             cache,
@@ -1338,16 +1460,249 @@ fn fetch_css_with_imports(
             Some(std::time::Duration::from_secs(4)),
         ) {
             match res {
-                Ok((imp_resp, _)) => rules.extend(parse_css(&imp_resp.body)),
+                Ok((imp_resp, _)) => {
+                    let parsed = parse_stylesheet(&imp_resp.body);
+                    rules.extend(parsed.rules);
+                    keyframes.extend(parsed.keyframes);
+                }
                 Err(NetError::BlockedByShield(host)) => shield_stats.record_request(&host),
                 Err(_) => {}
             }
         }
     }
     for (_, body) in fetched_bodies {
-        rules.extend(parse_css(&body));
+        let parsed = parse_stylesheet(&body);
+        rules.extend(parsed.rules);
+        keyframes.extend(parsed.keyframes);
     }
-    rules
+    (rules, keyframes)
+}
+
+fn extract_dns_prefetch_hosts(dom: &DomNode, base_url: &Url) -> Vec<String> {
+    fn walk(
+        n: &DomNode,
+        base_url: &Url,
+        hints: &mut Vec<String>,
+        links: &mut Vec<String>,
+    ) {
+        if let NodeType::Element(tag) = &n.node_type {
+            if tag == "link"
+                && let Some(rel) = n.get_attribute("rel")
+                && let Some(href) = n.get_attribute("href")
+            {
+                let rel_low = rel.to_ascii_lowercase();
+                if (rel_low.contains("dns-prefetch") || rel_low.contains("preconnect"))
+                    && let Ok(u) = base_url.resolve(href)
+                    && !u.host.is_empty()
+                    && u.host != base_url.host
+                    && !hints.contains(&u.host)
+                {
+                    hints.push(u.host);
+                }
+            } else if tag == "a"
+                && links.len() < 6
+                && let Some(href) = n.get_attribute("href")
+                && (href.starts_with("http://") || href.starts_with("https://"))
+                && let Ok(u) = Url::parse(href)
+                && !u.host.is_empty()
+                && u.host != base_url.host
+                && !links.contains(&u.host)
+            {
+                links.push(u.host);
+            }
+        }
+        for ch in &n.children {
+            walk(ch, base_url, hints, links);
+        }
+    }
+    let mut hints = Vec::new();
+    let mut links = Vec::new();
+    walk(dom, base_url, &mut hints, &mut links);
+    for h in links {
+        if !hints.contains(&h) && hints.len() < 8 {
+            hints.push(h);
+        }
+    }
+    hints
+}
+
+fn build_synthetic_wav_bytes(duration_ms: u32) -> Vec<u8> {
+    let data_bytes = duration_ms.saturating_mul(8);
+    let mut wav = Vec::with_capacity(44);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&36u32.saturating_add(data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&8000u32.to_le_bytes());
+    wav.extend_from_slice(&8000u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&8u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    wav
+}
+
+fn decode_base64_str(raw: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = raw
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
+    for chunk in clean.chunks(4) {
+        if chunk.len() < 2 {
+            break;
+        }
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk.len() >= 3 && chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk.len() == 4 && chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn register_inline_dom_images(
+    dom: &DomNode,
+    csp_policy: &CspPolicy,
+    image_cache: &mut HashMap<String, DecodedImage>,
+    js_runtime: &mut JsRuntime,
+) {
+    fn walk(
+        n: &DomNode,
+        csp_policy: &CspPolicy,
+        image_cache: &mut HashMap<String, DecodedImage>,
+        js_runtime: &mut JsRuntime,
+    ) {
+        if let NodeType::Element(tag) = &n.node_type {
+            let attr_src = if tag == "img" {
+                n.get_attribute("src")
+            } else if tag == "video" {
+                n.get_attribute("poster")
+            } else {
+                None
+            };
+            if let Some(src) = attr_src
+                && !src.trim().is_empty()
+                && !image_cache.contains_key(src)
+            {
+                if src.trim_start().len() >= 5
+                    && src.trim_start()[..5].eq_ignore_ascii_case("data:")
+                    && csp_policy.allows_data_uri(CspDirective::ImgSrc)
+                    && let Some(decoded) = DecodedImage::from_data_uri(src)
+                {
+                    js_runtime.register_image_pixels(
+                        src,
+                        decoded.width,
+                        decoded.height,
+                        decoded.rgba.clone(),
+                    );
+                    image_cache.insert(src.to_string(), decoded);
+                } else if src.contains("anka-logo") {
+                    let banner = DecodedImage::generate_anka_banner(380, 110);
+                    js_runtime.register_image_pixels(
+                        src,
+                        banner.width,
+                        banner.height,
+                        banner.rgba.clone(),
+                    );
+                    image_cache.insert(src.to_string(), banner);
+                }
+            }
+        }
+        for ch in &n.children {
+            walk(ch, csp_policy, image_cache, js_runtime);
+        }
+    }
+    walk(dom, csp_policy, image_cache, js_runtime);
+}
+
+fn probe_wav_durations(
+    dom: &mut DomNode,
+    base_url: &Url,
+    cache: &mut HttpCache,
+    shield_enabled: bool,
+    csp_policy: &CspPolicy,
+    boxes: &[LayoutBox],
+) {
+    let mut probed: Vec<String> = Vec::new();
+    let mut to_fetch: Vec<(String, Url)> = Vec::new();
+    for b in boxes {
+        if b.media_kind == 0 || b.media_duration_ms > 0 {
+            continue;
+        }
+        let Some(ref src) = b.media_src else {
+            continue;
+        };
+        if probed.contains(src) {
+            continue;
+        }
+        probed.push(src.clone());
+        if let Some((_, b64)) = src
+            .trim()
+            .split_once("base64,")
+            .filter(|(hdr, _)| hdr.to_ascii_lowercase().contains("audio/"))
+        {
+            if let Some(raw) = decode_base64_str(b64)
+                && let Some(dur) = parse_wav_duration_ms(&raw)
+            {
+                JsRuntime::set_media_duration_by_src(dom, src, dur);
+            }
+            continue;
+        }
+        if let Ok(resolved) = base_url.resolve(src) {
+            if resolved.host == "anka.local" && resolved.path == "/bip.wav" {
+                let wav = build_synthetic_wav_bytes(3000);
+                if let Some(dur) = parse_wav_duration_ms(&wav) {
+                    JsRuntime::set_media_duration_by_src(dom, src, dur);
+                }
+            } else if resolved.host != "anka.local"
+                && resolved.path.to_ascii_lowercase().ends_with(".wav")
+                && to_fetch.len() < 4
+                && csp_policy.allows_url(CspDirective::ConnectSrc, &resolved, base_url)
+            {
+                to_fetch.push((src.clone(), resolved));
+            }
+        }
+    }
+    if !to_fetch.is_empty() {
+        let urls: Vec<Url> = to_fetch.iter().map(|(_, u)| u.clone()).collect();
+        let resps = fetch_many_cached_with_context(
+            cache,
+            &urls,
+            shield_enabled,
+            None,
+            Some(base_url.host.as_str()),
+            Some(std::time::Duration::from_secs(3)),
+        );
+        for ((src, _), res) in to_fetch.into_iter().zip(resps) {
+            if let Ok((resp, _)) = res
+                && let Some(dur) = parse_wav_duration_ms(&resp.raw_body)
+            {
+                JsRuntime::set_media_duration_by_src(dom, &src, dur);
+            }
+        }
+    }
 }
 
 fn extract_meta_csp_policies(node: &DomNode, out: &mut Vec<String>) {
@@ -1440,6 +1795,14 @@ fn yaniti_canli_sayfaya_donustur_tam(
         csp_policy.clone(),
         shield_enabled,
     )));
+    let mut image_cache = HashMap::new();
+    register_inline_dom_images(&dom_agaci, &csp_policy, &mut image_cache, &mut js_runtime);
+    if url.host != "anka.local" {
+        let prefetch_hosts = extract_dns_prefetch_hosts(&dom_agaci, url);
+        if !prefetch_hosts.is_empty() {
+            prefetch_dns_hosts(prefetch_hosts, shield_enabled);
+        }
+    }
     execute_page_scripts(
         &mut dom_agaci,
         url,
@@ -1450,7 +1813,7 @@ fn yaniti_canli_sayfaya_donustur_tam(
         &csp_policy,
     );
 
-    // İSTASYON 4: anka-css (Varsayılan Stiller + Paralel/Önbellekli Harici CSS + `@import` + `<style>`)
+    // İSTASYON 4: anka-css (Varsayılan Stiller + Paralel/Önbellekli Harici CSS + `@import` + `@keyframes` + `<style>`)
     let varsayilan_css = "
         h1 { color: red; font-size: 30px; }
         h2 { color: blue; font-size: 22px; }
@@ -1459,7 +1822,9 @@ fn yaniti_canli_sayfaya_donustur_tam(
         a  { color: blue; font-size: 16px; }
         button { color: #0f172a; background-color: #e2e8f0; border: 1px solid #94a3b8; border-radius: 6px; font-size: 15px; }
     ";
-    let mut css_kurallari = parse_css(varsayilan_css);
+    let base_sheet = parse_stylesheet(varsayilan_css);
+    let mut css_kurallari = base_sheet.rules;
+    let mut keyframes = base_sheet.keyframes;
     let sayfa_css = extract_styles(&dom_agaci);
 
     if url.host != "anka.local" {
@@ -1468,7 +1833,7 @@ fn yaniti_canli_sayfaya_donustur_tam(
             .take(10)
             .filter_map(|href| url.resolve(&href).ok())
             .collect();
-        css_kurallari.extend(fetch_css_with_imports(
+        let (ext_rules, ext_kf) = fetch_css_with_imports(
             cache_ref,
             url,
             &css_urls,
@@ -1476,16 +1841,27 @@ fn yaniti_canli_sayfaya_donustur_tam(
             shield_enabled,
             &mut shield_stats,
             &csp_policy,
-        ));
+        );
+        css_kurallari.extend(ext_rules);
+        keyframes.extend(ext_kf);
     }
 
     if !sayfa_css.trim().is_empty() {
-        css_kurallari.extend(parse_css(&sayfa_css));
+        let inline_sheet = parse_stylesheet(&sayfa_css);
+        css_kurallari.extend(inline_sheet.rules);
+        keyframes.extend(inline_sheet.keyframes);
     }
 
-    // İSTASYON 5 & 6: İlk Layout + Paralel/Önbellekli Görsel İndirme
+    // İSTASYON 5 & 6: İlk Layout + Paralel/Önbellekli Görsel & Medya İndirme
     let yerlesim_kutulari = compute_layout(&dom_agaci, &css_kurallari, viewport_width);
-    let mut image_cache = HashMap::new();
+    probe_wav_durations(
+        &mut dom_agaci,
+        url,
+        cache_ref,
+        shield_enabled,
+        &csp_policy,
+        &yerlesim_kutulari,
+    );
     let mut pending_imgs: Vec<(String, Url)> = Vec::new();
 
     for kutu in &yerlesim_kutulari {
@@ -1624,7 +2000,14 @@ fn yaniti_canli_sayfaya_donustur_tam(
         pending_scroll_y: None,
         csp_policy,
         strict_transport_security,
+        keyframes,
+        anim_elapsed_ms: 0,
+        has_active_animation: false,
     };
+    for (src, img) in &page.image_cache {
+        page.js_runtime
+            .register_image_pixels(src, img.width, img.height, img.rgba.clone());
+    }
     let _ = page.pump_async_tasks(0);
     page.re_render(viewport_width);
     page
@@ -1874,12 +2257,12 @@ fn dahili_anka_local_http_with_headers(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.6.0 (Epoch: {secs})"
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAnka Canli API v0.7.0 (Epoch: {secs})"
         )
     } else if url.path == "/durum-json" {
         concat!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n",
-            "{\"motor\":\"Telek v0.6.0\",\"kalkan\":\"aktif\",\"ozellikler\":[\"JS Dizi+Dongu+JSON\",\"CSS Tablo+SVG Path\",\"HTTP/2+HPACK+Brotli+Deflate\",\"WebSocket+EventSource+SSE\",\"Canvas 2D+Grad+Donusum\"]}"
+            "{\"motor\":\"Telek v0.7.0\",\"kalkan\":\"aktif\",\"ozellikler\":[\"HTTP/2 Havuz+GOAWAY+permessage-deflate\",\"CSS :has+::selection+rowspan+@keyframes\",\"Canvas ellipse+drawImage+globalAlpha+Audio\",\"DOMParser+TextCodec+crypto+BroadcastChannel+Yerel Arama\"]}"
         )
         .to_string()
     } else if url.path == "/api-yankila" {
@@ -1949,9 +2332,9 @@ fn dahili_anka_local_http_with_headers(
             ".pill { display: inline-block; color: #f8fafc; background-color: #334155; border: 1px solid #475569; border-radius: 8px; padding: 6px 12px; font-size: 13px; text-decoration: none; }",
             "</style></head><body><div class=\"shell\">",
             "<div class=\"hero\"><h1>🕵 Gizli Gezinti Modu Aktif</h1>",
-            "<p>Anka Browser v0.6.0 | Kisayol: Ctrl+Shift+N / Ctrl+Shift+A</p></div>",
+            "<p>Anka Browser v0.7.0 | Kisayol: Ctrl+Shift+N / Ctrl+Shift+A</p></div>",
             "<div class=\"kart\"><h2>Bu sekmede neleri kaydetmeyiz?</h2><ul>",
-            "<li>Ziyaret gecmisi (history.tsv) kaydedilmez.</li>",
+            "<li>Ziyaret gecmisi (history.tsv) ve yerel arama dizini (search_index.tsv) kaydedilmez.</li>",
             "<li>Cerezler (cookies.tsv) ve localStorage diske yazilmaz; son gizli sekme kapaninca bellekten silinir.</li>",
             "<li>Acik/kapali sekme listesi session.tsv ve Ctrl+Shift+T yiginina eklenmez.</li>",
             "</ul></div>",
@@ -1987,10 +2370,14 @@ fn dahili_anka_local_http_with_headers(
             ":root { --anka-vurgu: #2563eb; --anka-yuzey: #ffffff; --anka-ipucu: #eff6ff; }",
             "body { background-color: #f1f5f9; font-family: sans-serif; margin: 0; padding: 16px; }",
             ".shell { box-sizing: border-box; max-width: 860px; margin: 0 auto; }",
-            ".hero { background: linear-gradient(135deg, #0f172a, #1e40af); border-radius: 14px; box-shadow: 0 2px 6px rgba(15,23,42,0.12), 0 8px 20px rgba(15,23,42,0.16); padding: 18px 20px; margin-bottom: 14px; }",
+            ".hero { background: linear-gradient(135deg, #0f172a 0%, #2563eb 52%, #0d9488 100%); border-radius: 14px; box-shadow: 0 2px 6px rgba(15,23,42,0.12), 0 8px 20px rgba(15,23,42,0.16); padding: 18px 20px; margin-bottom: 14px; }",
             ".hero h1 { color: #ffffff; font-size: 24px; font-weight: 800; text-align: center; margin: 0 0 6px 0; }",
             ".hero p { color: #cbd5e1; font-size: 13px; text-align: center; font-family: monospace; margin: 0; }",
+            "::selection { background-color: #fde047; color: #0f172a; }",
+            "@keyframes ankaV070Pulse { 0% { opacity: 0.72; } 100% { opacity: 1.0; } }",
             ".card { box-sizing: border-box; background-color: var(--anka-yuzey); border: 1px solid #e2e8f0; border-radius: 12px; box-shadow: 0 1px 4px rgba(15,23,42,0.05), 0 6px 14px rgba(15,23,42,0.06); padding: 14px 16px; margin-bottom: 14px; }",
+            ".card:has(.v070-badge) { border-color: #60a5fa; }",
+            ".v070-anim { transition: opacity 0.3s; }",
             "h2 { color: #0f172a; font-size: 17px; font-weight: 700; margin: 0 0 10px 0; }",
             "p  { color: #334155; font-size: 15px; line-height: 22px; }",
             "li { color: #0f766e; font-size: 15px; }",
@@ -2039,11 +2426,11 @@ fn dahili_anka_local_http_with_headers(
             "</style></head><body>",
             "<div class=\"shell\">",
             "<div class=\"hero\">",
-            "<h1>Anka Browser v0.6.0</h1>",
+            "<h1>Anka Browser v0.7.0</h1>",
             "<p id=\"json_ozet\">Telek Engine durumu yukleniyor...</p>",
             "</div>",
             "<div class=\"card\">",
-            "<h2>Web'de Ara</h2>",
+            "<h2>Web'de ve Yerel Dizinde Ara</h2>",
             "<form action=\"https://tr.wikipedia.org/w/index.php\">",
             "<input type=\"text\" name=\"search\" placeholder=\"Vikipedi TR'de arayin veya adres cubuguna @wiki / @ddg / @google yazin...\">",
             "<input type=\"submit\" value=\"Vikipedi Ara\">",
@@ -2051,9 +2438,9 @@ fn dahili_anka_local_http_with_headers(
             "</div>",
             "<div class=\"card\">",
             "<h2>Hizli Erisim &amp; Tarayici Araclari</h2>",
-            "<div class=\"inline-chip\"><span class=\"avatar-rozet\">60</span><span>Motor: Telek v0.6.0</span><span>Ag &amp; Grafik: HTTP/2 + HPACK + Brotli + WebSocket + SSE + Canvas 2D + CSS Tablo+SVG Path</span><span class=\"eski\">v0.5.5</span></div>",
+            "<div class=\"inline-chip v070-badge\"><span class=\"avatar-rozet\">70</span><span>Motor: Telek v0.7.0</span><span>HTTP/2 Havuz + permessage-deflate + :has + Media + Canvas 2D + CSS Tablo+SVG Path</span><span class=\"eski\">v0.6.0</span></div>",
             "<nav class=\"pills-flex\">",
-            "<img src=\"data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%27http://www.w3.org/2000/svg%27%20width%3D%2728%27%20height%3D%2728%27%20viewBox%3D%270%200%2024%2024%27%3E%3Crect%20width%3D%2724%27%20height%3D%2724%27%20rx%3D%276%27%20fill%3D%27%232563eb%27/%3E%3Cpolygon%20points%3D%2712,4%2019,17%205,17%27%20fill%3D%27%23ffffff%27/%3E%3C/svg%3E\" alt=\"Anka DataURI SVG\" width=\"28\" height=\"28\">",
+            "<img src=\"data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%27http://www.w3.org/2000/svg%27%20width%3D%2728%27%20height%3D%2728%27%20viewBox%3D%270%200%2024%2024%27%3E%3Crect%20width%3D%2724%27%20height%3D%2724%27%20rx%3D%276%27%20fill%3D%27%232563eb%27/%3E%3Cpolygon%20points%3D%2712,4%2019,17%205,17%27%20fill%3D%27%23ffffff%27/%3E%3C/svg%3E\" alt=\"Anka DataURI SVG\" id=\"anka_svg_logo\" width=\"28\" height=\"28\">",
             "<svg width=\"36\" height=\"36\" viewBox=\"0 0 36 36\" aria-label=\"Anka SVG Rozet\">",
             "<rect x=\"2\" y=\"2\" width=\"32\" height=\"32\" rx=\"8\" fill=\"#0f172a\" stroke=\"#38bdf8\" stroke-width=\"2\"/>",
             "<circle cx=\"18\" cy=\"18\" r=\"9\" fill=\"#ef4444\"/>",
@@ -2063,11 +2450,12 @@ fn dahili_anka_local_http_with_headers(
             "<a class=\"pill\" href=\"http://info.cern.ch\">CERN (1991)</a>",
             "<a class=\"pill\" href=\"https://tr.wikipedia.org\">Vikipedi TR</a>",
             "<a class=\"pill\" href=\"http://anka.local/gizli\">🕵 Gizli Sayfa</a>",
+            "<a class=\"pill\" href=\"http://anka.local/ara\">Yerel Arama</a>",
             "<a class=\"pill\" href=\"http://anka.local/yer-imleri\">Yer Imleri</a>",
             "<a class=\"pill\" href=\"http://anka.local/gecmis\">Gecmis (Ctrl+H)</a>",
             "<a class=\"pill\" href=\"http://anka.local/indirilenler\">Indirilenler (Ctrl+J)</a>",
             "<a class=\"pill\" href=\"http://anka.local/ayarlar\">Ayarlar</a>",
-            "<a class=\"pill\" href=\"#v060-vitrin\">#v0.6.0 Vitrini</a>",
+            "<a class=\"pill\" href=\"#v070-vitrin\">#v0.7.0 Vitrini</a>",
             "<a class=\"pill\" href=\"http://anka.local/onbellek\">ETag 304 Testi</a>",
             "<a class=\"pill\" href=\"http://anka.local/oturum\">Oturum (POST/Cookie)</a>",
             "<a class=\"pill\" href=\"http://anka.local/not\">Not Formu</a>",
@@ -2081,62 +2469,65 @@ fn dahili_anka_local_http_with_headers(
             "<div class=\"gkart soluk\"><p id=\"depo_bilgi\">1. Sutun (localStorage)</p><p class=\"mono\">font-family: monospace + margin: 0 auto</p></div>",
             "<div class=\"gkart kirp\"><p>2. Sutun (Overflow Hidden / 92px)</p><p>Yukseklik siniri asan icerik kesilir; tasmalar komsu kutulari bozmaz.</p><p>Bu ucuncu satir maks yukseklik disinda kaldigi icin gizlenir.</p></div>",
             "<div class=\"gkart\"><p id=\"canli_saat\">Asenkron Saat: Yukleniyor...</p><button class=\"jsbtn\" onclick=\"saati_guncelle()\">Saati Yenile (fetch)</button></div>",
-            "<div class=\"gkart gkart-genis\"><b>JS CustomEvent + MutationObserver + structuredClone</b><p id=\"try_durum\">try/catch/finally hazir</p><p id=\"v050_api_ozet\">async/await ve class motoru bekleniyor...</p><p>Motor ilerlemesi: <progress value=\"100\" max=\"100\"></progress></p></div>",
-            "<div class=\"gkart\"><b>HTTP/2 + Brotli + WebSocket + SSE + Canvas 2D</b><p>ALPN h2 coklama, RFC 7541 HPACK, Brotli/Deflate, RFC 6455 WebSocket, EventSource ve 2D Tuval.</p></div>",
+            "<div class=\"gkart gkart-genis\"><b>DOMParser + TextEncoder/Decoder + crypto + BroadcastChannel</b><p id=\"try_durum\">try/catch/finally hazir</p><p id=\"v050_api_ozet\">async/await ve class motoru bekleniyor...</p><p id=\"v070_api_ozet\" class=\"mono\">Paket 2 Web API bekleniyor...</p><p>Motor ilerlemesi: <progress value=\"100\" max=\"100\"></progress></p></div>",
+            "<div class=\"gkart v070-anim\"><b>HTTP/2 Havuz + Deflate + Medya + Tuval</b><p>GOAWAY/RST_STREAM, permessage-deflate, DNS on-cozumleme, :has/:selection ve @keyframes.</p></div>",
             "</div>",
-            "<div id=\"v060-vitrin\" class=\"card\">",
-            "<fieldset><legend>v0.6.0 Yenilik Vitrini (HTTP/2 ALPN, Brotli, WebSocket, EventSource &amp; HTML5 Canvas 2D)</legend>",
-            "<div class=\"v055-kutu\">Telek v0.6.0 Hazir!</div>",
-            "<canvas id=\"anka_tuval\" width=\"360\" height=\"84\" aria-label=\"Anka v0.6.0 Canli Tuval\" style=\"display:block; border:1px solid #93c5fd; border-radius:8px; margin:8px 0;\"></canvas>",
+            "<div id=\"v070-vitrin\" class=\"card\">",
+            "<fieldset><legend>v0.7.0 Yenilik Vitrini (Medya Kontrolu, Tuval ellipse/drawImage, :has, @keyframes &amp; Yerel Arama)</legend>",
+            "<div class=\"v055-kutu v070-badge\">Telek v0.7.0 Hazir!</div>",
+            "<canvas id=\"anka_tuval\" width=\"380\" height=\"88\" aria-label=\"Anka v0.7.0 Canli Tuval\" style=\"display:block; border:1px solid #93c5fd; border-radius:8px; margin:8px 0;\"></canvas>",
+            "<audio id=\"v070_ses\" controls src=\"http://anka.local/bip.wav\"></audio>",
             "<p id=\"v060_ws_durum\" class=\"mono\">WebSocket: Baglaniyor...</p>",
             "<p id=\"v060_sse_durum\" class=\"mono\">EventSource: Baglaniyor...</p>",
-            "<p class=\"yenilik-etiket\" id=\"v052_ozet\" data-motor=\"Telek\" data-surum=\"0.6.0\">HTTP/2, Brotli, WebSocket/EventSource ve Canvas 2D hazirlaniyor...</p>",
-            "<input type=\"checkbox\" id=\"v055_chk\" class=\"v055-onay\" checked><label for=\"v055_chk\">CSS :checked + label, :empty, box-shadow ve HTML5 &lt;canvas&gt; aktif</label>",
+            "<p class=\"yenilik-etiket\" id=\"v052_ozet\" data-motor=\"Telek\" data-surum=\"0.7.0\">HTTP/2 havuzu, :has(), ::selection, Audio/Canvas ve BroadcastChannel hazirlaniyor...</p>",
+            "<input type=\"checkbox\" id=\"v055_chk\" class=\"v055-onay\" checked><label for=\"v055_chk\">CSS :checked + :has(...), ::selection, @keyframes ve HTML5 &lt;canvas&gt;/&lt;audio&gt; aktif</label>",
             "<div class=\"v055-bos\"></div>",
-            "<ol class=\"v055-liste\"><li>HTTP/2 (ALPN h2) + RFC 7541 HPACK + Brotli/Deflate acma</li><li>RFC 6455 WebSocket (ws/wss) &amp; WHATWG EventSource (SSE)</li><li>HTML5 &lt;canvas&gt; 2D (Rect/Arc/Path/Gradient/Transform/Text)</li></ol>",
+            "<ol class=\"v055-liste\"><li>HTTP/2 Kalici Havuz (GOAWAY/RST_STREAM) + RFC 7692 permessage-deflate + DNS On-Cozumleme</li><li>&lt;canvas&gt; drawImage/ellipse/globalAlpha + Coklu Gradyan + &lt;audio&gt;/&lt;video&gt; + WAV</li><li>CSS :has(), ::selection, rowspan+colspan, @keyframes + DOMParser/TextCodec/crypto/BroadcastChannel/Yerel Arama</li></ol>",
             "</fieldset>",
-            "<details><summary>v0.6.0 Ayrintilarini Ac / Kapat (&lt;details&gt;)</summary>",
-            "<p style=\"transform: translate(6px, 0px);\">• Ag Katmani (anka-net): OpenSSL ALPN h2 el sikismasi, HPACK Huffman + dinamik tablo, ayni koken paralel akis coklama, Brotli (libbrotlidec dlopen + RFC 7932) + Deflate, WebSocket SHA-1 maskeli cerceve &amp; EventSource akisi.</p>",
-            "<p>• Grafik &amp; JS (anka-js + GUI): 32-bit RGBA 2D tuval motoru (fillRect, arc, stroke, createLinearGradient, translate/rotate/scale, 5x7 piksel metin, toDataURL BMP) + GTK3 Cairo / Win32 StretchDIBits canli cizim &amp; IPC tasima.</p>",
+            "<details><summary>v0.7.0 Ayrintilarini Ac / Kapat (&lt;details&gt;)</summary>",
+            "<p style=\"transform: translate(6px, 0px);\">• Ag &amp; Performans: Kalici H2Session havuzu, GOAWAY yeniden deneme, RFC 7692 WS sikistirma, DNS cache isinma ve telemetri.</p>",
+            "<p>• Medya, CSS &amp; JS: drawImage(img/canvas), ellipse, globalAlpha, HTMLMediaElement JS API, RIFF/WAVE sure okuyucu, DOMParser, TextEncoder/TextDecoder, crypto.randomUUID(), BroadcastChannel ve anka.local/ara ters indeks.</p>",
             "</details>",
             "</div>",
             "<div class=\"satir\">",
             "<div class=\"kart\">",
-            "<div data-rol=\"rozet\"><p>v0.6.0</p></div>",
+            "<div data-rol=\"rozet\"><p>v0.7.0</p></div>",
             "<p id=\"js_sayac\">Yukleniyor...</p>",
             "<button class=\"jsbtn\" onclick=\"artir()\">+1 Artir (JS)</button>",
             "<button class=\"jsbtn\" onclick=\"not_ekle()\">+ DOM Ekle</button>",
             "<button class=\"jsbtn\" onclick=\"yanki_test()\">POST Yanki</button>",
             "<button class=\"jsreset\">Sifirla</button>",
             "<form onsubmit=\"vitrin_gonder()\">",
-            "<input type=\"text\" name=\"canli_not\" id=\"canli_not\" placeholder=\"Canli yaz (Shift+Ok/fare surukle ile sec)...\" oninput=\"canli_yazi()\" onkeydown=\"tus_yakala()\">",
+            "<input type=\"text\" name=\"canli_not\" id=\"canli_not\" placeholder=\"Canli yaz (Shift+Ok/fare surukle ile ::selection sec)...\" oninput=\"canli_yazi()\" onkeydown=\"tus_yakala()\">",
             "<input type=\"submit\" value=\"Olay Test Et\">",
             "</form>",
             "<div id=\"canli_onizleme\"></div>",
             "<div id=\"yanki_sonuc\" class=\"mono\">POST Yanki API Hazir</div>",
             "<ul id=\"dom_liste\"></ul>",
             "</div>",
-            "<div id=\"duyuru\" class=\"sutun-flex\"><p>Telek v0.6.0 (flex: 1): HTTP/2 + HPACK + Brotli/Deflate, WebSocket + EventSource gercek zamanli kopru, HTML5 Canvas 2D rasterizer, HSTS + meta CSP, CustomEvent + MutationObserver + structuredClone aktif.</p>",
+            "<div id=\"duyuru\" class=\"sutun-flex\"><p>Telek v0.7.0 (Paket 2): HTTP/2 havuzu + permessage-deflate + DNS on-cozumleme, :has + ::selection + @keyframes + rowspan, drawImage/ellipse + &lt;audio&gt;/&lt;video&gt;, DOMParser + TextCodec + crypto + BroadcastChannel + anka.local/ara aktif.</p>",
             "<div class=\"kaydirma-kutu\">",
-            "<p>1. HTTP/2 Framing + HPACK Huffman + OpenSSL ALPN (h2)</p>",
-            "<p>2. Brotli (br) &amp; Deflate (zlib/raw) icerik acma</p>",
-            "<p>3. RFC 6455 WebSocket &amp; WHATWG EventSource + CSP connect-src</p>",
-            "<p>4. HTML5 &lt;canvas&gt; 2D (Rect/Arc/Path/Gradient/Transform/Text)</p>",
-            "<p>5. CustomEvent kabarciklanma, MutationObserver, structuredClone &amp; closure</p>",
-            "<p>6. Ctrl+Shift+A sekme arama, Resmi Yeni Sekmede Ac &amp; @bing motoru</p>",
+            "<p>1. Kalici HTTP/2 Pool + GOAWAY/RST_STREAM + WS permessage-deflate</p>",
+            "<p>2. DNS On-Cozumleme + Bant Genisligi Sinirlama + Telemetri</p>",
+            "<p>3. CSS :has(), ::selection, @keyframes + rowspan/colspan 2D izgara</p>",
+            "<p>4. Canvas 2D drawImage/ellipse/globalAlpha + Cok Durakli Gradyan</p>",
+            "<p>5. HTML5 &lt;audio&gt;/&lt;video&gt; kontrol cubugu + WAV okuyucu</p>",
+            "<p>6. DOMParser, TextEncoder/TextDecoder, crypto, BroadcastChannel &amp; /ara</p>",
             "</div>",
             "<span class=\"gizli-yer\">Alan Koruyan Gizli Metin</span><span class=\"yok-say\">Akistan Cikarilan</span></div>",
             "</div>",
             "<div class=\"card\">",
-            "<h2>v0.6.0 Motor Yetenek Tablosu &amp; SVG Vektor Vitrini</h2>",
+            "<h2>v0.7.0 Motor Yetenek Tablosu (rowspan + colspan) &amp; SVG Vektor Vitrini</h2>",
             "<svg width=\"48\" height=\"40\" viewBox=\"0 0 48 40\" aria-label=\"Anka Vector Vitrin\">",
             "<ellipse cx=\"24\" cy=\"34\" rx=\"14\" ry=\"4\" fill=\"#cbd5e1\"/>",
             "<polygon points=\"24,4 38,28 10,28\" fill=\"#2563eb\" stroke=\"#0f172a\" stroke-width=\"1.5\"/>",
             "</svg>",
             "<table>",
             "<thead><tr><th>Alt Sistem</th><th>Yetenek</th><th>Durum</th></tr></thead>",
-            "<tbody><tr><td>Ag (anka-net)</td><td>HTTP/2 ALPN + HPACK + Brotli/Deflate + WebSocket (ws/wss) + SSE + HSTS</td><td>Aktif</td></tr>",
-            "<tr><td>Grafik &amp; JS</td><td>HTML5 Canvas 2D + GTK/Win32/IPC + CustomEvent + MutationObserver</td><td>Aktif</td></tr></tbody>",
+            "<tbody><tr><td rowspan=\"2\">Ag &amp; Performans</td><td>HTTP/2 Kalici Havuz + GOAWAY + RST_STREAM</td><td>Aktif</td></tr>",
+            "<tr><td>WS permessage-deflate + DNS On-Cozumleme + Telemetri</td><td>Aktif</td></tr>",
+            "<tr><td>Grafik &amp; CSS</td><td>Canvas drawImage/ellipse + :has/::selection/@keyframes + Audio/Video</td><td>Aktif</td></tr>",
+            "<tr><td>JS &amp; Arama</td><td colspan=\"2\">DOMParser + TextEncoder/TextDecoder + crypto + BroadcastChannel + anka.local/ara</td></tr></tbody>",
             "</table>",
             "</div>",
             "<div class=\"card\"><img src=\"http://anka.local/anka-logo.bmp\" alt=\"Anka Telek Engine Piksel Amblemi\" width=\"380\" height=\"110\" style=\"object-fit: cover; border-radius: 10px;\"></div>",
@@ -2154,35 +2545,42 @@ fn dahili_anka_local_http_with_headers(
             "document.getElementById(\"canli_onizleme\").appendChild(onizlemeFrag);",
             "document.getElementById(\"canli_onizleme\").classList.add(\"hazir\");",
             "document.getElementById(\"canli_onizleme\").setAttribute(\"data-durum\", \"hazir\");",
-            "console.log(\"Anka JS v0.6.0 baslatildi!\");",
+            "console.log(\"Anka JS v0.7.0 baslatildi!\");",
             "const ankaCv = document.getElementById(\"anka_tuval\");",
+            "const ankaSvgLogo = document.getElementById(\"anka_svg_logo\");",
             "if (ankaCv) {",
             "  const actx = ankaCv.getContext(\"2d\");",
-            "  const grd = actx.createLinearGradient(0, 0, 360, 0);",
+            "  const grd = actx.createLinearGradient(0, 0, 380, 0);",
             "  grd.addColorStop(0, \"#0f172a\");",
-            "  grd.addColorStop(1, \"#1e3a8a\");",
+            "  grd.addColorStop(1, \"#0d9488\");",
             "  actx.fillStyle = grd;",
-            "  actx.fillRect(0, 0, 360, 84);",
+            "  actx.fillRect(0, 0, 380, 88);",
+            "  actx.globalAlpha = 0.85;",
             "  actx.fillStyle = \"#f59e0b\";",
             "  actx.beginPath();",
-            "  actx.arc(44, 42, 22, 0, 6.283, false);",
+            "  actx.ellipse(42, 44, 24, 15, -0.2, 0, 6.283, false);",
             "  actx.fill();",
-            "  actx.fillStyle = \"#38bdf8\";",
-            "  actx.beginPath();",
-            "  actx.moveTo(26, 56);",
-            "  actx.lineTo(46, 20);",
-            "  actx.lineTo(66, 52);",
-            "  actx.closePath();",
-            "  actx.fill();",
+            "  actx.globalAlpha = 1.0;",
+            "  if (ankaSvgLogo) { actx.drawImage(ankaSvgLogo, 18, 12, 24, 24); }",
             "  actx.font = \"14px sans-serif\";",
             "  actx.fillStyle = \"#f8fafc\";",
-            "  actx.fillText(\"Telek v0.6.0 Canvas 2D\", 82, 32);",
+            "  actx.fillText(\"Telek v0.7.0 Canvas 2D\", 82, 32);",
             "  actx.font = \"11px sans-serif\";",
-            "  actx.fillStyle = \"#93c5fd\";",
-            "  actx.fillText(\"HTTP/2 + HPACK + Brotli + WS + SSE\", 82, 56);",
+            "  actx.fillStyle = \"#99f6e4\";",
+            "  actx.fillText(\"ellipse + drawImage + globalAlpha + Audio\", 82, 56);",
             "}",
+            "const v070Doc = new DOMParser().parseFromString(\"<div><b>DOMParser OK</b></div>\", \"text/html\");",
+            "const v070Bytes = new TextEncoder().encode(\"Anka\");",
+            "const v070Back = new TextDecoder().decode(v070Bytes);",
+            "const v070Uuid = crypto.randomUUID().slice(0, 8);",
+            "const v070BcRx = new BroadcastChannel(\"anka_vitrin\");",
+            "const v070BcTx = new BroadcastChannel(\"anka_vitrin\");",
+            "let bcMsg = \"-\";",
+            "v070BcRx.onmessage = function(ev) { bcMsg = ev.data; };",
+            "v070BcTx.postMessage(\"BC-OK\");",
+            "document.getElementById(\"v070_api_ozet\").innerText = v070Doc.querySelector(\"b\").innerText + \" | Codec=\" + v070Back + \" | uuid=\" + v070Uuid + \" | \" + bcMsg;",
             "const v060Ws = new WebSocket(\"ws://anka.local/yanki\");",
-            "v060Ws.onopen = function() { v060Ws.send(\"Telek 0.6.0\"); };",
+            "v060Ws.onopen = function() { v060Ws.send(\"Telek 0.7.0\"); };",
             "v060Ws.onmessage = function(ev) { document.getElementById(\"v060_ws_durum\").innerText = \"WebSocket OK: \" + ev.data; v060Ws.close(); };",
             "const v060Es = new EventSource(\"http://anka.local/olay-akisi\");",
             "v060Es.onmessage = function(ev) { document.getElementById(\"v060_sse_durum\").innerText = \"EventSource OK (#\" + ev.lastEventId + \"): \" + ev.data; v060Es.close(); };",
@@ -2192,7 +2590,7 @@ fn dahili_anka_local_http_with_headers(
             "const v055Obs = new MutationObserver(function() {});",
             "v055Obs.observe(v055Ozet, { attributes: true, childList: true });",
             "let ozelAd = \"\";",
-            "document.getElementById(\"v060-vitrin\").addEventListener(\"anka-hazir\", function(ev) { ozelAd = ev.detail.ozellik; });",
+            "document.getElementById(\"v070-vitrin\").addEventListener(\"anka-hazir\", function(ev) { ozelAd = ev.detail.ozellik; });",
             "v055Ozet.dispatchEvent(new CustomEvent(\"anka-hazir\", { bubbles: true, detail: { ozellik: \"CustomEvent+Bubble\" } }));",
             "v055Ozet.setAttribute(\"data-canli\", \"ok\");",
             "const obsSayi = v055Obs.takeRecords().length;",
@@ -2201,13 +2599,13 @@ fn dahili_anka_local_http_with_headers(
             "try { throw new Error(\"iz\"); } catch (e) { stackOk = (\"\" + e.stack).length > 0; }",
             "v055Ozet.innerText = `${v055Klon.motor} v${v055Klon.surum}: ${ozelAd} | observer=${obsSayi} | stack=${stackOk}`;",
             "let piVal = Math.round(Math.PI * 100) / 100;",
-            "let etiket = \" anka v0.6.0 \".trim().toUpperCase();",
+            "let etiket = \" anka v0.7.0 \".trim().toUpperCase();",
             "let simdiIso = new Date().toDateString();",
             "Promise.reject(\"TestHatasi\").catch(e => `${etiket} ok (${e} | PI=${piVal} | ${simdiIso})`).then(msg => { document.getElementById(\"try_durum\").innerText = msg; });",
-            "let demoUrl = new URL(\"http://anka.local/hosgeldiniz?motor=Telek&surum=0.6.0\");",
+            "let demoUrl = new URL(\"http://anka.local/hosgeldiniz?motor=Telek&surum=0.7.0\");",
             "let reduceToplam = [10, 20, 30].reduce((a, b) => a + b, 0);",
             "class MotorProfili { constructor(ad, surum) { this.ad = ad; this.surum = surum; } etiket() { return `${this.ad} ${this.surum}`; } }",
-            "let aktifMotor = new MotorProfili(\"Telek\", \"v0.6.0\");",
+            "let aktifMotor = new MotorProfili(\"Telek\", \"v0.7.0\");",
             "async function v050_ozet_yukle() {",
             "  try {",
             "    let res = await fetch(\"http://anka.local/durum-json\");",
@@ -2262,7 +2660,7 @@ fn dahili_anka_local_http_with_headers(
             "  fetch(\"http://anka.local/api-yankila\", {",
             "    method: \"POST\",",
             "    headers: { \"Content-Type\": \"application/json\" },",
-            "    body: \"{\\\"surum\\\":\\\"0.6.0\\\"}\"",
+            "    body: \"{\\\"surum\\\":\\\"0.7.0\\\"}\"",
             "  }).then(function(r) {",
             "    let v = r.json();",
             "    document.getElementById(\"yanki_sonuc\").innerText = \"Yanki HTTP \" + r.status + \" -> \" + v.method + \" \" + v.body;",
@@ -2943,7 +3341,7 @@ fn main() {
     // Ekransız (Headless / `--headless` / CI) ortamda terminal önizlemesi çalışır
     let sayfa = motoru_calistir(&baslangic_adresi, 860);
     println!(
-        "Anka Browser v0.6.0 ({}) [{}] | page_bg={:?} -> {}",
+        "Anka Browser v0.7.0 ({}) [{}] | page_bg={:?} -> {}",
         baslangic_adresi,
         sayfa.page_title.as_deref().unwrap_or("Adsız"),
         sayfa.page_bg,

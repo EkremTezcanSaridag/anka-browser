@@ -57,6 +57,10 @@ impl<'a> BitReader<'a> {
         let hi = self.read_bits(8)? as u16;
         Some(lo | (hi << 8))
     }
+
+    fn is_exhausted(&self) -> bool {
+        self.byte_pos >= self.data.len() && self.bit_count < 8
+    }
 }
 
 /// Kanonik Huffman kod tablosu (`lengths` dizisinden RFC 1951 kurallarına göre üretilir):
@@ -210,14 +214,40 @@ pub fn decompress_deflate(input: &[u8]) -> Option<Vec<u8>> {
 
 /// Ham DEFLATE (`RFC 1951`) bayt akışını (Stored + Fixed Huffman + Dynamic Huffman) açar.
 pub fn inflate_raw(input: &[u8]) -> Option<Vec<u8>> {
+    inflate_raw_internal(input, None, false)
+}
+
+/// RFC 7692 `permessage-deflate` sıkıştırılmış WebSocket mesajını (sonundaki `0x00 0x00 0xff 0xff`
+/// eklenerek) opsiyonel 32 KiB LZ77 bağlam penceresiyle açar.
+pub(crate) fn inflate_ws_message(input: &[u8], history: Option<&mut Vec<u8>>) -> Option<Vec<u8>> {
+    let mut padded = Vec::with_capacity(input.len() + 4);
+    padded.extend_from_slice(input);
+    padded.extend_from_slice(&[0x00, 0x00, 0xff, 0xff]);
+    inflate_raw_internal(&padded, history, true)
+}
+
+fn inflate_raw_internal(
+    input: &[u8],
+    history: Option<&mut Vec<u8>>,
+    allow_sync_flush_eof: bool,
+) -> Option<Vec<u8>> {
     let mut reader = BitReader::new(input);
-    let mut out = Vec::new();
-    // Aşırı büyük zip-bomb saldırılarına karşı 16 MB güvenlik sınırı:
+    const MAX_WINDOW: usize = 32 * 1024;
     const MAX_OUTPUT: usize = 16 * 1024 * 1024;
+
+    let mut out = Vec::new();
+    let prefix_len = if let Some(hist) = history.as_deref() {
+        let keep = hist.len().min(MAX_WINDOW);
+        out.extend_from_slice(&hist[hist.len() - keep..]);
+        keep
+    } else {
+        0
+    };
 
     loop {
         let bfinal = reader.read_bits(1)?;
         let btype = reader.read_bits(2)?;
+        let mut empty_stored_flush = false;
 
         match btype {
             // 0: Sıkıştırılmamış ham blok (Stored)
@@ -228,9 +258,12 @@ pub fn inflate_raw(input: &[u8]) -> Option<Vec<u8>> {
                 if (len as u16) != !nlen {
                     return None;
                 }
+                if len == 0 {
+                    empty_stored_flush = true;
+                }
                 for _ in 0..len {
                     out.push(reader.read_bits(8)? as u8);
-                    if out.len() > MAX_OUTPUT {
+                    if out.len() - prefix_len > MAX_OUTPUT {
                         return None;
                     }
                 }
@@ -246,7 +279,13 @@ pub fn inflate_raw(input: &[u8]) -> Option<Vec<u8>> {
 
                 let lit_table = HuffmanTable::from_lengths(&lit_lens)?;
                 let dist_table = HuffmanTable::from_lengths(&dist_lens)?;
-                decode_huffman_block(&mut reader, &lit_table, &dist_table, &mut out, MAX_OUTPUT)?;
+                decode_huffman_block(
+                    &mut reader,
+                    &lit_table,
+                    &dist_table,
+                    &mut out,
+                    prefix_len + MAX_OUTPUT,
+                )?;
             }
             // 2: Dinamik (Dynamic) Huffman tablosu (Gerçek web sunucularının %99'u bunu kullanır!)
             2 => {
@@ -288,17 +327,29 @@ pub fn inflate_raw(input: &[u8]) -> Option<Vec<u8>> {
 
                 let lit_table = HuffmanTable::from_lengths(&all_lens[..hlit])?;
                 let dist_table = HuffmanTable::from_lengths(&all_lens[hlit..])?;
-                decode_huffman_block(&mut reader, &lit_table, &dist_table, &mut out, MAX_OUTPUT)?;
+                decode_huffman_block(
+                    &mut reader,
+                    &lit_table,
+                    &dist_table,
+                    &mut out,
+                    prefix_len + MAX_OUTPUT,
+                )?;
             }
             _ => return None,
         }
 
-        if bfinal == 1 {
+        if bfinal == 1 || (allow_sync_flush_eof && empty_stored_flush && reader.is_exhausted()) {
             break;
         }
     }
 
-    Some(out)
+    let decoded = out[prefix_len..].to_vec();
+    if let Some(hist) = history {
+        let keep = out.len().min(MAX_WINDOW);
+        hist.clear();
+        hist.extend_from_slice(&out[out.len() - keep..]);
+    }
+    Some(decoded)
 }
 
 fn decode_huffman_block(
@@ -347,4 +398,218 @@ fn decode_huffman_block(
         }
     }
     Some(())
+}
+
+struct BitWriter {
+    buf: Vec<u8>,
+    bit_buf: u32,
+    bit_count: u8,
+}
+
+impl BitWriter {
+    fn new(capacity: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(capacity),
+            bit_buf: 0,
+            bit_count: 0,
+        }
+    }
+
+    fn write_bits(&mut self, val: u32, n: u8) {
+        if n == 0 {
+            return;
+        }
+        let mask = (1u32 << n) - 1;
+        self.bit_buf |= (val & mask) << self.bit_count;
+        self.bit_count += n;
+        while self.bit_count >= 8 {
+            self.buf.push((self.bit_buf & 0xff) as u8);
+            self.bit_buf >>= 8;
+            self.bit_count -= 8;
+        }
+    }
+
+    fn write_bits_msb(&mut self, code: u16, n: u8) {
+        let mut rev = 0u32;
+        for i in 0..n {
+            if ((code >> i) & 1) != 0 {
+                rev |= 1u32 << (n - 1 - i);
+            }
+        }
+        self.write_bits(rev, n);
+    }
+
+    fn align_to_byte(&mut self) {
+        if self.bit_count > 0 {
+            self.buf.push((self.bit_buf & 0xff) as u8);
+            self.bit_buf = 0;
+            self.bit_count = 0;
+        }
+    }
+}
+
+fn write_fixed_lit_len(bw: &mut BitWriter, sym: u16) {
+    match sym {
+        0..=143 => bw.write_bits_msb(0x0030 + sym, 8),
+        144..=255 => bw.write_bits_msb(0x0190 + (sym - 144), 9),
+        256..=279 => bw.write_bits_msb(sym - 256, 7),
+        280..=287 => bw.write_bits_msb(0x00C0 + (sym - 280), 8),
+        _ => {}
+    }
+}
+
+/// RFC 7692 `permessage-deflate` için ham DEFLATE (Fixed Huffman + LZ77) sıkıştırması uygular
+/// ve senkronizasyon sonundaki `0x00 0x00 0xff 0xff` dört baytını spesifikasyon gereği kırpar.
+pub(crate) fn deflate_ws_message(input: &[u8]) -> Vec<u8> {
+    if input.is_empty() {
+        return vec![0x00];
+    }
+
+    const WIN: usize = 32 * 1024;
+    const HASH_BITS: usize = 4096;
+    let mut head = vec![-1i32; HASH_BITS];
+    let mut prev = vec![-1i32; WIN];
+
+    let hash3 = |b0: u8, b1: u8, b2: u8| -> usize {
+        (((b0 as usize) << 10) ^ ((b1 as usize) << 5) ^ (b2 as usize)) & (HASH_BITS - 1)
+    };
+
+    let mut bw = BitWriter::new(input.len() + 16);
+    // BFINAL = 0 (mesaj bazlı sync-flush), BTYPE = 01 (Fixed Huffman)
+    bw.write_bits(0, 1);
+    bw.write_bits(1, 2);
+
+    let mut pos = 0usize;
+    while pos < input.len() {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+
+        if pos + 3 <= input.len() {
+            let h = hash3(input[pos], input[pos + 1], input[pos + 2]);
+            let mut cand = head[h];
+            head[h] = pos as i32;
+            prev[pos & (WIN - 1)] = cand;
+
+            let max_match = 258usize.min(input.len() - pos);
+            let mut steps = 0usize;
+            while cand >= 0 && steps < 16 {
+                let c = cand as usize;
+                let dist = pos - c;
+                if dist == 0 || dist > WIN {
+                    break;
+                }
+                if input[c] == input[pos]
+                    && input[c + 1] == input[pos + 1]
+                    && input[c + 2] == input[pos + 2]
+                {
+                    let mut mlen = 3usize;
+                    while mlen < max_match && input[c + mlen] == input[pos + mlen] {
+                        mlen += 1;
+                    }
+                    if mlen > best_len {
+                        best_len = mlen;
+                        best_dist = dist;
+                        if mlen == max_match {
+                            break;
+                        }
+                    }
+                }
+                cand = prev[c & (WIN - 1)];
+                steps += 1;
+            }
+        }
+
+        if best_len >= 3 {
+            let len_idx = LEN_BASE
+                .iter()
+                .rposition(|&base| base <= best_len as u16)
+                .unwrap_or(0);
+            write_fixed_lit_len(&mut bw, 257 + len_idx as u16);
+            bw.write_bits(
+                (best_len as u16 - LEN_BASE[len_idx]) as u32,
+                LEN_EXTRA[len_idx],
+            );
+
+            let dist_idx = DIST_BASE
+                .iter()
+                .rposition(|&base| base <= best_dist as u16)
+                .unwrap_or(0);
+            bw.write_bits_msb(dist_idx as u16, 5);
+            bw.write_bits(
+                (best_dist as u16 - DIST_BASE[dist_idx]) as u32,
+                DIST_EXTRA[dist_idx],
+            );
+
+            for p in (pos + 1)..(pos + best_len) {
+                if p + 3 <= input.len() {
+                    let h = hash3(input[p], input[p + 1], input[p + 2]);
+                    prev[p & (WIN - 1)] = head[h];
+                    head[h] = p as i32;
+                }
+            }
+            pos += best_len;
+        } else {
+            write_fixed_lit_len(&mut bw, input[pos] as u16);
+            pos += 1;
+        }
+    }
+
+    // End-of-block (256) ardından doğrudan bit akışına boş Stored sync-flush başlığı
+    // (BFINAL=0, BTYPE=00) yaz ve bayt sınırına hizala; RFC 7692 gereği son 4 bayt
+    // (`0x00 0x00 0xff 0xff`) eklenmez.
+    write_fixed_lit_len(&mut bw, 256);
+    bw.write_bits(0, 1);
+    bw.write_bits(0, 2);
+    bw.align_to_byte();
+
+    // Eğer yüksek entropili kısa veride Stored blok daha küçükse Stored kullan:
+    if input.len() <= 65_535 && bw.buf.len() > input.len() + 6 {
+        let len = input.len() as u16;
+        let nlen = !len;
+        let mut stored = Vec::with_capacity(input.len() + 6);
+        stored.push(0x00);
+        stored.extend_from_slice(&len.to_le_bytes());
+        stored.extend_from_slice(&nlen.to_le_bytes());
+        stored.extend_from_slice(input);
+        stored.push(0x00);
+        return stored;
+    }
+
+    bw.buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ws_permessage_deflate_lz77_ve_context_penceresi() {
+        let tekrar = b"Anka Browser WebSocket permessage-deflate sikistirma testi! ".repeat(8);
+        let compressed = deflate_ws_message(&tekrar);
+        assert!(
+            compressed.len() < tekrar.len() / 2,
+            "Tekrarli veri en az %50 kuculmeli: {} -> {}",
+            tekrar.len(),
+            compressed.len()
+        );
+        let decoded = inflate_ws_message(&compressed, None).expect("ws inflate");
+        assert_eq!(decoded, tekrar);
+
+        // Kisa / yuksek entropili yedek yol ve bos mesaj:
+        assert_eq!(inflate_ws_message(&deflate_ws_message(b""), None).unwrap(), b"");
+        let kisa = b"ABC";
+        assert_eq!(
+            inflate_ws_message(&deflate_ws_message(kisa), None).unwrap(),
+            kisa
+        );
+
+        // Kaydirmali pencere (context takeover) testi:
+        let mut rx_win = Vec::new();
+        let m1 = deflate_ws_message(b"Merhaba Telek v0.7.0! ");
+        assert_eq!(
+            inflate_ws_message(&m1, Some(&mut rx_win)).unwrap(),
+            b"Merhaba Telek v0.7.0! "
+        );
+        assert!(!rx_win.is_empty());
+    }
 }

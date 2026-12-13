@@ -4080,10 +4080,13 @@ unsafe extern "C" fn on_canvas_draw(
                     let steps = 32usize;
                     for step in 0..steps {
                         let t = step as c_double / (steps.saturating_sub(1).max(1)) as c_double;
-                        let r = (c1.r as c_double + (c2.r as c_double - c1.r as c_double) * t) / 255.0;
-                        let g = (c1.g as c_double + (c2.g as c_double - c1.g as c_double) * t) / 255.0;
-                        let b = (c1.b as c_double + (c2.b as c_double - c1.b as c_double) * t) / 255.0;
-                        (api.cairo_set_source_rgb)(cr, r, g, b);
+                        let mixed = crate::interpolate_gradient_stops(&komut.bg_gradient_stops, (c1, c2), t);
+                        (api.cairo_set_source_rgb)(
+                            cr,
+                            mixed.r as c_double / 255.0,
+                            mixed.g as c_double / 255.0,
+                            mixed.b as c_double / 255.0,
+                        );
                         if vertical {
                             let sy = (draw_y - 2.0) + (step as c_double * box_h) / steps as c_double;
                             let sh = (box_h / steps as c_double) + 1.0;
@@ -4116,7 +4119,9 @@ unsafe extern "C" fn on_canvas_draw(
                 }
 
                 // 2A. `<progress>` ilerleme çubuğu dolgu katmanı
-                if let Some(pct) = komut.progress_pct {
+                if let Some(pct) = komut.progress_pct
+                    && komut.media_kind == 0
+                {
                     let frac = (pct.min(100) as c_double) / 100.0;
                     let fill_w = (box_w * frac).max(if pct > 0 { 2.0 } else { 0.0 });
                     if fill_w > 0.0 {
@@ -4316,6 +4321,41 @@ unsafe extern "C" fn on_canvas_draw(
                     (api.cairo_stroke)(cr);
                 }
 
+                // 3.4. `<audio>` / `<video>` kontrol alt çubuğu ve zaman çizgisi
+                if komut.media_kind > 0 {
+                    (api.cairo_save)(cr);
+                    cairo_draw_box_path(
+                        api,
+                        cr,
+                        draw_x - 4.0,
+                        draw_y - 2.0,
+                        box_w,
+                        box_h,
+                        komut.border_radius,
+                    );
+                    (api.cairo_clip)(cr);
+                    if komut.media_kind == 2 {
+                        let strip_h = 28.0_f64.min(box_h);
+                        let strip_y = draw_y - 2.0 + (box_h - strip_h);
+                        (api.cairo_set_source_rgba)(cr, 15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.82);
+                        (api.cairo_rectangle)(cr, draw_x - 4.0, strip_y, box_w, strip_h);
+                        (api.cairo_fill)(cr);
+                    }
+                    let track_y = (draw_y - 2.0 + box_h - 5.0).max(draw_y);
+                    (api.cairo_set_source_rgba)(cr, 148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0, 0.45);
+                    (api.cairo_rectangle)(cr, draw_x, track_y, (box_w - 8.0).max(8.0), 4.0);
+                    (api.cairo_fill)(cr);
+                    if let Some(pct) = komut.progress_pct
+                        && pct > 0
+                    {
+                        let fw = ((box_w - 8.0).max(8.0) * (pct.min(100) as c_double)) / 100.0;
+                        (api.cairo_set_source_rgb)(cr, 56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0);
+                        (api.cairo_rectangle)(cr, draw_x, track_y, fw.max(2.0), 4.0);
+                        (api.cairo_fill)(cr);
+                    }
+                    (api.cairo_restore)(cr);
+                }
+
                 // 3.5. `Ctrl+F` sayfa içi arama eşleşmesi vurgusu (aktif turuncu, diğerleri sarı)
                 if let Some(is_active_match) = app.state.find_match_kind(cmd_idx) {
                     if is_active_match {
@@ -4379,11 +4419,23 @@ unsafe extern "C" fn on_canvas_draw(
                             let char_len = visible.chars().count();
                             let pad_v = komut.padding as c_double;
                             let max_hl_w = (box_w - 6.0).max(4.0);
+                            let sel_bg = komut.selection_bg.unwrap_or(anka_paint::RgbColor {
+                                r: 219,
+                                g: 234,
+                                b: 254,
+                            });
+                            if sel_e > sel_s
+                                && sel_s == 0
+                                && sel_e >= char_len
+                                && let Some(sc) = komut.selection_color
+                            {
+                                live_text_color = sc;
+                            }
                             (api.cairo_set_source_rgba)(
                                 cr,
-                                219.0 / 255.0,
-                                234.0 / 255.0,
-                                254.0 / 255.0,
+                                sel_bg.r as c_double / 255.0,
+                                sel_bg.g as c_double / 255.0,
+                                sel_bg.b as c_double / 255.0,
                                 0.92,
                             );
                             if (sel_s == 0 && sel_e >= char_len) || komut.is_multiline {
@@ -4497,7 +4549,7 @@ unsafe extern "C" fn on_canvas_draw(
                 };
 
                 if (!gorsel_cizildi || !matches!(komut.tag.as_str(), "img" | "canvas" | "svg"))
-                    && komut.progress_pct.is_none()
+                    && (komut.progress_pct.is_none() || komut.media_kind > 0)
                     && !render_text.is_empty()
                 {
                     let clip_text = komut.input_name.is_some()

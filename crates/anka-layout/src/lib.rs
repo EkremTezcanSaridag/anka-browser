@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use anka_css::{CssRule, Declaration, parse_inline_declarations};
+use anka_css::{CssRule, Declaration, KeyframesRule, parse_inline_declarations};
 use anka_html::{DomNode, NodeType};
 
 /// Ekrana çizilecek tek bir kutunun koordinatlarını, boyutunu ve stilini tutan paket:
@@ -109,6 +109,18 @@ pub struct LayoutBox {
     pub clip_radius: u32,
     pub rotate_mdeg: i32,
     pub letter_spacing: i16,
+    pub selection_bg: Option<String>,
+    pub selection_color: Option<String>,
+    pub anim_name: Option<String>,
+    pub anim_duration_ms: u32,
+    pub anim_infinite: bool,
+    pub transition_ms: u32,
+    pub media_kind: u8,
+    pub media_playing: bool,
+    pub media_muted: bool,
+    pub media_duration_ms: u32,
+    pub media_current_ms: u32,
+    pub media_src: Option<String>,
     #[doc(hidden)]
     pub hidden_by_visibility: bool,
     #[doc(hidden)]
@@ -725,6 +737,10 @@ struct ResolvedStyle {
     transform_scale_x_milli: i32,
     transform_scale_y_milli: i32,
     transform_rotate_mdeg: i32,
+    anim_name: Option<String>,
+    anim_duration_ms: u32,
+    anim_infinite: bool,
+    transition_ms: u32,
 }
 
 impl Default for ResolvedStyle {
@@ -814,6 +830,10 @@ impl Default for ResolvedStyle {
             transform_scale_x_milli: 1000,
             transform_scale_y_milli: 1000,
             transform_rotate_mdeg: 0,
+            anim_name: None,
+            anim_duration_ms: 0,
+            anim_infinite: false,
+            transition_ms: 0,
         }
     }
 }
@@ -982,6 +1002,7 @@ struct SiblingInfo {
     sibling_count: usize,
     type_pos: usize,
     type_count: usize,
+    children: Rc<Vec<SiblingInfo>>,
 }
 
 impl SiblingInfo {
@@ -1030,6 +1051,8 @@ struct NodeContext {
     inherited_word_break: Option<WordBreakMode>,
     inherited_list_style: Option<ListStyleType>,
     inherited_css_vars: Rc<HashMap<String, String>>,
+    inherited_selection_bg: Option<String>,
+    inherited_selection_color: Option<String>,
     /// En yakın `position: relative` / `absolute` kapsayıcının `(x, y, width, height)` alanı
     containing_block: Option<(u32, u32, u32, u32)>,
     viewport_width: u32,
@@ -1127,6 +1150,7 @@ enum PseudoElement {
     None,
     Before,
     After,
+    Selection,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1341,10 +1365,18 @@ pub fn selector_part_specificity(part: &str) -> (u16, u16, u16) {
 
             let (base, pseudos) = split_top_level_pseudos(&base_buf);
             for p in pseudos {
-                if let Some(inner) = p.strip_prefix("not(").and_then(|s| s.strip_suffix(')')) {
+                if let Some(inner) = p
+                    .strip_prefix("not(")
+                    .or_else(|| p.strip_prefix("has("))
+                    .and_then(|s| s.strip_suffix(')'))
+                {
                     let mut best = (0u16, 0u16, 0u16);
                     for sub in split_top_level(inner, ',') {
-                        let s = spec_inner(sub.trim(), depth + 1);
+                        let cleaned = sub
+                            .trim()
+                            .trim_start_matches(['>', '+', '~'])
+                            .trim();
+                        let s = spec_inner(cleaned, depth + 1);
                         if s > best {
                             best = s;
                         }
@@ -1828,6 +1860,308 @@ impl CompiledNth {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HasLead {
+    Descendant,
+    Child,
+    AdjacentSibling,
+    GeneralSibling,
+}
+
+#[derive(Clone, Copy)]
+struct HasMatchCtx<'a> {
+    siblings: &'a [SiblingInfo],
+    elem_idx: usize,
+    children: Option<&'a [SiblingInfo]>,
+}
+
+struct CompiledHasClause {
+    lead: HasLead,
+    subject: CompiledSimple,
+    steps: Vec<(Combinator, CompiledSimple)>,
+}
+
+impl CompiledHasClause {
+    fn parse(raw: &str, depth: u8) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || depth > 4 {
+            return None;
+        }
+        let (lead, rest) = if let Some(r) = trimmed.strip_prefix('>') {
+            (HasLead::Child, r.trim())
+        } else if let Some(r) = trimmed.strip_prefix('+') {
+            (HasLead::AdjacentSibling, r.trim())
+        } else if let Some(r) = trimmed.strip_prefix('~') {
+            (HasLead::GeneralSibling, r.trim())
+        } else {
+            (HasLead::Descendant, trimmed)
+        };
+        let tokens = split_combinator_tokens(rest);
+        let last_tok = tokens.last()?;
+        let subject = CompiledSimple::compile(last_tok, depth + 1)?;
+        let mut steps = Vec::new();
+        let mut t_idx = tokens.len() - 1;
+        while t_idx > 0 {
+            t_idx -= 1;
+            let comb = match tokens[t_idx].as_str() {
+                ">" => Combinator::Child,
+                "+" => Combinator::AdjacentSibling,
+                "~" => Combinator::GeneralSibling,
+                _ => Combinator::Descendant,
+            };
+            if comb != Combinator::Descendant {
+                if t_idx == 0 {
+                    return None;
+                }
+                t_idx -= 1;
+            }
+            let anc_sel = CompiledSimple::compile(&tokens[t_idx], depth + 1)?;
+            steps.push((comb, anc_sel));
+        }
+        Some(Self {
+            lead,
+            subject,
+            steps,
+        })
+    }
+
+    fn matches_steps_in_subtree(
+        &self,
+        cand: &SiblingInfo,
+        cand_sibs: &[SiblingInfo],
+        cand_idx: usize,
+        ancestors: &[(&SiblingInfo, &[SiblingInfo], usize)],
+        require_exact_root: bool,
+    ) -> bool {
+        let flags = PseudoFlags {
+            is_empty: cand.is_empty,
+            ..Default::default()
+        };
+        let cand_ctx = Some(HasMatchCtx {
+            siblings: cand_sibs,
+            elem_idx: cand_idx,
+            children: Some(cand.children.as_slice()),
+        });
+        if !self.subject.matches_with_has(
+            &cand.tag,
+            cand.id.as_deref(),
+            &cand.classes,
+            &cand.attrs,
+            cand.sibling_pos(),
+            flags,
+            cand_ctx,
+        ) {
+            return false;
+        }
+        if self.steps.is_empty() {
+            return !require_exact_root || ancestors.is_empty();
+        }
+
+        let mut a_idx = ancestors.len();
+        let mut cur_sibs = cand_sibs;
+        let mut cur_sib_idx = cand_idx;
+        for (comb, step_sel) in &self.steps {
+            match comb {
+                Combinator::Child => {
+                    if a_idx == 0 {
+                        return false;
+                    }
+                    a_idx -= 1;
+                    let (p_info, p_sibs, p_idx) = ancestors[a_idx];
+                    let sf = PseudoFlags {
+                        is_empty: p_info.is_empty,
+                        ..Default::default()
+                    };
+                    let p_ctx = Some(HasMatchCtx {
+                        siblings: p_sibs,
+                        elem_idx: p_idx,
+                        children: Some(p_info.children.as_slice()),
+                    });
+                    if !step_sel.matches_with_has(
+                        &p_info.tag,
+                        p_info.id.as_deref(),
+                        &p_info.classes,
+                        &p_info.attrs,
+                        p_info.sibling_pos(),
+                        sf,
+                        p_ctx,
+                    ) {
+                        return false;
+                    }
+                    cur_sibs = p_sibs;
+                    cur_sib_idx = p_idx;
+                }
+                Combinator::Descendant => {
+                    let mut found = false;
+                    while a_idx > 0 {
+                        a_idx -= 1;
+                        let (a_info, a_sibs, a_idx_in_sibs) = ancestors[a_idx];
+                        let sf = PseudoFlags {
+                            is_empty: a_info.is_empty,
+                            ..Default::default()
+                        };
+                        let a_ctx = Some(HasMatchCtx {
+                            siblings: a_sibs,
+                            elem_idx: a_idx_in_sibs,
+                            children: Some(a_info.children.as_slice()),
+                        });
+                        if step_sel.matches_with_has(
+                            &a_info.tag,
+                            a_info.id.as_deref(),
+                            &a_info.classes,
+                            &a_info.attrs,
+                            a_info.sibling_pos(),
+                            sf,
+                            a_ctx,
+                        ) {
+                            cur_sibs = a_sibs;
+                            cur_sib_idx = a_idx_in_sibs;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        return false;
+                    }
+                }
+                Combinator::AdjacentSibling => {
+                    if cur_sib_idx == 0 || cur_sib_idx > cur_sibs.len() {
+                        return false;
+                    }
+                    cur_sib_idx -= 1;
+                    let prev = &cur_sibs[cur_sib_idx];
+                    let sf = PseudoFlags {
+                        is_empty: prev.is_empty,
+                        ..Default::default()
+                    };
+                    let prev_ctx = Some(HasMatchCtx {
+                        siblings: cur_sibs,
+                        elem_idx: cur_sib_idx,
+                        children: Some(prev.children.as_slice()),
+                    });
+                    if !step_sel.matches_with_has(
+                        &prev.tag,
+                        prev.id.as_deref(),
+                        &prev.classes,
+                        &prev.attrs,
+                        prev.sibling_pos(),
+                        sf,
+                        prev_ctx,
+                    ) {
+                        return false;
+                    }
+                }
+                Combinator::GeneralSibling => {
+                    let mut found = false;
+                    cur_sib_idx = cur_sib_idx.min(cur_sibs.len());
+                    while cur_sib_idx > 0 {
+                        cur_sib_idx -= 1;
+                        let prev = &cur_sibs[cur_sib_idx];
+                        let sf = PseudoFlags {
+                            is_empty: prev.is_empty,
+                            ..Default::default()
+                        };
+                        let prev_ctx = Some(HasMatchCtx {
+                            siblings: cur_sibs,
+                            elem_idx: cur_sib_idx,
+                            children: Some(prev.children.as_slice()),
+                        });
+                        if step_sel.matches_with_has(
+                            &prev.tag,
+                            prev.id.as_deref(),
+                            &prev.classes,
+                            &prev.attrs,
+                            prev.sibling_pos(),
+                            sf,
+                            prev_ctx,
+                        ) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        return false;
+                    }
+                }
+            }
+        }
+        !require_exact_root || a_idx == 0
+    }
+
+    fn walk_children<'a>(
+        &self,
+        sibs: &'a [SiblingInfo],
+        ancestors: &mut Vec<(&'a SiblingInfo, &'a [SiblingInfo], usize)>,
+        require_exact_root: bool,
+    ) -> bool {
+        for (idx, ch) in sibs.iter().enumerate() {
+            if self.matches_steps_in_subtree(ch, sibs, idx, ancestors, require_exact_root) {
+                return true;
+            }
+            if !ch.children.is_empty() {
+                ancestors.push((ch, sibs, idx));
+                let hit = self.walk_children(ch.children.as_slice(), ancestors, require_exact_root);
+                ancestors.pop();
+                if hit {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn matches(&self, ctx: HasMatchCtx<'_>) -> bool {
+        match self.lead {
+            HasLead::Child => {
+                let Some(children) = ctx.children else {
+                    return false;
+                };
+                let mut ancs = Vec::new();
+                self.walk_children(children, &mut ancs, true)
+            }
+            HasLead::Descendant => {
+                let Some(children) = ctx.children else {
+                    return false;
+                };
+                let mut ancs = Vec::new();
+                self.walk_children(children, &mut ancs, false)
+            }
+            HasLead::AdjacentSibling => {
+                let Some(next_sib) = ctx.siblings.get(ctx.elem_idx + 1) else {
+                    return false;
+                };
+                if self.steps.is_empty() {
+                    return self.matches_steps_in_subtree(
+                        next_sib,
+                        ctx.siblings,
+                        ctx.elem_idx + 1,
+                        &[],
+                        true,
+                    );
+                }
+                let mut ancs = vec![(next_sib, ctx.siblings, ctx.elem_idx + 1)];
+                self.walk_children(next_sib.children.as_slice(), &mut ancs, true)
+            }
+            HasLead::GeneralSibling => {
+                for j in (ctx.elem_idx + 1)..ctx.siblings.len() {
+                    let sib = &ctx.siblings[j];
+                    if self.steps.is_empty() {
+                        if self.matches_steps_in_subtree(sib, ctx.siblings, j, &[], true) {
+                            return true;
+                        }
+                    } else {
+                        let mut ancs = vec![(sib, ctx.siblings, j)];
+                        if self.walk_children(sib.children.as_slice(), &mut ancs, true) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
 enum CompiledPseudo {
     Root,
     LinkOrVisited,
@@ -1845,6 +2179,7 @@ enum CompiledPseudo {
     NthChild(CompiledNth),
     NthOfType(CompiledNth),
     Not(Vec<CompiledSimple>),
+    Has(Vec<CompiledHasClause>),
 }
 
 struct CompiledSimple {
@@ -1882,6 +2217,7 @@ impl CompiledSimple {
                 "empty" => CompiledPseudo::Empty,
                 "before" => CompiledPseudo::PseudoElem(PseudoElement::Before),
                 "after" => CompiledPseudo::PseudoElem(PseudoElement::After),
+                "selection" => CompiledPseudo::PseudoElem(PseudoElement::Selection),
                 p if p.starts_with("nth-child(") && p.ends_with(')') => {
                     CompiledPseudo::NthChild(CompiledNth::parse(&p["nth-child(".len()..p.len() - 1])?)
                 }
@@ -1898,12 +2234,27 @@ impl CompiledSimple {
                         .collect();
                     CompiledPseudo::Not(negs)
                 }
+                p if p.starts_with("has(") && p.ends_with(')') => {
+                    let inner_list = &p["has(".len()..p.len() - 1];
+                    let clauses: Vec<CompiledHasClause> = split_top_level(inner_list, ',')
+                        .into_iter()
+                        .filter_map(|sub| CompiledHasClause::parse(sub, depth + 1))
+                        .collect();
+                    if clauses.is_empty() {
+                        return None;
+                    }
+                    CompiledPseudo::Has(clauses)
+                }
                 _ => return None,
             };
             pseudos.push(compiled);
         }
 
-        if base.is_empty() && raw_attrs.is_empty() && token.trim() == base_buf.trim() {
+        if base.is_empty()
+            && raw_attrs.is_empty()
+            && pseudos.is_empty()
+            && token.trim() == base_buf.trim()
+        {
             return None;
         }
 
@@ -1921,8 +2272,16 @@ impl CompiledSimple {
         })
     }
 
+    fn contains_has(&self) -> bool {
+        self.pseudos.iter().any(|p| match p {
+            CompiledPseudo::Has(_) => true,
+            CompiledPseudo::Not(negs) => negs.iter().any(Self::contains_has),
+            _ => false,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn matches(
+    fn matches_with_has(
         &self,
         tag: &str,
         id: Option<&str>,
@@ -1930,6 +2289,7 @@ impl CompiledSimple {
         attrs: &[(String, String)],
         sibling_pos: SiblingPos,
         flags: PseudoFlags,
+        has_ctx: Option<HasMatchCtx<'_>>,
     ) -> bool {
         if let Some(t) = &self.tag
             && t != tag
@@ -1969,9 +2329,12 @@ impl CompiledSimple {
                 CompiledPseudo::PseudoElem(pe) => flags.pseudo_elem == *pe,
                 CompiledPseudo::NthChild(nth) => nth.matches(sibling_pos.child_pos),
                 CompiledPseudo::NthOfType(nth) => nth.matches(sibling_pos.type_pos),
-                CompiledPseudo::Not(negs) => !negs
-                    .iter()
-                    .any(|neg| neg.matches(tag, id, classes, attrs, sibling_pos, flags)),
+                CompiledPseudo::Not(negs) => !negs.iter().any(|neg| {
+                    neg.matches_with_has(tag, id, classes, attrs, sibling_pos, flags, has_ctx)
+                }),
+                CompiledPseudo::Has(clauses) => has_ctx.is_some_and(|hc| {
+                    clauses.iter().any(|c| c.matches(hc))
+                }),
             };
             if !ok {
                 return false;
@@ -2035,9 +2398,14 @@ impl CompiledPart {
                 pseudo_elem: target_pseudo,
             },
         };
+        let subj_has = Some(HasMatchCtx {
+            siblings,
+            elem_idx,
+            children: siblings.get(elem_idx).map(|s| s.children.as_slice()),
+        });
         if !self
             .subject
-            .matches(tag, id, classes, attrs, sibling_pos, flags)
+            .matches_with_has(tag, id, classes, attrs, sibling_pos, flags, subj_has)
         {
             return false;
         }
@@ -2064,13 +2432,19 @@ impl CompiledPart {
                         is_empty: parent.info.is_empty,
                         ..anc_flags
                     };
-                    if !step_sel.matches(
+                    let step_has = Some(HasMatchCtx {
+                        siblings: parent.siblings.as_slice(),
+                        elem_idx: parent.sibling_idx,
+                        children: Some(parent.info.children.as_slice()),
+                    });
+                    if !step_sel.matches_with_has(
                         &parent.info.tag,
                         parent.info.id.as_deref(),
                         &parent.info.classes,
                         &parent.info.attrs,
                         parent.info.sibling_pos(),
                         step_flags,
+                        step_has,
                     ) {
                         return false;
                     }
@@ -2086,13 +2460,19 @@ impl CompiledPart {
                             is_empty: anc.info.is_empty,
                             ..anc_flags
                         };
-                        if step_sel.matches(
+                        let step_has = Some(HasMatchCtx {
+                            siblings: anc.siblings.as_slice(),
+                            elem_idx: anc.sibling_idx,
+                            children: Some(anc.info.children.as_slice()),
+                        });
+                        if step_sel.matches_with_has(
                             &anc.info.tag,
                             anc.info.id.as_deref(),
                             &anc.info.classes,
                             &anc.info.attrs,
                             anc.info.sibling_pos(),
                             step_flags,
+                            step_has,
                         ) {
                             cur_sibs = anc.siblings.as_slice();
                             cur_sib_idx = anc.sibling_idx;
@@ -2114,13 +2494,19 @@ impl CompiledPart {
                         is_empty: prev.is_empty,
                         ..anc_flags
                     };
-                    if !step_sel.matches(
+                    let step_has = Some(HasMatchCtx {
+                        siblings: cur_sibs,
+                        elem_idx: cur_sib_idx,
+                        children: Some(prev.children.as_slice()),
+                    });
+                    if !step_sel.matches_with_has(
                         &prev.tag,
                         prev.id.as_deref(),
                         &prev.classes,
                         &prev.attrs,
                         prev.sibling_pos(),
                         step_flags,
+                        step_has,
                     ) {
                         return false;
                     }
@@ -2135,13 +2521,19 @@ impl CompiledPart {
                             is_empty: prev.is_empty,
                             ..anc_flags
                         };
-                        if step_sel.matches(
+                        let step_has = Some(HasMatchCtx {
+                            siblings: cur_sibs,
+                            elem_idx: cur_sib_idx,
+                            children: Some(prev.children.as_slice()),
+                        });
+                        if step_sel.matches_with_has(
                             &prev.tag,
                             prev.id.as_deref(),
                             &prev.classes,
                             &prev.attrs,
                             prev.sibling_pos(),
                             step_flags,
+                            step_has,
                         ) {
                             matched = true;
                             break;
@@ -2166,6 +2558,8 @@ struct CompiledStyleSheet<'a> {
     universal: Vec<usize>,
     has_before: bool,
     has_after: bool,
+    has_selection: bool,
+    has_has: bool,
 }
 
 impl<'a> CompiledStyleSheet<'a> {
@@ -2179,6 +2573,8 @@ impl<'a> CompiledStyleSheet<'a> {
             universal: Vec::new(),
             has_before: false,
             has_after: false,
+            has_selection: false,
+            has_has: false,
         };
 
         for (rule_idx, rule) in rules.iter().enumerate() {
@@ -2244,12 +2640,17 @@ impl<'a> CompiledStyleSheet<'a> {
                     continue;
                 }
 
-                if has_content_decl {
+                if pseudo == PseudoElement::Selection {
+                    sheet.has_selection = true;
+                } else if has_content_decl {
                     match pseudo {
                         PseudoElement::Before => sheet.has_before = true,
                         PseudoElement::After => sheet.has_after = true,
-                        PseudoElement::None => {}
+                        PseudoElement::Selection | PseudoElement::None => {}
                     }
+                }
+                if subject.contains_has() || steps.iter().any(|(_, s)| s.contains_has()) {
+                    sheet.has_has = true;
                 }
 
                 let specificity = selector_part_specificity(part);
@@ -2361,6 +2762,7 @@ impl<'a> CompiledStyleSheet<'a> {
         let should_run = match target {
             PseudoElement::Before => self.has_before,
             PseudoElement::After => self.has_after,
+            PseudoElement::Selection => self.has_selection,
             PseudoElement::None => return None,
         };
         if !should_run {
@@ -2380,6 +2782,9 @@ impl<'a> CompiledStyleSheet<'a> {
             parent_vars,
             target,
         );
+        if target == PseudoElement::Selection {
+            return (st.bg_color.is_some() || st.color != "black").then_some(st);
+        }
         (st.content.is_some() && st.display != "none").then_some(st)
     }
 
@@ -3916,8 +4321,101 @@ fn apply_declaration(decl: &Declaration, style: &mut ResolvedStyle) {
             style.transform_scale_y_milli = sy_m;
             style.transform_rotate_mdeg = rot_m;
         }
+        "animation-name" => {
+            let n = raw_val
+                .trim()
+                .strip_suffix("!important")
+                .unwrap_or(raw_val.trim())
+                .trim()
+                .to_ascii_lowercase();
+            if !n.is_empty() && n != "none" {
+                style.anim_name = Some(n);
+            }
+        }
+        "animation-duration" => {
+            if let Some(ms) = parse_css_time_ms(raw_val) {
+                style.anim_duration_ms = ms;
+            }
+        }
+        "animation-iteration-count" => {
+            if raw_val.to_ascii_lowercase().contains("infinite") {
+                style.anim_infinite = true;
+            }
+        }
+        "animation" => {
+            let clean = raw_val
+                .trim()
+                .strip_suffix("!important")
+                .unwrap_or(raw_val.trim());
+            for tok in clean.split_whitespace() {
+                let low = tok.to_ascii_lowercase();
+                if low == "infinite" {
+                    style.anim_infinite = true;
+                } else if let Some(ms) = parse_css_time_ms(&low) {
+                    if style.anim_duration_ms == 0 {
+                        style.anim_duration_ms = ms;
+                    }
+                } else if !matches!(
+                    low.as_str(),
+                    "linear"
+                        | "ease"
+                        | "ease-in"
+                        | "ease-out"
+                        | "ease-in-out"
+                        | "normal"
+                        | "reverse"
+                        | "alternate"
+                        | "forwards"
+                        | "backwards"
+                        | "both"
+                        | "none"
+                ) && !low.chars().all(|c| c.is_ascii_digit() || c == '.')
+                    && !low.starts_with("cubic-bezier")
+                    && style.anim_name.is_none()
+                {
+                    style.anim_name = Some(low);
+                }
+            }
+        }
+        "transition-duration" | "transition" => {
+            let clean = raw_val
+                .trim()
+                .strip_suffix("!important")
+                .unwrap_or(raw_val.trim());
+            for tok in clean.split_whitespace() {
+                if let Some(ms) = parse_css_time_ms(tok) {
+                    style.transition_ms = style.transition_ms.max(ms);
+                }
+            }
+        }
         _ => {}
     }
+}
+
+fn parse_css_time_ms(raw: &str) -> Option<u32> {
+    let low = raw
+        .trim()
+        .strip_suffix("!important")
+        .unwrap_or(raw.trim())
+        .trim()
+        .to_ascii_lowercase();
+    if let Some(ms) = low.strip_suffix("ms") {
+        return ms
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| (v.round() as u32).min(60_000));
+    }
+    if let Some(sec) = low.strip_suffix('s') {
+        return sec
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| ((v * 1000.0).round() as u32).min(60_000));
+    }
+    None
 }
 
 fn extract_css_bg_url(raw: &str) -> Option<String> {
@@ -4615,7 +5113,7 @@ fn extract_own_attrs(node: &DomNode) -> OwnNodeAttrs {
     }
 }
 
-fn build_element_list_siblings(elems: &[&DomNode]) -> Rc<Vec<SiblingInfo>> {
+fn build_element_list_siblings_ex(elems: &[&DomNode], recursive: bool) -> Rc<Vec<SiblingInfo>> {
     let mut tag_totals: HashMap<&str, usize> = HashMap::new();
     for ch in elems {
         if let NodeType::Element(tag) = &ch.node_type {
@@ -4632,6 +5130,20 @@ fn build_element_list_siblings(elems: &[&DomNode]) -> Rc<Vec<SiblingInfo>> {
         let (id, classes, attrs) = extract_selector_meta(ch);
         let tp = tag_seen.entry(tag.as_str()).or_insert(0);
         *tp += 1;
+        let children = if recursive {
+            let child_elems: Vec<&DomNode> = ch
+                .children
+                .iter()
+                .filter(|c| matches!(c.node_type, NodeType::Element(_)))
+                .collect();
+            if child_elems.is_empty() {
+                Rc::new(Vec::new())
+            } else {
+                build_element_list_siblings_ex(&child_elems, true)
+            }
+        } else {
+            Rc::new(Vec::new())
+        };
         out.push(SiblingInfo {
             tag: tag.clone(),
             id,
@@ -4642,9 +5154,14 @@ fn build_element_list_siblings(elems: &[&DomNode]) -> Rc<Vec<SiblingInfo>> {
             sibling_count: sib_count,
             type_pos: *tp,
             type_count: *tag_totals.get(tag.as_str()).unwrap_or(&1),
+            children,
         });
     }
     Rc::new(out)
+}
+
+fn build_element_list_siblings(elems: &[&DomNode]) -> Rc<Vec<SiblingInfo>> {
+    build_element_list_siblings_ex(elems, false)
 }
 
 fn build_children_siblings(children: &[DomNode]) -> Rc<Vec<SiblingInfo>> {
@@ -4652,7 +5169,7 @@ fn build_children_siblings(children: &[DomNode]) -> Rc<Vec<SiblingInfo>> {
         .iter()
         .filter(|c| matches!(c.node_type, NodeType::Element(_)))
         .collect();
-    build_element_list_siblings(&elems)
+    build_element_list_siblings_ex(&elems, false)
 }
 
 pub fn apply_text_transform(text: &str, mode: u8) -> String {
@@ -5078,6 +5595,7 @@ pub fn resolve_body_background_for_viewport(
         sibling_count: 1,
         type_pos: 1,
         type_count: 1,
+        children: Rc::new(Vec::new()),
     };
     let html_ancestors = vec![Rc::new(AncestorInfo {
         info: html_info.clone(),
@@ -5182,11 +5700,36 @@ pub fn compute_layout_full(
 
     let root_vars = extract_root_css_vars(rules, viewport_width);
     let sheet = CompiledStyleSheet::compile(rules, viewport_width);
+    let root_tree = if sheet.has_has {
+        build_element_list_siblings_ex(&[root], true)
+    } else {
+        Rc::new(Vec::new())
+    };
+    let global_sel = sheet.resolve_pseudo_element_style(
+        "html",
+        None,
+        &[],
+        &[],
+        SiblingPos::default(),
+        &[],
+        0,
+        &[],
+        viewport_width,
+        &root_vars,
+        PseudoElement::Selection,
+    );
     let anchor_spans = Rc::new(RefCell::new(Vec::<AnchorSpan>::new()));
     let initial_ctx = NodeContext {
         tag: "body".to_string(),
         viewport_width,
         inherited_css_vars: root_vars,
+        inherited_selection_bg: global_sel.as_ref().and_then(|s| s.bg_color.clone()),
+        inherited_selection_color: global_sel
+            .as_ref()
+            .filter(|s| s.color != "black")
+            .map(|s| s.color.clone()),
+        parent_siblings: root_tree,
+        current_elem_idx: 0,
         scroll_offsets: Rc::new(scroll_offsets.clone()),
         anchor_spans: Some(Rc::clone(&anchor_spans)),
         ..Default::default()
@@ -5921,6 +6464,192 @@ fn layout_node_inner(
                 return;
             }
 
+            // `<audio controls>` / `<video controls>` HTML5 medya oynatıcı kontrol iskeleti:
+            if tag_name == "audio" || tag_name == "video" {
+                let is_video = tag_name == "video";
+                let has_controls = node.get_attribute("controls").is_some();
+                if !is_video && !has_controls {
+                    return;
+                }
+                let md_own = extract_own_attrs(node);
+                let md_style = sheet.resolve_element_style_pos(
+                    tag_name,
+                    md_own.id.as_deref(),
+                    &md_own.classes,
+                    &md_own.attrs,
+                    ctx.sibling_pos(),
+                    &ctx.parent_siblings,
+                    ctx.current_elem_idx,
+                    &ctx.ancestors,
+                    &md_own.inline_decls,
+                    ctx.viewport_width,
+                    &ctx.inherited_css_vars,
+                );
+                if md_style.display == "none" {
+                    return;
+                }
+                let md_hidden = resolve_visibility_hidden(&md_style, ctx.visibility_hidden);
+
+                let max_md_w = avail_width.max(120);
+                let attr_w = node
+                    .get_attribute("width")
+                    .and_then(|w| w.trim_end_matches("px").trim().parse::<u32>().ok());
+                let attr_h = node
+                    .get_attribute("height")
+                    .and_then(|h| h.trim_end_matches("px").trim().parse::<u32>().ok());
+                let css_w = md_style.width.map(|s| s.resolve(max_md_w));
+                let css_h = md_style.height.map(|s| s.resolve(1080));
+                let md_w = css_w.or(attr_w).unwrap_or(300).clamp(160, max_md_w);
+                let def_h = if is_video {
+                    aspect_height_for_width(md_w, md_style.aspect_ratio_milli).unwrap_or(160)
+                } else {
+                    42
+                };
+                let md_h = css_h.or(attr_h).unwrap_or(def_h).clamp(36, 1080);
+
+                let is_block_media = is_video || md_style.display == "block" || md_style.display == "flex";
+                let draw_x = if is_block_media {
+                    if *inline_x > base_x {
+                        *current_y += *last_inline_height + 10;
+                        *inline_x = base_x;
+                        *last_inline_height = 0;
+                    }
+                    base_x
+                } else {
+                    if *inline_x + md_w > base_x + avail_width && *inline_x > base_x {
+                        *current_y += (*last_inline_height).max(md_h) + 10;
+                        *inline_x = base_x;
+                        *last_inline_height = 0;
+                    }
+                    *inline_x
+                };
+
+                let media_src = node
+                    .get_attribute("src")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        node.children.iter().find_map(|ch| {
+                            if let NodeType::Element(t) = &ch.node_type
+                                && t == "source"
+                            {
+                                ch.get_attribute("src")
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                let poster_src = if is_video {
+                    node.get_attribute("poster")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
+
+                let playing = node
+                    .get_attribute("data-anka-media-playing")
+                    .is_some_and(|v| v == "1" || v == "true");
+                let muted = node.get_attribute("muted").is_some()
+                    || node
+                        .get_attribute("data-anka-media-muted")
+                        .is_some_and(|v| v == "1" || v == "true");
+                let dur_ms = node
+                    .get_attribute("data-anka-media-dur")
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                let cur_ms = node
+                    .get_attribute("data-anka-media-cur")
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0)
+                    .min(if dur_ms > 0 { dur_ms } else { u32::MAX });
+                let pct = if dur_ms > 0 {
+                    ((cur_ms as u64 * 100) / dur_ms as u64).min(100) as u8
+                } else {
+                    0
+                };
+
+                let fmt_time = |ms: u32| -> String {
+                    let s = ms / 1000;
+                    format!("{}:{:02}", s / 60, s % 60)
+                };
+                let play_icon = if playing { "⏸" } else { "▶" };
+                let vol_icon = if muted { "🔇" } else { "🔊" };
+                let label = format!(
+                    "{play_icon} {} / {} {vol_icon}",
+                    fmt_time(cur_ms),
+                    fmt_time(dur_ms)
+                );
+
+                let media_ref = node
+                    .get_attribute("id")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        node.get_attribute("data-anka-ref")
+                            .map(|s| format!("created:{}", s.trim()))
+                    })
+                    .or_else(|| {
+                        node.get_attribute("data-anka-media")
+                            .map(|s| format!("media:{}", s.trim()))
+                    });
+
+                let md_idx = boxes.len();
+                boxes.push(LayoutBox {
+                    tag: tag_name.clone(),
+                    text: label,
+                    x: draw_x,
+                    y: *current_y,
+                    width: md_w,
+                    height: md_h,
+                    color: if md_style.color == "black" {
+                        "#f8fafc".to_string()
+                    } else {
+                        md_style.color.clone()
+                    },
+                    bg_color: md_style
+                        .bg_color
+                        .clone()
+                        .or_else(|| Some("#0f172a".to_string())),
+                    border_color: md_style
+                        .border_color
+                        .clone()
+                        .or_else(|| Some("#334155".to_string())),
+                    font_size: 13,
+                    padding: 6,
+                    text_align: "left".to_string(),
+                    image_src: poster_src,
+                    onclick: ctx.onclick.clone(),
+                    control_value: media_ref,
+                    border_radius: md_style.border_radius.max(8),
+                    z_index: ctx.inherited_z_index,
+                    opacity_pct: ctx.inherited_opacity_pct.unwrap_or(100),
+                    border_sides: 15,
+                    progress_pct: Some(pct),
+                    media_kind: if is_video { 2 } else { 1 },
+                    media_playing: playing,
+                    media_muted: muted,
+                    media_duration_ms: dur_ms,
+                    media_current_ms: cur_ms,
+                    media_src,
+                    hidden_by_visibility: md_hidden,
+                    ..Default::default()
+                });
+                apply_transform_to_boxes(&mut boxes[md_idx..], &md_style);
+
+                if is_block_media {
+                    *current_y += md_h + 12;
+                    *inline_x = base_x;
+                    *last_inline_height = 0;
+                } else {
+                    *inline_x += md_w + 10;
+                    *last_inline_height = (*last_inline_height).max(md_h);
+                }
+                return;
+            }
+
             // `<img src="..." alt="..." width="..." height="...">` etiketi:
             if tag_name == "img" {
                 let img_own = extract_own_attrs(node);
@@ -6539,10 +7268,39 @@ fn layout_node_inner(
                 None
             };
 
+            let selection_style = if sheet.has_selection {
+                sheet.resolve_pseudo_element_style(
+                    tag_name,
+                    own.id.as_deref(),
+                    &own.classes,
+                    &own.attrs,
+                    elem_sib_pos,
+                    &ctx.parent_siblings,
+                    ctx.current_elem_idx,
+                    &ctx.ancestors,
+                    ctx.viewport_width,
+                    &own_style.css_vars,
+                    PseudoElement::Selection,
+                )
+            } else {
+                None
+            };
+            let eff_sel_bg = selection_style
+                .as_ref()
+                .and_then(|s| s.bg_color.clone())
+                .or_else(|| ctx.inherited_selection_bg.clone());
+            let eff_sel_color = selection_style
+                .as_ref()
+                .filter(|s| s.color != "black")
+                .map(|s| s.color.clone())
+                .or_else(|| ctx.inherited_selection_color.clone());
+
             let own_id_for_scroll = own.id.clone();
             let mut next_ctx = ctx.clone();
             next_ctx.visibility_hidden = eff_hidden;
             next_ctx.tag = tag_name.clone();
+            next_ctx.inherited_selection_bg = eff_sel_bg.clone();
+            next_ctx.inherited_selection_color = eff_sel_color.clone();
             let anc_info = SiblingInfo {
                 tag: tag_name.clone(),
                 id: own.id,
@@ -6553,6 +7311,11 @@ fn layout_node_inner(
                 sibling_count: elem_sib_pos.sibling_count,
                 type_pos: elem_sib_pos.type_pos,
                 type_count: elem_sib_pos.type_count,
+                children: ctx
+                    .parent_siblings
+                    .get(ctx.current_elem_idx)
+                    .map(|s| Rc::clone(&s.children))
+                    .unwrap_or_else(|| Rc::new(Vec::new())),
             };
             next_ctx.ancestors.push(Rc::new(AncestorInfo {
                 info: anc_info,
@@ -6750,7 +7513,14 @@ fn layout_node_inner(
             let is_table = tag_name == "table";
             let is_table_row = tag_name == "tr";
             let is_grid = own_style.display == "grid";
-            let child_sibs_rc = build_children_siblings(&node.children);
+            let child_sibs_rc = if sheet.has_has
+                && let Some(me) = ctx.parent_siblings.get(ctx.current_elem_idx)
+                && !me.children.is_empty()
+            {
+                Rc::clone(&me.children)
+            } else {
+                build_children_siblings(&node.children)
+            };
             let is_inline_flex = own_style.display == "inline-flex";
             let is_flex_like = own_style.display == "flex" || is_inline_flex;
             let flex_items: Vec<(usize, &DomNode)> = if is_flex_like || is_grid || is_table_row {
@@ -7193,6 +7963,14 @@ fn layout_node_inner(
                     });
                     next_ctx.container_painted_bg = true;
                     (pt, pr, pb, pl, Some((ci, box_start_y)))
+                } else if own_style.has_explicit_padding {
+                    (
+                        own_style.padding_top,
+                        own_style.padding_right,
+                        own_style.padding_bottom,
+                        own_style.padding_left,
+                        None,
+                    )
                 } else {
                     (0, 0, 0, 0, None)
                 };
@@ -7430,7 +8208,13 @@ fn layout_node_inner(
                         total_h = total_h.max(mh_spec.resolve(anchor.3).max(pad_t + pad_b + 12));
                     }
                     if let Some(h_spec) = own_style.height {
-                        total_h = h_spec.resolve(anchor.3).max(pad_t + pad_b + 12);
+                        let resolved_h = h_spec.resolve(anchor.3);
+                        let outer_h = if own_style.box_sizing_border_box {
+                            resolved_h
+                        } else {
+                            resolved_h.saturating_add(pad_t + pad_b)
+                        };
+                        total_h = outer_h.max(pad_t + pad_b + 12);
                     }
                     if let Some(mh_spec) = own_style.max_height {
                         total_h = total_h.min(mh_spec.resolve(anchor.3).max(pad_t + pad_b + 12));
@@ -7452,7 +8236,7 @@ fn layout_node_inner(
                     );
                     *flow_y = box_start_y + total_h + own_style.margin_bottom.max(12);
                 } else {
-                    *flow_y = row_start_y + own_style.margin;
+                    *flow_y = row_start_y + pad_b + own_style.margin;
                 }
             } else if !flex_items.is_empty() {
                 // 1. CSS FLEXBOX (`display: flex`) ve HTML TABLO SATIRI (`<tr>`) YERLEŞİMİ!
@@ -7524,6 +8308,14 @@ fn layout_node_inner(
                     });
                     next_ctx.container_painted_bg = true;
                     (pt, pr, pb, pl, Some((ci, box_start_y)))
+                } else if own_style.has_explicit_padding {
+                    (
+                        own_style.padding_top,
+                        own_style.padding_right,
+                        own_style.padding_bottom,
+                        own_style.padding_left,
+                        None,
+                    )
                 } else {
                     (0, 0, 0, 0, None)
                 };
@@ -8327,6 +9119,22 @@ fn layout_node_inner(
                 finalize_absolute_slice(&mut boxes[elem_box_start..], anchor, &own_style);
             }
             apply_transform_to_boxes(&mut boxes[elem_box_start..], &own_style);
+            for b in &mut boxes[elem_box_start..] {
+                if b.anim_name.is_none() && own_style.anim_name.is_some() {
+                    b.anim_name = own_style.anim_name.clone();
+                    b.anim_duration_ms = own_style.anim_duration_ms;
+                    b.anim_infinite = own_style.anim_infinite;
+                }
+                if b.transition_ms == 0 && own_style.transition_ms > 0 {
+                    b.transition_ms = own_style.transition_ms;
+                }
+                if b.selection_bg.is_none() && eff_sel_bg.is_some() {
+                    b.selection_bg = eff_sel_bg.clone();
+                }
+                if b.selection_color.is_none() && eff_sel_color.is_some() {
+                    b.selection_color = eff_sel_color.clone();
+                }
+            }
 
             if is_fixed {
                 for b in &mut boxes[elem_box_start..] {
@@ -8615,6 +9423,8 @@ fn layout_node_inner(
                         has_onkey: false,
                         has_onsubmit: current_tag == "button" && ctx.form_has_onsubmit,
                         letter_spacing: ls,
+                        selection_bg: ctx.inherited_selection_bg.clone(),
+                        selection_color: ctx.inherited_selection_color.clone(),
                         hidden_by_visibility: ctx.visibility_hidden,
                         ..Default::default()
                     });
@@ -8749,6 +9559,8 @@ fn layout_node_inner(
                         has_onkey: false,
                         has_onsubmit: current_tag == "button" && ctx.form_has_onsubmit,
                         letter_spacing: ls,
+                        selection_bg: ctx.inherited_selection_bg.clone(),
+                        selection_color: ctx.inherited_selection_color.clone(),
                         hidden_by_visibility: ctx.visibility_hidden,
                         ..Default::default()
                     });
@@ -8993,6 +9805,8 @@ fn layout_node_inner(
                     has_onkey: false,
                     has_onsubmit: false,
                     letter_spacing: ls,
+                    selection_bg: ctx.inherited_selection_bg.clone(),
+                    selection_color: ctx.inherited_selection_color.clone(),
                     hidden_by_visibility: ctx.visibility_hidden,
                     ..Default::default()
                 });
@@ -9388,8 +10202,16 @@ fn collect_plain_text(node: &DomNode, out: &mut String) {
     }
 }
 
+struct PlacedTableCell<'a> {
+    node: &'a DomNode,
+    cell_idx: usize,
+    col: usize,
+    colspan: usize,
+    rowspan: usize,
+}
+
 fn compute_table_column_widths(
-    rows: &[Vec<(&DomNode, usize)>],
+    rows: &[Vec<PlacedTableCell<'_>>],
     col_count: usize,
     avail_w: u32,
     gap: u32,
@@ -9402,14 +10224,13 @@ fn compute_table_column_widths(
     let mut text_weights: Vec<u32> = vec![4; col_count];
 
     for row in rows {
-        let mut ci = 0usize;
-        for (cell, span) in row {
-            if ci >= col_count {
-                break;
+        for pc in row {
+            if pc.col >= col_count {
+                continue;
             }
-            if *span == 1 {
-                let c_own = extract_own_attrs(cell);
-                let tag = match &cell.node_type {
+            if pc.colspan == 1 {
+                let c_own = extract_own_attrs(pc.node);
+                let tag = match &pc.node.node_type {
                     NodeType::Element(t) => t.as_str(),
                     _ => "td",
                 };
@@ -9424,19 +10245,19 @@ fn compute_table_column_widths(
                     &parent_ctx.inherited_css_vars,
                 );
                 if let Some(w_spec) = c_style.width {
-                    fixed_w[ci] = Some(w_spec.resolve(usable_w).clamp(40, usable_w));
-                } else if let Some(attr_w) = cell
+                    fixed_w[pc.col] = Some(w_spec.resolve(usable_w).clamp(40, usable_w));
+                } else if let Some(attr_w) = pc
+                    .node
                     .get_attribute("width")
                     .and_then(|s| s.trim().trim_end_matches("px").parse::<u32>().ok())
                 {
-                    fixed_w[ci] = Some(attr_w.clamp(40, usable_w));
+                    fixed_w[pc.col] = Some(attr_w.clamp(40, usable_w));
                 }
                 let mut txt = String::new();
-                collect_plain_text(cell, &mut txt);
+                collect_plain_text(pc.node, &mut txt);
                 let len = (txt.chars().count() as u32).clamp(4, 36);
-                text_weights[ci] = text_weights[ci].max(len);
+                text_weights[pc.col] = text_weights[pc.col].max(len);
             }
-            ci += *span;
         }
     }
 
@@ -9498,21 +10319,31 @@ fn layout_table_element(
         return;
     }
 
-    let rows_cells: Vec<Vec<(&DomNode, usize)>> = row_nodes
+    let row_count = row_nodes.len();
+    let raw_rows: Vec<Vec<(&DomNode, usize, usize)>> = row_nodes
         .iter()
-        .map(|rm| {
+        .enumerate()
+        .map(|(r_idx, rm)| {
             rm.tr.children
                 .iter()
                 .filter_map(|ch| {
                     if let NodeType::Element(t) = &ch.node_type
                         && matches!(t.as_str(), "td" | "th")
                     {
-                        let span = ch
+                        let colspan = ch
                             .get_attribute("colspan")
                             .and_then(|s| s.trim().parse::<usize>().ok())
                             .unwrap_or(1)
                             .clamp(1, 16);
-                        Some((ch, span))
+                        let rowspan = match ch
+                            .get_attribute("rowspan")
+                            .and_then(|s| s.trim().parse::<usize>().ok())
+                        {
+                            Some(0) => row_count.saturating_sub(r_idx).max(1),
+                            Some(n) => n.clamp(1, 64),
+                            None => 1,
+                        };
+                        Some((ch, colspan, rowspan))
                     } else {
                         None
                     }
@@ -9521,11 +10352,38 @@ fn layout_table_element(
         })
         .collect();
 
-    let col_count = rows_cells
-        .iter()
-        .map(|r| r.iter().map(|(_, s)| *s).sum::<usize>())
-        .max()
-        .unwrap_or(0);
+    let mut occupied: Vec<Vec<bool>> = vec![Vec::new(); row_count];
+    let mut placed_rows: Vec<Vec<PlacedTableCell<'_>>> = Vec::with_capacity(row_count);
+    let mut col_count = 0usize;
+    for (r_idx, raw_cells) in raw_rows.iter().enumerate() {
+        let mut col_cursor = 0usize;
+        let mut row_placed = Vec::with_capacity(raw_cells.len());
+        for (cell_idx, &(cell_node, colspan, raw_rowspan)) in raw_cells.iter().enumerate() {
+            while occupied[r_idx].get(col_cursor).copied().unwrap_or(false) {
+                col_cursor += 1;
+            }
+            let eff_rs = raw_rowspan.min(row_count - r_idx).max(1);
+            let needed_cols = col_cursor + colspan;
+            for occ_row in occupied.iter_mut().skip(r_idx).take(eff_rs) {
+                if occ_row.len() < needed_cols {
+                    occ_row.resize(needed_cols, false);
+                }
+                for slot in &mut occ_row[col_cursor..needed_cols] {
+                    *slot = true;
+                }
+            }
+            col_count = col_count.max(needed_cols);
+            row_placed.push(PlacedTableCell {
+                node: cell_node,
+                cell_idx,
+                col: col_cursor,
+                colspan,
+                rowspan: eff_rs,
+            });
+            col_cursor += colspan;
+        }
+        placed_rows.push(row_placed);
+    }
     if col_count == 0 {
         return;
     }
@@ -9547,18 +10405,49 @@ fn layout_table_element(
     row_ctx.current_style = Rc::new(table_style.clone());
     let sec_sibs_rc = build_children_siblings(&node.children);
     let col_widths = compute_table_column_widths(
-        &rows_cells,
+        &placed_rows,
         col_count,
         box_avail_w,
         gap,
         &row_ctx,
         sheet,
     );
+    let mut col_x_offsets = Vec::with_capacity(col_count);
+    {
+        let mut cx = flow_base_x;
+        for &cw in &col_widths {
+            col_x_offsets.push(cx);
+            cx += cw + gap;
+        }
+    }
 
     let table_box_start = boxes.len();
     let table_start_y = *flow_y;
     let mut row_start_y = *flow_y;
-    for (r_idx, row) in rows_cells.iter().enumerate() {
+    let mut row_top_y = vec![0u32; row_count];
+    let mut row_bot_y = vec![0u32; row_count];
+
+    struct CellFinalizeMeta {
+        start_row: usize,
+        end_row: usize,
+        required_bot_y: u32,
+        frame_idx: Option<usize>,
+        cell_w: u32,
+        border_radius: u32,
+        border_radius_pct: Option<u32>,
+        content_start: usize,
+        content_end: usize,
+        natural_end_y: u32,
+        pad_b: u32,
+        vertical_align: Option<String>,
+        sticky_top: Option<i32>,
+        box_start: usize,
+        box_end: usize,
+    }
+    let mut active_rowspans: Vec<CellFinalizeMeta> = Vec::new();
+
+    for (r_idx, row) in placed_rows.iter().enumerate() {
+        row_top_y[r_idx] = row_start_y;
         let rm = &row_nodes[r_idx];
         let tr_node = rm.tr;
         let tr_own = extract_own_attrs(tr_node);
@@ -9595,6 +10484,7 @@ fn layout_table_element(
                 sibling_count: 1,
                 type_pos: 1,
                 type_count: 1,
+                children: Rc::new(Vec::new()),
             });
             tr_ancestors.push(Rc::new(AncestorInfo {
                 info: sec_info,
@@ -9636,6 +10526,7 @@ fn layout_table_element(
             sibling_count: tr_pos.sibling_count,
             type_pos: tr_pos.type_pos,
             type_count: tr_pos.type_count,
+            children: Rc::new(Vec::new()),
         });
         cell_parent_ctx.ancestors.push(Rc::new(AncestorInfo {
             info: tr_info,
@@ -9643,35 +10534,23 @@ fn layout_table_element(
             sibling_idx: rm.tr_idx,
         }));
 
-        let row_cell_nodes: Vec<&DomNode> = row.iter().map(|&(c, _)| c).collect();
+        let row_cell_nodes: Vec<&DomNode> = row.iter().map(|pc| pc.node).collect();
         let cell_sibs_rc = build_element_list_siblings(&row_cell_nodes);
-        let mut col_idx = 0usize;
-        let mut cell_x = flow_base_x;
         let mut max_bottom_y = row_start_y;
-        struct CellFinalizeMeta {
-            frame_idx: Option<usize>,
-            cell_w: u32,
-            border_radius: u32,
-            border_radius_pct: Option<u32>,
-            content_start: usize,
-            content_end: usize,
-            natural_end_y: u32,
-            pad_b: u32,
-            vertical_align: Option<String>,
-            sticky_top: Option<i32>,
-            box_start: usize,
-            box_end: usize,
-        }
         let mut row_cells_meta: Vec<CellFinalizeMeta> = Vec::with_capacity(row.len());
 
-        for (cell_idx, &(cell, span)) in row.iter().enumerate() {
-            let cell_pos = cell_sibs_rc
-                .get(cell_idx)
-                .map_or_else(SiblingPos::default, |s| s.sibling_pos());
+        for pc in row {
+            let cell = pc.node;
+            let cell_idx = pc.cell_idx;
+            let col_idx = pc.col;
             if col_idx >= col_count {
                 break;
             }
-            let take_cols = span.min(col_count - col_idx);
+            let cell_pos = cell_sibs_rc
+                .get(cell_idx)
+                .map_or_else(SiblingPos::default, |s| s.sibling_pos());
+            let take_cols = pc.colspan.min(col_count - col_idx);
+            let cell_x = col_x_offsets[col_idx];
             let cell_w: u32 = col_widths[col_idx..(col_idx + take_cols)]
                 .iter()
                 .sum::<u32>()
@@ -9703,7 +10582,7 @@ fn layout_table_element(
             } else {
                 tr_sticky_top
             };
-            let default_th_bg = cell_tag == "th" && (table_has_border || rows_cells.len() > 1);
+            let default_th_bg = cell_tag == "th" && (table_has_border || row_count > 1);
             let cell_bg = cell_style
                 .bg_color
                 .clone()
@@ -9736,6 +10615,7 @@ fn layout_table_element(
                 sibling_count: cell_pos.sibling_count,
                 type_pos: cell_pos.type_pos,
                 type_count: cell_pos.type_count,
+                children: Rc::new(Vec::new()),
             });
             inner_ctx.ancestors.push(Rc::new(AncestorInfo {
                 info: cell_info,
@@ -9814,7 +10694,7 @@ fn layout_table_element(
                         if col_idx + take_cols >= col_count {
                             mask |= 2;
                         }
-                        if r_idx + 1 >= rows_cells.len() {
+                        if r_idx + pc.rowspan >= row_count {
                             mask |= 4;
                         }
                         mask
@@ -9880,16 +10760,17 @@ fn layout_table_element(
             if let Some(ch_spec) = cell_style.height.or(cell_style.min_height) {
                 cell_req_bot = cell_req_bot.max(row_start_y + ch_spec.resolve(600));
             }
-            if cell_req_bot > max_bottom_y {
-                max_bottom_y = cell_req_bot;
-            }
             let eff_valign = cell_style
                 .vertical_align
                 .clone()
                 .or_else(|| cell.get_attribute("valign").map(|v| v.trim().to_ascii_lowercase()))
                 .or_else(|| tr_style.vertical_align.clone())
                 .or_else(|| tr_node.get_attribute("valign").map(|v| v.trim().to_ascii_lowercase()));
-            row_cells_meta.push(CellFinalizeMeta {
+            let end_row = (r_idx + pc.rowspan - 1).min(row_count - 1);
+            let meta = CellFinalizeMeta {
+                start_row: r_idx,
+                end_row,
+                required_bot_y: cell_req_bot,
                 frame_idx: frame_idx_opt,
                 cell_w,
                 border_radius: cell_style.border_radius,
@@ -9902,27 +10783,42 @@ fn layout_table_element(
                 sticky_top: cell_sticky_top,
                 box_start: cell_box_start,
                 box_end: boxes.len(),
-            });
-            cell_x += cell_w + gap;
-            col_idx += take_cols;
+            };
+            if end_row == r_idx {
+                if cell_req_bot > max_bottom_y {
+                    max_bottom_y = cell_req_bot;
+                }
+                row_cells_meta.push(meta);
+            } else {
+                active_rowspans.push(meta);
+            }
+        }
+
+        for sp in &active_rowspans {
+            if sp.end_row == r_idx && sp.required_bot_y > max_bottom_y {
+                max_bottom_y = sp.required_bot_y;
+            }
         }
 
         let mut row_h = max_bottom_y.saturating_sub(row_start_y).max(28);
         if let Some(trh_spec) = tr_style.height.or(tr_style.min_height) {
             row_h = row_h.max(trh_spec.resolve(600));
         }
-        for meta in row_cells_meta {
+        row_bot_y[r_idx] = row_start_y + row_h;
+
+        let finalize_cell = |boxes: &mut Vec<LayoutBox>, meta: CellFinalizeMeta, span_top: u32, span_bot: u32| {
+            let span_h = span_bot.saturating_sub(span_top).max(28);
             if let Some(bi) = meta.frame_idx {
-                boxes[bi].height = row_h;
+                boxes[bi].height = span_h;
                 if let Some(pct) = meta.border_radius_pct {
-                    let dim = meta.cell_w.min(row_h);
+                    let dim = meta.cell_w.min(span_h);
                     let px = (dim.saturating_mul(pct.min(50))) / 100;
                     boxes[bi].border_radius = if pct > 0 && dim >= 2 { px.max(1) } else { px };
                 } else {
                     boxes[bi].border_radius = meta.border_radius;
                 }
             }
-            let content_limit_y = row_start_y + row_h.saturating_sub(meta.pad_b);
+            let content_limit_y = span_bot.saturating_sub(meta.pad_b);
             let slack = content_limit_y.saturating_sub(meta.natural_end_y);
             let shift_y = match meta.vertical_align.as_deref() {
                 Some("middle") => slack / 2,
@@ -9937,8 +10833,8 @@ fn layout_table_element(
             if let Some(st_top) = meta.sticky_top {
                 for b in &mut boxes[meta.box_start..meta.box_end] {
                     if !b.is_fixed && b.sticky_top.is_none() {
-                        let off_t = b.y.saturating_sub(row_start_y) as i32;
-                        let tail_b = (row_start_y + row_h).saturating_sub(b.y + b.height) as i32;
+                        let off_t = b.y.saturating_sub(span_top) as i32;
+                        let tail_b = span_bot.saturating_sub(b.y + b.height) as i32;
                         b.sticky_top = Some(st_top + off_t);
                         b.sticky_rel_insets = (0, off_t, 0, tail_b);
                         if b.z_index <= 0 {
@@ -9947,8 +10843,24 @@ fn layout_table_element(
                     }
                 }
             }
+        };
+
+        for meta in row_cells_meta {
+            finalize_cell(boxes, meta, row_top_y[r_idx], row_bot_y[r_idx]);
         }
-        row_start_y = row_start_y + row_h + gap;
+        let mut keep_spans = Vec::new();
+        for sp in active_rowspans {
+            if sp.end_row == r_idx {
+                let s_top = row_top_y[sp.start_row];
+                let s_bot = row_bot_y[r_idx];
+                finalize_cell(boxes, sp, s_top, s_bot);
+            } else {
+                keep_spans.push(sp);
+            }
+        }
+        active_rowspans = keep_spans;
+
+        row_start_y = row_bot_y[r_idx] + gap;
     }
 
     let table_end_y = row_start_y.saturating_sub(gap).max(table_start_y);
@@ -9969,6 +10881,152 @@ fn layout_table_element(
     }
 
     *flow_y = row_start_y + table_style.margin_bottom;
+}
+
+fn parse_anim_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+    let s = raw.trim().to_ascii_lowercase();
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            return Some((r, g, b));
+        }
+        if hex.len() == 3 {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            return Some((r, g, b));
+        }
+    }
+    if let Some(inner) = s
+        .strip_prefix("rgb(")
+        .or_else(|| s.strip_prefix("rgba("))
+        .and_then(|x| x.strip_suffix(')'))
+    {
+        let nums: Vec<u8> = inner
+            .split(',')
+            .take(3)
+            .filter_map(|p| p.trim().parse::<f32>().ok())
+            .map(|v| v.round().clamp(0.0, 255.0) as u8)
+            .collect();
+        if nums.len() == 3 {
+            return Some((nums[0], nums[1], nums[2]));
+        }
+    }
+    None
+}
+
+fn lerp_anim_rgb(a: &str, b: &str, f: f32) -> Option<String> {
+    let (r0, g0, b0) = parse_anim_rgb(a)?;
+    let (r1, g1, b1) = parse_anim_rgb(b)?;
+    let lerp = |u: u8, v: u8| -> u8 { (u as f32 + (v as f32 - u as f32) * f).round().clamp(0.0, 255.0) as u8 };
+    Some(format!("#{:02x}{:02x}{:02x}", lerp(r0, r1), lerp(g0, g1), lerp(b0, b1)))
+}
+
+/// `@keyframes` animasyon kurallarını verilen geçen süre (`elapsed_ms`) için
+/// eşleşen `LayoutBox` kutularına (`opacity`, `color`, `background-color`, `transform: rotate`) uygular.
+pub fn apply_keyframes_at_time(
+    boxes: &mut [LayoutBox],
+    keyframes: &[KeyframesRule],
+    elapsed_ms: u64,
+) {
+    if keyframes.is_empty() {
+        return;
+    }
+    for b in boxes {
+        let Some(ref anim_name) = b.anim_name else {
+            continue;
+        };
+        if b.anim_duration_ms == 0 {
+            continue;
+        }
+        let Some(kf) = keyframes.iter().find(|k| &k.name == anim_name) else {
+            continue;
+        };
+        if kf.stops.is_empty() {
+            continue;
+        }
+        let dur = b.anim_duration_ms as u64;
+        let pct = if b.anim_infinite {
+            ((elapsed_ms % dur) as f32 / dur as f32) * 100.0
+        } else if elapsed_ms >= dur {
+            100.0
+        } else {
+            (elapsed_ms as f32 / dur as f32) * 100.0
+        };
+
+        let mut s0 = &kf.stops[0];
+        let mut s1 = &kf.stops[kf.stops.len() - 1];
+        for w in kf.stops.windows(2) {
+            if pct >= w[0].offset_pct && pct <= w[1].offset_pct {
+                s0 = &w[0];
+                s1 = &w[1];
+                break;
+            }
+        }
+        if pct <= kf.stops[0].offset_pct {
+            s0 = &kf.stops[0];
+            s1 = &kf.stops[0];
+        } else if pct >= kf.stops[kf.stops.len() - 1].offset_pct {
+            s0 = s1;
+        }
+        let span = (s1.offset_pct - s0.offset_pct).abs();
+        let f = if span < 0.001 {
+            0.0
+        } else {
+            ((pct - s0.offset_pct) / span).clamp(0.0, 1.0)
+        };
+
+        let find_prop = |decls: &[Declaration], keys: &[&str]| -> Option<String> {
+            decls
+                .iter()
+                .rev()
+                .find(|d| keys.contains(&d.property.as_str()))
+                .map(|d| d.value.clone())
+        };
+
+        if let (Some(v0), Some(v1)) = (
+            find_prop(&s0.declarations, &["opacity"])
+                .and_then(|s| s.trim().parse::<f32>().ok()),
+            find_prop(&s1.declarations, &["opacity"])
+                .and_then(|s| s.trim().parse::<f32>().ok()),
+        ) {
+            let op = (v0 + (v1 - v0) * f).clamp(0.0, 1.0);
+            b.opacity_pct = (op * 100.0).round() as u8;
+        } else if let Some(v0) =
+            find_prop(&s0.declarations, &["opacity"]).and_then(|s| s.trim().parse::<f32>().ok())
+        {
+            b.opacity_pct = (v0.clamp(0.0, 1.0) * 100.0).round() as u8;
+        }
+
+        if let (Some(c0), Some(c1)) = (
+            find_prop(&s0.declarations, &["background-color", "background"]),
+            find_prop(&s1.declarations, &["background-color", "background"]),
+        ) && let Some(mixed) = lerp_anim_rgb(&c0, &c1, f)
+        {
+            b.bg_color = Some(mixed);
+        }
+
+        if let (Some(c0), Some(c1)) = (
+            find_prop(&s0.declarations, &["color"]),
+            find_prop(&s1.declarations, &["color"]),
+        ) && let Some(mixed) = lerp_anim_rgb(&c0, &c1, f)
+        {
+            b.color = mixed;
+        }
+
+        if let (Some(t0), Some(t1)) = (
+            find_prop(&s0.declarations, &["transform"]),
+            find_prop(&s1.declarations, &["transform"]),
+        ) {
+            let (_, _, _, _, r0) = parse_css_transform(&t0, b.font_size.max(12), 800);
+            let (_, _, _, _, r1) = parse_css_transform(&t1, b.font_size.max(12), 800);
+            if r0 != 0 || r1 != 0 {
+                b.rotate_mdeg = (r0 as f32 + (r1 - r0) as f32 * f).round() as i32;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -11598,5 +12656,113 @@ mod tests {
             .expect("varsayilan canvas kutusu uretilmeli");
         assert_eq!(c2.width, 300);
         assert_eq!(c2.height, 150);
+    }
+
+    #[test]
+    fn test_v070_has_selection_rowspan_subgrid_border_box_ve_keyframes() {
+        // 1. :has(...), ::selection ve tablo rowspan + colspan:
+        let css = r#"
+            ::selection { background-color: #fde047; color: #0f172a; }
+            .kart { background-color: #ffffff; padding: 8px; }
+            .kart:has(> .rozet) { background-color: #fef3c7; }
+            .kart:has(.uyari) p { color: #b91c1c; }
+            h2:has(+ p) { color: #1d4ed8; }
+            .ozel::selection { background-color: #38bdf8; }
+            .altgrid { display: grid; grid-template-columns: 1fr 1fr; padding: 12px; box-sizing: border-box; gap: 8px; }
+            .nabiz { animation: nabiz 1000ms infinite; background-color: #000000; }
+            @keyframes nabiz {
+                from { opacity: 0.2; background-color: #000000; }
+                to { opacity: 1.0; background-color: #ffffff; }
+            }
+        "#;
+        let html = r#"
+            <html><body>
+                <div class="kart"><span class="rozet">Yeni</span><p class="uyari">UyariMetin</p></div>
+                <div class="kart"><p>NormalMetin</p></div>
+                <h2>Baslik</h2><p class="ozel">Secilebilir</p>
+                <div class="altgrid"><div>Sol</div><div>Sag</div></div>
+                <table border="1">
+                    <tr><td rowspan="2" valign="middle">SoldakiIkiSatir</td><td>UstSag</td></tr>
+                    <tr><td>AltSag</td></tr>
+                </table>
+                <div class="nabiz">Animasyon</div>
+            </body></html>
+        "#;
+        let dom = anka_html::parse_html(html);
+        let parsed = anka_css::parse_stylesheet(css);
+        let mut boxes = compute_layout(&dom, &parsed.rules, 800);
+
+        // :has(> .rozet) ve :has(.uyari) p:
+        assert!(boxes.iter().any(|b| b.bg_color.as_deref() == Some("#fef3c7")));
+        let uyari_p = boxes.iter().find(|b| b.text == "UyariMetin").unwrap();
+        assert_eq!(uyari_p.color, "#b91c1c");
+        let normal_p = boxes.iter().find(|b| b.text == "NormalMetin").unwrap();
+        assert_ne!(normal_p.color, "#b91c1c");
+        let h2_b = boxes.iter().find(|b| b.text == "Baslik").unwrap();
+        assert_eq!(h2_b.color, "#1d4ed8");
+
+        // ::selection kalitimi ve ozel kural:
+        let sec = boxes.iter().find(|b| b.text == "Secilebilir").unwrap();
+        assert_eq!(sec.selection_bg.as_deref(), Some("#38bdf8"));
+        assert_eq!(sec.selection_color.as_deref(), Some("#0f172a"));
+
+        // Şeffaf altgrid padding iceride kalmali (Sol x >= 16 + 12 = 28):
+        let sol = boxes.iter().find(|b| b.text == "Sol").unwrap();
+        assert!(sol.x >= 28, "Altgrid sol icerik padding kadar iceride olmali: x={}", sol.x);
+
+        // Tablo rowspan=2 hucresi iki satiri kapsamali ve AltSag ustune binmemeli:
+        let rowspan_box = boxes.iter().find(|b| b.text == "SoldakiIkiSatir").unwrap();
+        let ust_sag = boxes.iter().find(|b| b.text == "UstSag").unwrap();
+        let alt_sag = boxes.iter().find(|b| b.text == "AltSag").unwrap();
+        assert!(
+            alt_sag.x >= rowspan_box.x + rowspan_box.width,
+            "rowspan=2 ikinci satirdaki AltSag'i saga kaydirmali: rowspan=({}..{}), alt_sag.x={}",
+            rowspan_box.x,
+            rowspan_box.x + rowspan_box.width,
+            alt_sag.x
+        );
+        assert!(alt_sag.y > ust_sag.y);
+        let span_frame = boxes
+            .iter()
+            .find(|b| b.tag == "td" && b.bg_color.is_none() && b.border_color.is_some() && b.x < ust_sag.x)
+            .unwrap();
+        assert!(span_frame.height >= 56, "rowspan=2 cercevesi iki satir yuksekliginde olmali: {}", span_frame.height);
+
+        // @keyframes interpolasyonu:
+        apply_keyframes_at_time(&mut boxes, &parsed.keyframes, 500);
+        let anim_box = boxes.iter().find(|b| b.text == "Animasyon").unwrap();
+        assert!((58..=62).contains(&anim_box.opacity_pct), "opacity=%60 olmali: {}", anim_box.opacity_pct);
+    }
+
+    #[test]
+    fn test_v070_audio_video_kontrol_kutulari() {
+        let html = r#"
+            <html><body>
+                <audio id="ses1" controls src="http://anka.local/bip.wav" data-anka-media-dur="10000" data-anka-media-cur="2500"></audio>
+                <video id="vid1" controls width="320" height="180" poster="http://anka.local/kapak.bmp">
+                    <source src="http://anka.local/clip.mp4">
+                </video>
+                <audio id="gizli" src="http://anka.local/arka.wav"></audio>
+            </body></html>
+        "#;
+        let dom = anka_html::parse_html(html);
+        let rules = anka_css::parse_css("");
+        let boxes = compute_layout(&dom, &rules, 800);
+
+        let au = boxes.iter().find(|b| b.tag == "audio").expect("audio controls kutusu");
+        assert_eq!(au.media_kind, 1);
+        assert_eq!(au.progress_pct, Some(25));
+        assert!(au.text.contains("0:02 / 0:10"));
+        assert_eq!(au.media_src.as_deref(), Some("http://anka.local/bip.wav"));
+
+        let vd = boxes.iter().find(|b| b.tag == "video").expect("video controls kutusu");
+        assert_eq!(vd.media_kind, 2);
+        assert_eq!(vd.width, 320);
+        assert_eq!(vd.height, 180);
+        assert_eq!(vd.image_src.as_deref(), Some("http://anka.local/kapak.bmp"));
+        assert_eq!(vd.media_src.as_deref(), Some("http://anka.local/clip.mp4"));
+
+        // `controls` olmayan <audio> gorunur kutu uretmemeli:
+        assert_eq!(boxes.iter().filter(|b| b.tag == "audio").count(), 1);
     }
 }
